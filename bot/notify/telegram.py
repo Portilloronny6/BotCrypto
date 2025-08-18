@@ -410,10 +410,19 @@ class TelegramNotifier:
 
     @staticmethod
     def fmt_stats(stats: Dict[str, Dict[str, int]]) -> str:
-        """Formatea estadísticas de operaciones por símbolo para Telegram (HTML).
+        """Formatea estadísticas por símbolo **y** temporalidad.
 
-        Estructura esperada: {symbol: {"pos": int, "neg": int, "even": int}}
-        Renderiza una tabla monoespaciada en <pre> para buena alineación.
+        Estructura soportada (se normaliza internamente):
+        1) Anidada por TF (recomendada):
+           {
+             "BTCUSDT": {
+               "1m":   {"pos": 1, "neg": 2, "even": 0},
+               "4h":   {"pos": 3, "neg": 0, "even": 1},
+             },
+             "ETHUSDT": { ... }
+           }
+        2) Plana (compatibilidad): {"BTCUSDT": {"pos": 1, "neg": 2, "even": 0}}
+           → se mostrará como TF="ALL" para ese símbolo.
         """
         if not stats:
             return (
@@ -421,63 +430,108 @@ class TelegramNotifier:
                 "Cuando el bot complete una operación, aquí aparecerán tus estadísticas."
             )
 
-        # Agrega filas por símbolo
-        rows: List[Tuple[str, int, int, int, int, float]] = []  # (sym, pos, neg, even, tot, wr)
-        total_pos = total_neg = total_even = 0
+        # --- Normalización a {sym: {tf: {pos,neg,even}}} ---
+        nested: Dict[str, Dict[str, Dict[str, int]]] = {}
+        for sym, v in stats.items():
+            if not isinstance(v, dict):
+                continue
+            # Caso 2: plano con pos/neg/even en el primer nivel
+            if all(k in v for k in ("pos", "neg", "even")):
+                nested.setdefault(sym, {})["ALL"] = {
+                    "pos": int(v.get("pos", 0)),
+                    "neg": int(v.get("neg", 0)),
+                    "even": int(v.get("even", 0)),
+                }
+            else:
+                # Caso 1: anidado por TF
+                bucket = nested.setdefault(sym, {})
+                for tf, vv in v.items():
+                    if not isinstance(vv, dict):
+                        continue
+                    bucket[str(tf)] = {
+                        "pos": int(vv.get("pos", 0)),
+                        "neg": int(vv.get("neg", 0)),
+                        "even": int(vv.get("even", 0)),
+                    }
 
-        for sym in sorted(stats.keys()):
-            data = stats.get(sym) or {}
-            pos = int(data.get("pos", 0))
-            neg = int(data.get("neg", 0))
-            even = int(data.get("even", 0))
-            tot = pos + neg + even
-            wr = (pos / tot * 100.0) if tot > 0 else 0.0
-            rows.append((sym, pos, neg, even, tot, wr))
-            total_pos += pos
-            total_neg += neg
-            total_even += even
+        if not nested:
+            return (
+                "📊 Aún no hay estadísticas procesables.\n"
+                "(Revisa el proveedor de get_stats: debe devolver conteos por símbolo/TF.)"
+            )
 
-        grand_total = total_pos + total_neg + total_even
-        overall_wr = (total_pos / grand_total * 100.0) if grand_total > 0 else 0.0
+        # --- Construcción de tablas por símbolo ---
+        lines: List[str] = ["📊 <b>Estadísticas (por símbolo y TF)</b>"]
+        grand_pos = grand_neg = grand_even = 0
+        best_entry: Optional[Tuple[str, str, int, float]] = None  # (sym, tf, tot, wr)
+        worst_entry: Optional[Tuple[str, str, int, float]] = None
 
-        # Anchos de columna dinámicos (para alinear)
-        sym_w = max(len("Símbolo"), max(len(r[0]) for r in rows))
-        pos_w = max(len("Pos"), max(len(str(r[1])) for r in rows), 3)
-        neg_w = max(len("Neg"), max(len(str(r[2])) for r in rows), 3)
-        eve_w = max(len("Even"), max(len(str(r[3])) for r in rows), 4)
-        tot_w = max(len("Tot"), max(len(str(r[4])) for r in rows), 3)
-        wr_w = max(len("WR"), 6)  # "100.0%" cabe en 6
+        for sym in sorted(nested.keys()):
+            tfs = nested[sym]
+            if not tfs:
+                continue
+            # Armamos filas por TF
+            rows: List[Tuple[str, int, int, int, int, float]] = []
+            for tf in sorted(tfs.keys(), key=lambda x: (x == "ALL", x)):
+                d = tfs[tf]
+                pos = int(d.get("pos", 0)); neg = int(d.get("neg", 0)); even = int(d.get("even", 0))
+                tot = pos + neg + even
+                wr = (pos / tot * 100.0) if tot > 0 else 0.0
+                rows.append((tf, pos, neg, even, tot, wr))
+                # ranking global por combinación (sym, tf)
+                if tot > 0:
+                    entry = (sym, tf, tot, wr)
+                    if best_entry is None or wr > best_entry[3]:
+                        best_entry = entry
+                    if worst_entry is None or wr < worst_entry[3]:
+                        worst_entry = entry
 
-        header = f"{'Símbolo':<{sym_w}}  {'Pos':>{pos_w}}  {'Neg':>{neg_w}}  {'Even':>{eve_w}}  {'Tot':>{tot_w}}  {'WR':>{wr_w}}"
-        body_lines = [
-            f"{sym:<{sym_w}}  {pos:>{pos_w}}  {neg:>{neg_w}}  {even:>{eve_w}}  {tot:>{tot_w}}  {wr:>{wr_w - 1}.1f}%"
-            for (sym, pos, neg, even, tot, wr) in rows
-        ]
+            # Totales por símbolo
+            sym_pos = sum(r[1] for r in rows)
+            sym_neg = sum(r[2] for r in rows)
+            sym_even = sum(r[3] for r in rows)
+            sym_tot = sum(r[4] for r in rows)
+            sym_wr = (sym_pos / sym_tot * 100.0) if sym_tot > 0 else 0.0
+            grand_pos += sym_pos; grand_neg += sym_neg; grand_even += sym_even
 
-        table = "<pre>" + "\n".join([header] + body_lines) + "</pre>"
+            # Tabla monoespaciada de TFs
+            tf_w = max(len("TF"), max(len(r[0]) for r in rows))
+            pos_w = max(len("Pos"), max(len(str(r[1])) for r in rows), 3)
+            neg_w = max(len("Neg"), max(len(str(r[2])) for r in rows), 3)
+            eve_w = max(len("Even"), max(len(str(r[3])) for r in rows), 4)
+            tot_w = max(len("Tot"), max(len(str(r[4])) for r in rows), 3)
+            wr_w  = max(len("WR"), 6)
 
-        # Mejores/peores por WinRate (si hay datos)
-        ranked = [r for r in rows if r[4] > 0]
-        extras: List[str] = []
-        if ranked:
-            ranked.sort(key=lambda x: x[5], reverse=True)
-            best_sym, _, _, _, best_tot, best_wr = ranked[0]
-            extras.append(f"🏆 Mejor símbolo: <b>{best_sym}</b> (Total={best_tot}, WR={best_wr:.1f}%)")
-            if len(ranked) > 1:
-                worst_sym, _, _, _, worst_tot, worst_wr = ranked[-1]
-                if worst_sym != best_sym:
-                    extras.append(f"⚠️ Peor símbolo: <b>{worst_sym}</b> (Total={worst_tot}, WR={worst_wr:.1f}%)")
+            header = f"{'TF':<{tf_w}}  {'Pos':>{pos_w}}  {'Neg':>{neg_w}}  {'Even':>{eve_w}}  {'Tot':>{tot_w}}  {'WR':>{wr_w}}"
+            body = [
+                f"{tf:<{tf_w}}  {pos:>{pos_w}}  {neg:>{neg_w}}  {even:>{eve_w}}  {tot:>{tot_w}}  {wr:>{wr_w - 1}.1f}%"
+                for (tf, pos, neg, even, tot, wr) in rows
+            ]
+            table = "<pre>" + "\n".join([header] + body) + "</pre>"
 
-        totals = (
-            f"— <b>Totales</b>: 🟢 {total_pos}  🔴 {total_neg}  ➖ {total_even}  | "
+            lines.append(f"\n<b>{sym}</b> — Total={sym_tot}, WR={sym_wr:.1f}%")
+            lines.append(table)
+
+        # Totales globales
+        grand_total = grand_pos + grand_neg + grand_even
+        overall_wr = (grand_pos / grand_total * 100.0) if grand_total > 0 else 0.0
+        lines.append(
+            f"— <b>Totales</b>: 🟢 {grand_pos}  🔴 {grand_neg}  ➖ {grand_even}  | "
             f"Total={grand_total}  | WR={overall_wr:.1f}%"
         )
 
-        lines = [
-                    "📊 <b>Estadísticas</b>",
-                    table,
-                    totals,
-                ] + extras
+        # Mejores/peores combinaciones (símbolo+TF)
+        if best_entry:
+            lines.append(
+                f"🏆 Mejor: <b>{best_entry[0]}</b> ({best_entry[1]}) — Total={best_entry[2]}, WR={best_entry[3]:.1f}%"
+            )
+        if worst_entry and (not best_entry or (worst_entry[0], worst_entry[1]) != (best_entry[0], best_entry[1])):
+            lines.append(
+                f"⚠️ Peor: <b>{worst_entry[0]}</b> ({worst_entry[1]}) — Total={worst_entry[2]}, WR={worst_entry[3]:.1f}%"
+            )
+
+        # Disclaimer sugerido
+        lines.append("\n🔎 <i>Nota:</i> el rendimiento varía por temporalidad; compara TFs del mismo par.")
 
         return "\n".join(lines)
 
