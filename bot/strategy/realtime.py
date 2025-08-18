@@ -61,7 +61,7 @@ class StrategyRT:
                 darkred = True
         self._lb_prev = lb_v
 
-        # Calcular condiciones de cierre segun requerimiento
+        # Calcular condiciones de cierre según requerimiento
         any_slope = adx_pos_slope or adx_neg_slope
         self.close_long = any_slope and (darkgreen or red)
         self.close_short = any_slope and (darkred or green)
@@ -79,7 +79,7 @@ class StrategyRT:
         # Condición SELL (short)
         cond_short = (
                 (darkgreen and adx_neg_slope) or
-                (red and adx_pos_slope or adx_neg_slope)
+                (red and (adx_pos_slope or adx_neg_slope))
         )
 
         if not (cond_long or cond_short):

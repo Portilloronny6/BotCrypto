@@ -122,8 +122,10 @@ class App:
             if isinstance(ev, dict):
                 meta = ev.get('meta') or {}
                 interval = meta.get('interval')
-            if hasattr(self.notifier, 'send_for') and interval:
-                await self.notifier.send_for(symbol, interval, text)
+            if hasattr(self.notifier, 'send_for'):
+                if interval:
+                    await self.notifier.send_for(symbol, interval, text)
+                # En modo Telegram, no enviar broadcast si no hay interval
             else:
                 await self.notifier.send_text(text)
 
@@ -141,8 +143,10 @@ class App:
             if isinstance(ev, dict):
                 meta = ev.get('meta') or {}
                 interval = meta.get('interval')
-            if hasattr(self.notifier, 'send_for') and interval:
-                await self.notifier.send_for(symbol, interval, text)
+            if hasattr(self.notifier, 'send_for'):
+                if interval:
+                    await self.notifier.send_for(symbol, interval, text)
+                # En modo Telegram, no enviar broadcast si no hay interval
             else:
                 await self.notifier.send_text(text)
 
@@ -174,8 +178,20 @@ class App:
             if sig and not self.pm.has_open(sym, tf):
                 # Enviar señal filtrada por suscripción (sym, tf)
                 msg_sig = self.notifier.fmt_signal(sig) if hasattr(self.notifier, 'fmt_signal') else str(sig)
+                subs = getattr(self.notifier, 'subscriptions', None)
+                has_target = False
+                if isinstance(subs, dict):
+                    try:
+                        for _cid, s in subs.items():
+                            if (sym, tf) in s:
+                                has_target = True
+                                break
+                    except Exception:
+                        has_target = False
                 if hasattr(self.notifier, 'send_for'):
-                    await self.notifier.send_for(sym, tf, msg_sig)
+                    if has_target:
+                        await self.notifier.send_for(sym, tf, msg_sig)
+                    # En modo Telegram, si no hay suscriptores para (sym, tf), no enviar broadcast
                 else:
                     await self.notifier.send_text(msg_sig)
                 # Auto-apertura de posición SIN TP/SL si está habilitado
@@ -193,8 +209,20 @@ class App:
                         "type": "OPEN",
                     }
                     msg_open = self.notifier.fmt_open(open_event) if hasattr(self.notifier, 'fmt_open') else str(open_event)
+                    subs = getattr(self.notifier, 'subscriptions', None)
+                    has_target = False
+                    if isinstance(subs, dict):
+                        try:
+                            for _cid, s in subs.items():
+                                if (sym, tf) in s:
+                                    has_target = True
+                                    break
+                        except Exception:
+                            has_target = False
                     if hasattr(self.notifier, 'send_for'):
-                        await self.notifier.send_for(sym, tf, msg_open)
+                        if has_target:
+                            await self.notifier.send_for(sym, tf, msg_open)
+                        # En modo Telegram, si no hay suscriptores para (sym, tf), no enviar broadcast
                     else:
                         await self.notifier.send_text(msg_open)
 
@@ -207,8 +235,20 @@ class App:
                         close_ev = self.pm.close(sym, tf, exit_price=float(c), closed_at=int(t))
                         if close_ev:
                             msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
+                            subs = getattr(self.notifier, 'subscriptions', None)
+                            has_target = False
+                            if isinstance(subs, dict):
+                                try:
+                                    for _cid, s in subs.items():
+                                        if (sym, tf) in s:
+                                            has_target = True
+                                            break
+                                except Exception:
+                                    has_target = False
                             if hasattr(self.notifier, 'send_for'):
-                                await self.notifier.send_for(sym, tf, msg_close)
+                                if has_target:
+                                    await self.notifier.send_for(sym, tf, msg_close)
+                                # En modo Telegram, si no hay suscriptores para (sym, tf), no enviar broadcast
                             else:
                                 await self.notifier.send_text(msg_close)
             # Completar elemento de cola
