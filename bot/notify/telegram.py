@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import contextlib
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -28,6 +29,9 @@ class TelegramNotifier:
     chat_ids: Set[int] = field(default_factory=set)
     bot: Optional[Bot] = None
     dp: Optional[Dispatcher] = None
+    # Tareas internas
+    _polling_task: Optional[asyncio.Task] = None
+    _subs_log_task: Optional[asyncio.Task] = None
     # Suscripciones por usuario: (symbol, tf)
     subscriptions: Dict[int, Set[Tuple[str, str]]] = field(default_factory=dict)
     # Callbacks para activar/desactivar streams bajo demanda
@@ -118,7 +122,15 @@ class TelegramNotifier:
             self.chat_ids.add(msg.chat.id)
             if not prev:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
-            await msg.answer("✅ Suscrito. Usa ⚙️ Configurar para elegir símbolo y temporalidad. /stop para salir.", reply_markup=keyboard)
+            await msg.answer(
+                "👋 Bienvenido al <b>BotPortillo</b>\n\n"
+                "✅ Has quedado suscrito a las notificaciones.\n"
+                "• Usa ⚙️ Configurar para elegir símbolo y temporalidad.\n"
+                "• Toca 📂 Posiciones abiertas para ver tus posiciones actuales.\n"
+                "• Revisa 📊 Estadísticas para ver tu rendimiento.\n\n"
+                "Escribe /stop para desuscribirte cuando quieras.",
+                reply_markup=keyboard,
+            )
 
         @self.dp.message(F.text == "/stop")
         async def handle_stop(msg: Message):
@@ -268,8 +280,8 @@ class TelegramNotifier:
             await msg.answer("\n".join(lines))
 
         # tareas en segundo plano: logger y polling
-        asyncio.create_task(_subscriptions_logger_loop())
-        asyncio.create_task(self.dp.start_polling(self.bot))
+        self._subs_log_task = asyncio.create_task(_subscriptions_logger_loop())
+        self._polling_task = asyncio.create_task(self.dp.start_polling(self.bot))
 
     async def send_text(self, text: str):
         """Envía un texto a todos los chats suscritos.
@@ -297,6 +309,33 @@ class TelegramNotifier:
         if not target_ids:
             return
         await asyncio.gather(*(self.bot.send_message(cid, text) for cid in target_ids), return_exceptions=True)
+
+    async def stop(self, broadcast_text: Optional[str] = None):
+        """Detiene el bot de Telegram, cancelando polling y tareas internas.
+
+        Args:
+            broadcast_text: Texto opcional a enviar a todos antes de detenerse.
+        """
+        try:
+            if broadcast_text:
+                with contextlib.suppress(Exception):
+                    await self.send_text(broadcast_text)
+                    # breve pausa para dar tiempo a que el API entregue los mensajes
+                    await asyncio.sleep(0.3)
+        except Exception:
+            logging.exception("Error enviando mensaje de apagado")
+        # Cancelar tareas internas
+        for t in (self._subs_log_task, self._polling_task):
+            if t:
+                t.cancel()
+                with contextlib.suppress(Exception):
+                    await t
+        # Cerrar sesión del bot
+        if self.bot:
+            with contextlib.suppress(Exception):
+                session = getattr(self.bot, 'session', None)
+                if session and hasattr(session, 'close'):
+                    await session.close()
 
     @staticmethod
     def fmt_signal(sig: dict) -> str:
@@ -362,23 +401,73 @@ class TelegramNotifier:
 
     @staticmethod
     def fmt_stats(stats: Dict[str, Dict[str, int]]) -> str:
-        """Formatea estadísticas de operaciones (Pos/Neg/Even) por símbolo para Telegram (HTML)."""
+        """Formatea estadísticas de operaciones por símbolo para Telegram (HTML).
+
+        Se asume estructura: {symbol: {"pos": int, "neg": int, "even": int}}
+        """
         if not stats:
-            return "📊 No hay estadísticas aún."
-        lines = ["📊 <b>Estadísticas</b> (Pos/Neg/Even):"]
+            return (
+                "📊 Aún no hay estadísticas.\n"
+                "Cuando el bot encuentre una operación y la complete, aquí aparecerán tus estadísticas."
+            )
+
+        # Encabezado
+        lines = [
+            "📊 <b>Estadísticas</b>",
+            "Resumen por símbolo (Pos/Neg/Even, Total, WinRate):",
+        ]
+
         total_pos = 0
         total_neg = 0
         total_even = 0
+
+        # Para ranking por WinRate
+        per_symbol_metrics: List[Tuple[str, int, int, int, int, float]] = []  # (sym, pos, neg, even, total, winrate)
+
         # Ordenar símbolos alfabéticamente para consistencia
         for sym in sorted(stats.keys()):
-            pos = int((stats.get(sym) or {}).get("pos", 0))
-            neg = int((stats.get(sym) or {}).get("neg", 0))
-            even = int((stats.get(sym) or {}).get("even", 0))
+            data = (stats.get(sym) or {})
+            pos = int(data.get("pos", 0))
+            neg = int(data.get("neg", 0))
+            even = int(data.get("even", 0))
+            tot = pos + neg + even
+            winrate = (pos / tot * 100.0) if tot > 0 else 0.0
+
             total_pos += pos
             total_neg += neg
             total_even += even
-            lines.append(f"• <b>{sym}</b> — Pos: {pos}  Neg: {neg}  Even: {even}")
-        lines.append(f"— Totales: Pos={total_pos}  Neg={total_neg}  Even={total_even}")
+
+            per_symbol_metrics.append((sym, pos, neg, even, tot, winrate))
+
+            lines.append(
+                f"• <b>{sym}</b> — Pos: {pos}  Neg: {neg}  Even: {even}  | Total: {tot}  | WinRate: {winrate:.1f}%"
+            )
+
+        grand_total = total_pos + total_neg + total_even
+        overall_wr = (total_pos / grand_total * 100.0) if grand_total > 0 else 0.0
+
+        lines.append(
+            f"\n— <b>Totales</b>: Pos={total_pos}  Neg={total_neg}  Even={total_even}  | Total={grand_total}  | WinRate={overall_wr:.1f}%"
+        )
+
+        # Agregar mejores/peores símbolos por WinRate si hay suficientes operaciones
+        ranked = [m for m in per_symbol_metrics if m[4] > 0]
+        if ranked:
+            ranked.sort(key=lambda x: x[5], reverse=True)
+            best_sym, _, _, _, best_tot, best_wr = ranked[0][0], ranked[0][1], ranked[0][2], ranked[0][3], ranked[0][4], ranked[0][5]
+            worst_sym, _, _, _, worst_tot, worst_wr = ranked[-1][0], ranked[-1][1], ranked[-1][2], ranked[-1][3], ranked[-1][4], ranked[-1][5]
+            if len(ranked) >= 2 and (best_sym != worst_sym):
+                lines.append(
+                    f"— 🏆 Mejor símbolo: <b>{best_sym}</b> (Total={best_tot}, WR={best_wr:.1f}%)"
+                )
+                lines.append(
+                    f"— ⚠️ Peor símbolo: <b>{worst_sym}</b> (Total={worst_tot}, WR={worst_wr:.1f}%)"
+                )
+            else:
+                lines.append(
+                    f"— 🏆 Mejor símbolo: <b>{best_sym}</b> (Total={best_tot}, WR={best_wr:.1f}%)"
+                )
+
         return "\n".join(lines)
 
     @staticmethod
@@ -398,3 +487,95 @@ class TelegramNotifier:
             f"• Entrada: {ev.get('entry')}  →  Salida: <b>{ev.get('exit')}</b>\n"
             f"• PnL: <b>{ev.get('pnl')}</b>  Resultado: <b>{outcome}</b>\n"
         )
+
+
+if __name__ == "__main__":
+    # CLI para enviar mensajes rápidos por ID de chat/usuario
+    import argparse
+    import os
+
+    try:
+        # Cargar variables de entorno desde .env si existe
+        from dotenv import load_dotenv  # type: ignore
+        load_dotenv()
+    except Exception:
+        pass
+
+    parser = argparse.ArgumentParser(
+        description="Enviar un mensaje vía Telegram Bot a uno o varios IDs de chat/usuario.",
+        epilog=(
+            "Ejemplos:\n"
+            "  python -m bot.notify.telegram --user 123456789 --text 'Hola'\n"
+            "  python bot/notify/telegram.py -u 111 -u 222 -t 'Mensaje <b>en negrita</b>'\n"
+            "  TELEGRAM_BOT_TOKEN=xxxxx python -m bot.notify.telegram -u 111 --file ./mensaje.txt\n"
+        ),
+    )
+    parser.add_argument("-k", "--token", help="Token del bot (por defecto usa TELEGRAM_BOT_TOKEN del entorno)")
+    parser.add_argument(
+        "-u", "--user", dest="users", action="append", type=int, default=[],
+        help="ID de chat/usuario destino. Repetir opción para varios IDs (p.ej. -u 111 -u 222)",
+    )
+    parser.add_argument("-t", "--text", help="Texto del mensaje a enviar (HTML permitido por defecto)")
+    parser.add_argument("-f", "--file", dest="file_path", help="Ruta a archivo cuyo contenido se enviará como mensaje")
+    parser.add_argument("--no-html", action="store_true", help="No usar parse_mode=HTML al enviar")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Silenciar logs/errores por consola")
+
+    args = parser.parse_args()
+
+    token = args.token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    if not token:
+        # Intentar obtener desde la Config del proyecto (opcional)
+        try:
+            from bot.config import Config  # type: ignore
+            token = getattr(Config(), "telegram_token", "")
+        except Exception:
+            token = token
+
+    if not token:
+        raise SystemExit("Falta el token. Proporcione --token o defina TELEGRAM_BOT_TOKEN en el entorno o .env")
+
+    chat_ids = [int(x) for x in (args.users or []) if str(x).strip()]
+    if not chat_ids:
+        raise SystemExit("Debe especificar al menos un --user con el ID de chat/usuario")
+
+    text = args.text
+    if not text and args.file_path:
+        try:
+            with open(args.file_path, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except Exception as e:
+            raise SystemExit(f"No se pudo leer el archivo: {e}")
+
+    if not text:
+        raise SystemExit("Debe proporcionar --text o --file con el contenido del mensaje")
+
+    async def _cli_send_message():
+        bot = Bot(token, default=DefaultBotProperties(parse_mode=None if args.no_html else "HTML"))
+        try:
+            tasks = [bot.send_message(cid, text) for cid in chat_ids]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            if not args.quiet:
+                ok = sum(1 for r in results if not isinstance(r, Exception))
+                errs = [r for r in results if isinstance(r, Exception)]
+                print(f"Envíos OK: {ok} / {len(results)}")
+                if errs:
+                    print("Errores:")
+                    for i, e in enumerate(errs, 1):
+                        try:
+                            print(f"  {i}. {type(e).__name__}: {e}")
+                        except Exception:
+                            pass
+        finally:
+            # Cerrar la sesión HTTP del bot
+            session = getattr(bot, 'session', None)
+            if session and hasattr(session, 'close'):
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+
+    try:
+        asyncio.run(_cli_send_message())
+    except KeyboardInterrupt:
+        if not args.quiet:
+            print("Cancelado por el usuario.")

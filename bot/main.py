@@ -12,7 +12,16 @@ from bot.config import Config
 async def amain():
     """Crea e inicia la aplicación del bot."""
     app = App(Config())
-    await app.start()
+    shutdown_msg = (
+        "🚧 El bot se está deteniendo en breve.\n"
+        "Cuando vuelva en línea, deberás enviar /start para suscribirte nuevamente.\n"
+        "Gracias por usar BotPortillo."
+    )
+    try:
+        await app.start()
+    finally:
+        # Enviar aviso y apagar ordenadamente
+        await app.shutdown(broadcast_text=shutdown_msg)
 
 
 if __name__ == "__main__":

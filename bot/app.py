@@ -347,3 +347,60 @@ class App:
         for (sym, tf), q in self.kline_queues.items():
             tasks.append(asyncio.create_task(self._consume_kline(sym, tf, q)))
         await asyncio.gather(*tasks)
+
+    async def shutdown(self, broadcast_text: str | None = None):
+        """Apaga ordenadamente la aplicación y notifica a los suscriptores.
+
+        Args:
+            broadcast_text: Mensaje a enviar por Telegram antes de detener el bot.
+        """
+        # Detener consumidores/klines
+        for key, w in list(self.kline_workers.items()):
+            with contextlib.suppress(Exception):
+                await w.stop()
+        for t in list(self.kline_worker_tasks.values()):
+            t.cancel()
+            with contextlib.suppress(Exception):
+                await t
+        for t in list(self.kline_consumer_tasks.values()):
+            t.cancel()
+            with contextlib.suppress(Exception):
+                await t
+        self.kline_workers.clear()
+        self.kline_worker_tasks.clear()
+        self.kline_consumer_tasks.clear()
+        self.kline_queues.clear()
+        # Detener ticker/trade
+        for w in list(self.ticker_workers.values()):
+            with contextlib.suppress(Exception):
+                await w.stop()
+        for t in list(self.ticker_tasks.values()):
+            t.cancel()
+            with contextlib.suppress(Exception):
+                await t
+        self.ticker_workers.clear()
+        self.ticker_tasks.clear()
+        for w in list(self.trade_workers.values()):
+            with contextlib.suppress(Exception):
+                await w.stop()
+        for t in list(self.trade_tasks.values()):
+            t.cancel()
+            with contextlib.suppress(Exception):
+                await t
+        self.trade_workers.clear()
+        self.trade_tasks.clear()
+        # Avisar por Telegram (si existe)
+        notifier = getattr(self, 'notifier', None)
+        if notifier is not None:
+            if hasattr(notifier, 'stop') and callable(getattr(notifier, 'stop')):
+                with contextlib.suppress(Exception):
+                    await notifier.stop(broadcast_text=broadcast_text)
+            else:
+                # Fallback: enviar texto si se puede
+                if broadcast_text and hasattr(notifier, 'send_text'):
+                    with contextlib.suppress(Exception):
+                        await notifier.send_text(broadcast_text)
+        # Desbloquear start() si estaba esperando
+        ev = getattr(self, '_forever', None)
+        if isinstance(ev, asyncio.Event):
+            ev.set()
