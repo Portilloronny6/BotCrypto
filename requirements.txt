@@ -1,0 +1,5 @@
+websockets>=12.0
+numpy>=1.26
+pandas>=2.0
+aiogram>=3,<4
+python-dotenv>=1.0
