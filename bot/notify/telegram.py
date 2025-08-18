@@ -127,12 +127,13 @@ class TelegramNotifier:
             if not prev:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
             await msg.answer(
-                "👋 Bienvenido al <b>BotPortillo</b>\n\n"
+                "👋 Mamaguevo! Bienvenido al <b>BotPortillo</b>\n\n"
                 "✅ Has quedado suscrito a las notificaciones.\n"
                 "• Usa ⚙️ Configurar para elegir símbolo y temporalidad.\n"
                 "• Toca 📂 Posiciones abiertas para ver tus posiciones actuales.\n"
                 "• Revisa 📊 Estadísticas para ver tu rendimiento.\n\n"
-                "Escribe /stop para desuscribirte cuando quieras.",
+                "Escribe /stop para desuscribirte cuando quieras.\n\n"
+                "🔎 <i>Disclaimer:</i> este bot funciona mejor en temporalidades altas (≥ 1h).",
                 reply_markup=keyboard,
             )
 
@@ -350,9 +351,9 @@ class TelegramNotifier:
         return (
             f"📣 <b>{sig.get('type', 'SIGNAL')}</b>\n"
             f"• {sig.get('symbol')}  TF={sig.get('interval')}\n"
-            f"• Precio: <b>{sig.get('price')}</b>\n"
-            f"ADX={sig.get('adx')}  LB={sig.get('lazybear')}\n"
-            f"• EMAf/EMAs: {sig.get('ema_fast')}/{sig.get('ema_slow')}\nATR={sig.get('atr')}\n"
+            f"• Precio: <b>{sig.get('price')}</b>\n\n"
+            f"ADX={sig.get('adx')}\nLB={sig.get('lazybear')}\n"
+            f"EMAf/EMAs: {sig.get('ema_fast')}/{sig.get('ema_slow')}"
         )
 
     @staticmethod
