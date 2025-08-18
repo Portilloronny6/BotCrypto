@@ -67,8 +67,8 @@ if __name__ == "__main__":
 
         async def consumer():
             while True:
-                sym, interval, close_price, close_time = await q.get()
-                print(f"[KLINE CLOSE] {sym} {interval} close={close_price} t={close_time}")
+                sym, interval, o, h, l, c, t = await q.get()
+                print(f"[KLINE CLOSE] {sym} {interval} O={o} H={h} L={l} C={c} t={t}")
                 q.task_done()
 
         # Ejecuta el productor (WS) y el consumidor en paralelo

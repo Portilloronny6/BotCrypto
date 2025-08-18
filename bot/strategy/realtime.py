@@ -1,3 +1,4 @@
+import logging
 from collections import deque
 from typing import Optional
 
@@ -37,7 +38,7 @@ class StrategyRT:
         self.adx_hist.append(adx_v)
         lb_v = self.lb.update(h, l, c)  # aprox
         self.prev_close = c
-
+        # print(f"LB: {lb_v}, {self.adx_hist}, {adx_v}, {self._lb_prev}")
         if len(self.adx_hist) < 3:
             self._lb_prev = lb_v
             # reiniciar flags de cierre
@@ -94,7 +95,23 @@ class StrategyRT:
             "ema_fast": round(emaf, 2),
             "ema_slow": round(emas, 2),
             "atr": round(atr_v, 2) if atr_v is not None else None,
-            "adx": round(adx_v, 2) if adx_v is not None else None,
+            "adx": round(float(adx_v), 2),
             "lazybear": round(lb_v, 4),
             "closed_at": t,
         }
+
+    def update_only(self, ohlc: dict) -> None:
+        """Actualiza todos los indicadores sin evaluar condiciones de señal."""
+        o = float(ohlc["open"])
+        h = float(ohlc["high"])
+        l = float(ohlc["low"])
+        c = float(ohlc["close"])
+        # EMA/ATR/ADX/LazyBear incrementales
+        self.ema_fast.update(c)
+        self.ema_slow.update(c)
+        self.atr.update(h, l, self.prev_close)
+        adx_v = self.adx.update(h, l, c)
+        self.adx_hist.append(adx_v)
+        lb_v = self.lb.update(h, l, c)
+        self._lb_prev = lb_v
+        self.prev_close = c

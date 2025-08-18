@@ -28,6 +28,11 @@ class ConsoleNotifier:
         return "[SIGNAL] " + json.dumps(sig, ensure_ascii=False)
 
     @staticmethod
+    def fmt_telemetry(snapshot: dict) -> str:
+        """Formatea una telemetría de cierre de vela a una cadena legible."""
+        return "[TELEMETRY] " + json.dumps(snapshot, ensure_ascii=False)
+
+    @staticmethod
     def fmt_tp_sl(ev: dict) -> str:
         """Formatea un evento de TP/SL a una cadena legible."""
         return "[TP/SL] " + json.dumps(ev, ensure_ascii=False)

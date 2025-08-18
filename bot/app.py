@@ -10,17 +10,21 @@ Se encarga de:
 import asyncio
 import os
 import contextlib
+import logging
 from typing import Dict, Tuple
 
 from bot.config import Config, INTERVAL_MAP
 from bot.notify.console import ConsoleNotifier
 from bot.notify.telegram import TelegramNotifier
 from bot.positions.manager import PositionManager
+from bot.rest.bybit_rest import fetch_ohlcv
 from bot.strategy.realtime import StrategyRT
 from bot.utils.logging import setup_logging
 from bot.ws.kline_worker import KlineWorker
 from bot.ws.ticker_worker import TickerWorker
 from bot.ws.trade_worker import TradeWorker
+
+log = logging.getLogger("app")
 
 
 class App:
@@ -153,8 +157,9 @@ class App:
     async def _consume_kline(self, sym: str, tf: str, q: asyncio.Queue):
         """Consume cierres de vela de la cola y alimenta la estrategia.
 
-        Ahora recibe OHLC real desde KlineWorker. Mantiene compatibilidad con el
-        formato previo (solo close) por si hay productores antiguos.
+        Recibe OHLC real desde KlineWorker con formato ESTRICTO de 7 elementos:
+        (symbol, interval_code, open, high, low, close, close_time). No se admite
+        ningún otro formato.
 
         Args:
             sym: Símbolo.
@@ -164,15 +169,27 @@ class App:
         strat = self.strategies[(sym, tf)]
         while True:
             item = await q.get()
-            # Formatos soportados:
+            # Formato soportado (estricto):
             # - (symbol, interval_code, open, high, low, close, close_time)
-            # - (symbol, interval_code, close, close_time) [legacy]
-            if isinstance(item, (list, tuple)) and len(item) >= 7:
+            if isinstance(item, (list, tuple)) and len(item) == 7:
                 _, _, o, h, l, c, t = item
             else:
-                _, _, c, t = item
-                o = h = l = c
-            ohlc = {"open": float(o), "high": float(h), "low": float(l), "close": float(c), "closed_at": int(t)}
+                log.warning("[KLINE] Item inválido (se requieren 7 elementos) en cola %s %s: %r", sym, tf, item)
+                q.task_done()
+                continue
+
+            try:
+                o = float(o)
+                h = float(h)
+                l = float(l)
+                c = float(c)
+                t = int(t)
+            except Exception as e:
+                log.warning("[KLINE] No se pudo castear OHLC para %s %s: %r (err=%s)", sym, tf, item, e)
+                q.task_done()
+                continue
+
+            ohlc = {"open": o, "high": h, "low": l, "close": c, "closed_at": t}
             sig = strat.on_candle_close(ohlc)
             # Si hay posiciones abiertas en este símbolo/TF, no enviar nuevas señales ni abrir más posiciones
             if sig and not self.pm.has_open(sym, tf):
@@ -208,7 +225,8 @@ class App:
                         "meta": p.meta or {},
                         "type": "OPEN",
                     }
-                    msg_open = self.notifier.fmt_open(open_event) if hasattr(self.notifier, 'fmt_open') else str(open_event)
+                    msg_open = self.notifier.fmt_open(open_event) if hasattr(self.notifier, 'fmt_open') else str(
+                        open_event)
                     subs = getattr(self.notifier, 'subscriptions', None)
                     has_target = False
                     if isinstance(subs, dict):
@@ -234,7 +252,8 @@ class App:
                     if should_close:
                         close_ev = self.pm.close(sym, tf, exit_price=float(c), closed_at=int(t))
                         if close_ev:
-                            msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
+                            msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier,
+                                                                                     'fmt_close') else str(close_ev)
                             subs = getattr(self.notifier, 'subscriptions', None)
                             has_target = False
                             if isinstance(subs, dict):
@@ -290,10 +309,14 @@ class App:
             self.kline_queues[key] = asyncio.Queue(maxsize=self.cfg.queue_maxsize)
         if key not in self.strategies:
             self.strategies[key] = StrategyRT(sym, tf, refractory_seconds=self.cfg.refractory_seconds)
-        # Crear worker y lanzar tareas
+        # Warmup opcional antes de iniciar WS y lanzar consumidor
         interval_code = INTERVAL_MAP.get(tf)
         if not interval_code:
             raise ValueError(f"Timeframe no soportado: {tf}")
+        if self.cfg.warmup_enabled:
+            with contextlib.suppress(Exception):
+                await self._warmup_one(self.cfg.market, sym, interval_code, tf)
+        # Crear worker y lanzar tareas
         kw = KlineWorker(
             market=self.cfg.market,
             symbol=sym,
@@ -378,7 +401,7 @@ class App:
             self._forever = asyncio.Event()
             await self._forever.wait()
             return
-        # Modo consola: iniciar todo como antes
+        # Modo consola
         await self.notifier.start()
         tasks = []
         tasks += [asyncio.create_task(w.run()) for w in self.kline_workers.values()]
@@ -444,3 +467,27 @@ class App:
         ev = getattr(self, '_forever', None)
         if isinstance(ev, asyncio.Event):
             ev.set()
+
+    async def _warmup_one(self, category: str, sym: str, interval_code: str, tf: str):
+        strat = self.strategies[(sym, tf)]
+        try:
+            candles = await fetch_ohlcv(category, sym, interval_code, limit=self.cfg.warmup_limit)
+            for ohlc in candles:
+                strat.update_only(ohlc)
+            try:
+                log.info(f"Warmup completado: {sym} {tf} ({len(candles)} velas)")
+            except Exception:
+                pass
+        except Exception as e:
+            log.warning(f"Warmup falló para {sym} {tf}: {e}")
+
+    async def _warmup_all(self):
+        if not self.cfg.warmup_enabled:
+            return
+        category = self.cfg.market  # 'spot' | 'linear' | 'inverse'
+        tasks = []
+        for sym, tfs in self.cfg.symbols_by_tf.items():
+            for tf in tfs:
+                interval_code = INTERVAL_MAP[tf]
+                tasks.append(self._warmup_one(category, sym, interval_code, tf))
+        await asyncio.gather(*tasks, return_exceptions=True)

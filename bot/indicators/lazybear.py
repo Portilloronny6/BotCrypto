@@ -30,6 +30,7 @@ class LazyBearState:
         self.l = deque(maxlen=length_KC)
         self.c = deque(maxlen=length_KC)
         self.clong = deque(maxlen=length)
+        self.sqz = deque(maxlen=length_KC)
 
     def update(self, high: float, low: float, close: float) -> float:
         # actualiza buffers
@@ -53,10 +54,15 @@ class LazyBearState:
         # media de (highest+lowest)/2 sobre ventana KC
         m1 = (h_arr.max() + l_arr.min()) / 2.0
         sqz = close - (m1 + m_avg) / 2.0
-        # regresión lineal al final de la ventana KC
-        y = np.arange(self.length_KC)
-        z = np.array(self.c, dtype=float)
+        self.sqz.append(sqz)
+        z = np.array(self.sqz, dtype=float)
+        n = len(z)
+        # Si aún no hay suficientes puntos para una recta (mínimo 2), devuelve el último valor (o 0)
+        if n < 2:
+            return float(z[-1]) if n else 0.0
+        # Ajustar regresión con la longitud real disponible
+        y = np.arange(n)
         slope, intercept = np.polyfit(y, z, 1)
-        sqz_lr = slope * (self.length_KC - 1) + intercept
-        # el valor que usamos es la diferencia sqz vs su regresión (dirección/intensidad)
-        return float(sqz_lr - m_avg)
+        sqz_lr = slope * (n - 1) + intercept
+        # devolvemos la regresión de la serie SQZ (coincide con tu versión original basada en rolling.apply)
+        return float(sqz_lr)

@@ -39,10 +39,10 @@ class Config:
 
     market: str = os.getenv("MARKET", "spot")  # spot|linear|inverse
     symbols_by_tf: Dict[str, List[str]] = field(default_factory=lambda: {
-        "BTCUSDT": ["15m", "1h", "4h", "1d", "1w", "1M"],
-        "ETHUSDT": ["15m", "1h", "4h", "1d", "1w", "1M"],
-        "BNBUSDT": ["15m", "1h", "4h", "1d", "1w", "1M"],
-        "THETAUSDT": ["15m", "1h", "4h", "1d", "1w", "1M"],
+        "BTCUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
+        "ETHUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
+        "BNBUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
+        "THETAUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
     })
     telegram_token: str = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     use_trades_for_tpsl: bool = os.getenv("USE_TRADES_FOR_TPSL", "0") == "1"
@@ -57,3 +57,5 @@ class Config:
     ws_ping_interval: int = 20
     ws_ping_timeout: int = 20
     bybit_ping_heartbeat: int = 20
+    warmup_enabled: bool = os.getenv("WARMUP_ENABLED", "1") == "1"
+    warmup_limit: int = int(os.getenv("WARMUP_LIMIT", 200))

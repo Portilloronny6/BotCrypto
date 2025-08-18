@@ -5,7 +5,8 @@ import contextlib
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, \
+    CallbackQuery
 from dataclasses import dataclass, field
 from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable
 
@@ -39,7 +40,9 @@ class TelegramNotifier:
     on_unsubscribe: Optional[Callable[[str, str], Awaitable[None]]] = None
     # Símbolos y TF disponibles en el flujo de configuración (se sobreescriben desde App)
     allowed_symbols: List[str] = field(default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "THETAUSDT"])
-    tf_choices: List[Tuple[str, str]] = field(default_factory=lambda: [("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"), ("1w", "1w"), ("1M", "1M")])
+    tf_choices: List[Tuple[str, str]] = field(
+        default_factory=lambda: [("1m", "1m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"), ("1w", "1w"),
+                                 ("1M", "1M")])
     # Selección temporal (por chat) durante el flujo de inline buttons
     _pending_symbol: Dict[int, str] = field(default_factory=dict)
     # Registro periódico de altas/bajas del bot
@@ -87,7 +90,8 @@ class TelegramNotifier:
                     # Limpiar buffers para el próximo ciclo
                     self._recent_subscribed.clear()
                     self._recent_unsubscribed.clear()
-                    mins = int(self.log_interval_seconds // 60) if self.log_interval_seconds >= 60 else self.log_interval_seconds
+                    mins = int(
+                        self.log_interval_seconds // 60) if self.log_interval_seconds >= 60 else self.log_interval_seconds
                     header = f"[Telegram] Altas/bajas en últimos {mins} {'min' if mins != 1 else 'min'}:"
                     lines = [header]
                     if subs:
@@ -198,7 +202,8 @@ class TelegramNotifier:
                     row = []
             if row:
                 rows.append(row)
-            await call.message.edit_text(f"Símbolo: <b>{sym}</b>\nAhora elige la temporalidad:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            await call.message.edit_text(f"Símbolo: <b>{sym}</b>\nAhora elige la temporalidad:",
+                                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
             await call.answer()
 
         @self.dp.callback_query(F.data.startswith("tf:"))
@@ -213,7 +218,8 @@ class TelegramNotifier:
             if (sym, tf_internal) in subs:
                 # No agregar duplicado, avisar
                 await call.answer("Ya existe esta suscripción.", show_alert=True)
-                await call.message.edit_text(f"⚠️ Ya estás suscrito a <b>{sym}</b> — TF=<b>{tf_internal}</b>.\nUsa ⚙️ Configurar para agregar otras combinaciones.")
+                await call.message.edit_text(
+                    f"⚠️ Ya estás suscrito a <b>{sym}</b> — TF=<b>{tf_internal}</b>.\nUsa ⚙️ Configurar para agregar otras combinaciones.")
                 return
             subs.add((sym, tf_internal))
             # Notificar al orquestador para activar stream bajo demanda
@@ -223,7 +229,8 @@ class TelegramNotifier:
                 except Exception:
                     pass
             # Confirmar al usuario
-            await call.message.edit_text(f"✅ Suscripción guardada: <b>{sym}</b> — TF=<b>{tf_internal}</b>\nPuedes agregar más pares/TF desde ⚙️ Configurar.")
+            await call.message.edit_text(
+                f"✅ Suscripción guardada: <b>{sym}</b> — TF=<b>{tf_internal}</b>\nPuedes agregar más pares/TF desde ⚙️ Configurar.")
             await call.answer("Suscripción guardada")
 
         @self.dp.message(F.text == "📂 Posiciones abiertas")
@@ -343,7 +350,8 @@ class TelegramNotifier:
         return (
             f"📣 <b>{sig.get('type', 'SIGNAL')}</b>\n"
             f"• {sig.get('symbol')}  TF={sig.get('interval')}\n"
-            f"• Precio: <b>{sig.get('price')}</b>\nADX={sig.get('adx')}\n"
+            f"• Precio: <b>{sig.get('price')}</b>\n"
+            f"ADX={sig.get('adx')}  LB={sig.get('lazybear')}\n"
             f"• EMAf/EMAs: {sig.get('ema_fast')}/{sig.get('ema_slow')}\nATR={sig.get('atr')}\n"
         )
 
@@ -403,70 +411,72 @@ class TelegramNotifier:
     def fmt_stats(stats: Dict[str, Dict[str, int]]) -> str:
         """Formatea estadísticas de operaciones por símbolo para Telegram (HTML).
 
-        Se asume estructura: {symbol: {"pos": int, "neg": int, "even": int}}
+        Estructura esperada: {symbol: {"pos": int, "neg": int, "even": int}}
+        Renderiza una tabla monoespaciada en <pre> para buena alineación.
         """
         if not stats:
             return (
                 "📊 Aún no hay estadísticas.\n"
-                "Cuando el bot encuentre una operación y la complete, aquí aparecerán tus estadísticas."
+                "Cuando el bot complete una operación, aquí aparecerán tus estadísticas."
             )
 
-        # Encabezado
-        lines = [
-            "📊 <b>Estadísticas</b>",
-            "Resumen por símbolo (Pos/Neg/Even, Total, WinRate):",
-        ]
+        # Agrega filas por símbolo
+        rows: List[Tuple[str, int, int, int, int, float]] = []  # (sym, pos, neg, even, tot, wr)
+        total_pos = total_neg = total_even = 0
 
-        total_pos = 0
-        total_neg = 0
-        total_even = 0
-
-        # Para ranking por WinRate
-        per_symbol_metrics: List[Tuple[str, int, int, int, int, float]] = []  # (sym, pos, neg, even, total, winrate)
-
-        # Ordenar símbolos alfabéticamente para consistencia
         for sym in sorted(stats.keys()):
-            data = (stats.get(sym) or {})
+            data = stats.get(sym) or {}
             pos = int(data.get("pos", 0))
             neg = int(data.get("neg", 0))
             even = int(data.get("even", 0))
             tot = pos + neg + even
-            winrate = (pos / tot * 100.0) if tot > 0 else 0.0
-
+            wr = (pos / tot * 100.0) if tot > 0 else 0.0
+            rows.append((sym, pos, neg, even, tot, wr))
             total_pos += pos
             total_neg += neg
             total_even += even
 
-            per_symbol_metrics.append((sym, pos, neg, even, tot, winrate))
-
-            lines.append(
-                f"• <b>{sym}</b> — Pos: {pos}  Neg: {neg}  Even: {even}  | Total: {tot}  | WinRate: {winrate:.1f}%"
-            )
-
         grand_total = total_pos + total_neg + total_even
         overall_wr = (total_pos / grand_total * 100.0) if grand_total > 0 else 0.0
 
-        lines.append(
-            f"\n— <b>Totales</b>: Pos={total_pos}  Neg={total_neg}  Even={total_even}  | Total={grand_total}  | WinRate={overall_wr:.1f}%"
-        )
+        # Anchos de columna dinámicos (para alinear)
+        sym_w = max(len("Símbolo"), max(len(r[0]) for r in rows))
+        pos_w = max(len("Pos"), max(len(str(r[1])) for r in rows), 3)
+        neg_w = max(len("Neg"), max(len(str(r[2])) for r in rows), 3)
+        eve_w = max(len("Even"), max(len(str(r[3])) for r in rows), 4)
+        tot_w = max(len("Tot"), max(len(str(r[4])) for r in rows), 3)
+        wr_w = max(len("WR"), 6)  # "100.0%" cabe en 6
 
-        # Agregar mejores/peores símbolos por WinRate si hay suficientes operaciones
-        ranked = [m for m in per_symbol_metrics if m[4] > 0]
+        header = f"{'Símbolo':<{sym_w}}  {'Pos':>{pos_w}}  {'Neg':>{neg_w}}  {'Even':>{eve_w}}  {'Tot':>{tot_w}}  {'WR':>{wr_w}}"
+        body_lines = [
+            f"{sym:<{sym_w}}  {pos:>{pos_w}}  {neg:>{neg_w}}  {even:>{eve_w}}  {tot:>{tot_w}}  {wr:>{wr_w - 1}.1f}%"
+            for (sym, pos, neg, even, tot, wr) in rows
+        ]
+
+        table = "<pre>" + "\n".join([header] + body_lines) + "</pre>"
+
+        # Mejores/peores por WinRate (si hay datos)
+        ranked = [r for r in rows if r[4] > 0]
+        extras: List[str] = []
         if ranked:
             ranked.sort(key=lambda x: x[5], reverse=True)
-            best_sym, _, _, _, best_tot, best_wr = ranked[0][0], ranked[0][1], ranked[0][2], ranked[0][3], ranked[0][4], ranked[0][5]
-            worst_sym, _, _, _, worst_tot, worst_wr = ranked[-1][0], ranked[-1][1], ranked[-1][2], ranked[-1][3], ranked[-1][4], ranked[-1][5]
-            if len(ranked) >= 2 and (best_sym != worst_sym):
-                lines.append(
-                    f"— 🏆 Mejor símbolo: <b>{best_sym}</b> (Total={best_tot}, WR={best_wr:.1f}%)"
-                )
-                lines.append(
-                    f"— ⚠️ Peor símbolo: <b>{worst_sym}</b> (Total={worst_tot}, WR={worst_wr:.1f}%)"
-                )
-            else:
-                lines.append(
-                    f"— 🏆 Mejor símbolo: <b>{best_sym}</b> (Total={best_tot}, WR={best_wr:.1f}%)"
-                )
+            best_sym, _, _, _, best_tot, best_wr = ranked[0]
+            extras.append(f"🏆 Mejor símbolo: <b>{best_sym}</b> (Total={best_tot}, WR={best_wr:.1f}%)")
+            if len(ranked) > 1:
+                worst_sym, _, _, _, worst_tot, worst_wr = ranked[-1]
+                if worst_sym != best_sym:
+                    extras.append(f"⚠️ Peor símbolo: <b>{worst_sym}</b> (Total={worst_tot}, WR={worst_wr:.1f}%)")
+
+        totals = (
+            f"— <b>Totales</b>: 🟢 {total_pos}  🔴 {total_neg}  ➖ {total_even}  | "
+            f"Total={grand_total}  | WR={overall_wr:.1f}%"
+        )
+
+        lines = [
+                    "📊 <b>Estadísticas</b>",
+                    table,
+                    totals,
+                ] + extras
 
         return "\n".join(lines)
 
@@ -497,6 +507,7 @@ if __name__ == "__main__":
     try:
         # Cargar variables de entorno desde .env si existe
         from dotenv import load_dotenv  # type: ignore
+
         load_dotenv()
     except Exception:
         pass
@@ -527,6 +538,7 @@ if __name__ == "__main__":
         # Intentar obtener desde la Config del proyecto (opcional)
         try:
             from bot.config import Config  # type: ignore
+
             token = getattr(Config(), "telegram_token", "")
         except Exception:
             token = token
@@ -548,6 +560,7 @@ if __name__ == "__main__":
 
     if not text:
         raise SystemExit("Debe proporcionar --text o --file con el contenido del mensaje")
+
 
     async def _cli_send_message():
         bot = Bot(token, default=DefaultBotProperties(parse_mode=None if args.no_html else "HTML"))
@@ -573,6 +586,7 @@ if __name__ == "__main__":
                     await session.close()
                 except Exception:
                     pass
+
 
     try:
         asyncio.run(_cli_send_message())
