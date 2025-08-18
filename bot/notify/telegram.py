@@ -1,11 +1,12 @@
 import asyncio
+import logging
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from dataclasses import dataclass, field
-from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable, Union
+from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable
 
 
 @dataclass
@@ -37,11 +38,70 @@ class TelegramNotifier:
     tf_choices: List[Tuple[str, str]] = field(default_factory=lambda: [("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"), ("1w", "1w"), ("1M", "1M")])
     # Selección temporal (por chat) durante el flujo de inline buttons
     _pending_symbol: Dict[int, str] = field(default_factory=dict)
+    # Registro periódico de altas/bajas del bot
+    log_interval_seconds: int = 600
+    _recent_subscribed: List[Tuple[int, str]] = field(default_factory=list)
+    _recent_unsubscribed: List[Tuple[int, str]] = field(default_factory=list)
 
     async def start(self):
         """Inicializa bot/dispatcher, registra handlers y lanza el polling."""
         self.bot = Bot(self.token, default=DefaultBotProperties(parse_mode='HTML'))
         self.dp = Dispatcher()
+
+        # Helper para obtener una etiqueta legible del usuario/chat (para logs)
+        def _label_from_message(msg: Message) -> str:
+            try:
+                user = getattr(msg, 'from_user', None)
+                if user:
+                    username = getattr(user, 'username', None)
+                    if username:
+                        return f"@{username}"
+                    first = getattr(user, 'first_name', '') or ''
+                    last = getattr(user, 'last_name', '') or ''
+                    name = f"{first} {last}".strip()
+                    if name:
+                        return name
+                chat = getattr(msg, 'chat', None)
+                if chat:
+                    title = getattr(chat, 'title', None)
+                    if title:
+                        return str(title)
+            except Exception:
+                pass
+            try:
+                return str(msg.chat.id)
+            except Exception:
+                return "unknown"
+
+        # Tarea en segundo plano que emite resumen de altas/bajas cada X minutos
+        async def _subscriptions_logger_loop():
+            while True:
+                try:
+                    await asyncio.sleep(self.log_interval_seconds)
+                    subs = list(self._recent_subscribed)
+                    unsubs = list(self._recent_unsubscribed)
+                    # Limpiar buffers para el próximo ciclo
+                    self._recent_subscribed.clear()
+                    self._recent_unsubscribed.clear()
+                    mins = int(self.log_interval_seconds // 60) if self.log_interval_seconds >= 60 else self.log_interval_seconds
+                    header = f"[Telegram] Altas/bajas en últimos {mins} {'min' if mins != 1 else 'min'}:"
+                    lines = [header]
+                    if subs:
+                        lines.append("Altas:")
+                        for cid, label in subs:
+                            lines.append(f"  + {label} (id={cid})")
+                    else:
+                        lines.append("Altas: Ninguna")
+                    if unsubs:
+                        lines.append("Bajas:")
+                        for cid, label in unsubs:
+                            lines.append(f"  - {label} (id={cid})")
+                    else:
+                        lines.append("Bajas: Ninguna")
+                    lines.append(f"Activos ahora: {len(self.chat_ids)}")
+                    logging.info("\n".join(lines))
+                except Exception:
+                    logging.exception("Error registrando resumen de suscripciones")
 
         keyboard = ReplyKeyboardMarkup(
             keyboard=[
@@ -54,13 +114,19 @@ class TelegramNotifier:
         @self.dp.message(CommandStart())
         async def handle_start(msg: Message):
             """Suscribe el chat que envía /start y confirma por mensaje."""
+            prev = msg.chat.id in self.chat_ids
             self.chat_ids.add(msg.chat.id)
+            if not prev:
+                self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
             await msg.answer("✅ Suscrito. Usa ⚙️ Configurar para elegir símbolo y temporalidad. /stop para salir.", reply_markup=keyboard)
 
         @self.dp.message(F.text == "/stop")
         async def handle_stop(msg: Message):
             """Desuscribe el chat que envía /stop, limpia sus suscripciones y notifica al orquestador."""
+            was = msg.chat.id in self.chat_ids
             self.chat_ids.discard(msg.chat.id)
+            if was:
+                self._recent_unsubscribed.append((msg.chat.id, _label_from_message(msg)))
             chat_id = msg.chat.id
             removed = list(self.subscriptions.pop(chat_id, set()))
             # Notificar al orquestador por cada (sym, tf) removido
@@ -75,7 +141,10 @@ class TelegramNotifier:
         @self.dp.message(F.text == "⚙️ Configurar")
         async def handle_config(msg: Message):
             """Inicia el flujo de configuración: primero elige símbolo."""
+            prev = msg.chat.id in self.chat_ids
             self.chat_ids.add(msg.chat.id)
+            if not prev:
+                self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
             # Teclado inline con símbolos
             rows = []
             row = []
@@ -92,7 +161,20 @@ class TelegramNotifier:
         async def handle_sym(call: CallbackQuery):
             sym = call.data.split(":", 1)[1].upper()
             chat_id = call.message.chat.id if call.message else call.from_user.id
+            prev = chat_id in self.chat_ids
             self.chat_ids.add(chat_id)
+            if not prev:
+                # primer contacto con el bot vía callback
+                # intentar componer etiqueta desde el mensaje original del callback
+                label_msg = call.message if call and call.message else None
+                if label_msg is not None:
+                    try:
+                        lbl = _label_from_message(label_msg)
+                    except Exception:
+                        lbl = str(chat_id)
+                else:
+                    lbl = str(chat_id)
+                self._recent_subscribed.append((chat_id, lbl))
             self._pending_symbol[chat_id] = sym
             # Mostrar siguientes opciones de TF
             rows = []
@@ -185,8 +267,8 @@ class TelegramNotifier:
                 lines.append(f"• <b>{sym}</b> — TF=<b>{tf}</b>")
             await msg.answer("\n".join(lines))
 
-        # polling en tarea independiente
-        import asyncio
+        # tareas en segundo plano: logger y polling
+        asyncio.create_task(_subscriptions_logger_loop())
         asyncio.create_task(self.dp.start_polling(self.bot))
 
     async def send_text(self, text: str):

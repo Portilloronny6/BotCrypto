@@ -73,13 +73,13 @@ class StrategyRT:
         # Condición BUY
         cond_long = (
                 (darkred and adx_neg_slope) or
-                (green and adx_pos_slope)
+                (green and (adx_pos_slope or adx_neg_slope))
         )
 
         # Condición SELL (short)
         cond_short = (
                 (darkgreen and adx_neg_slope) or
-                (red and adx_pos_slope)
+                (red and adx_pos_slope or adx_neg_slope)
         )
 
         if not (cond_long or cond_short):
