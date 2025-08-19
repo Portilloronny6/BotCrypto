@@ -1,4 +1,4 @@
-# src/bot/rest/bybit_rest.py
+import logging
 import ssl, socket
 from typing import List, Dict, Any
 
@@ -6,6 +6,7 @@ import aiohttp
 import certifi
 
 BASE_URL = "https://api.bybit.com"
+
 
 async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 200) -> List[Dict[str, Any]]:
     """
@@ -24,8 +25,8 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
             async with session.get(url, params=params) as resp:
                 resp.raise_for_status()
                 data = await resp.json()
-    except Exception:
-        # Si hay cualquier problema de red/HTTP/JSON, devolvemos [] para que el warmup continúe silenciosamente
+    except Exception as e:
+        logging.error("Error al obtener candles: %s", e)
         return []
 
     # Validar retCode de Bybit; si no es éxito, no hay datos útiles
@@ -33,7 +34,8 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
         ret_code = data.get("retCode")
         if ret_code not in (0, "0", None):
             return []
-    except Exception:
+    except Exception as e:
+        logging.error("Error al validar retCode: %s", e)
         pass
 
     result = data.get("result") or {}
@@ -46,14 +48,17 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
         # Formato esperado en v5: [start, open, high, low, close, volume, turnover]
         try:
             start = int(row[0])
-            o = float(row[1]); h = float(row[2]); l = float(row[3]); c = float(row[4])
+            o = float(row[1]);
+            h = float(row[2]);
+            l = float(row[3]);
+            c = float(row[4])
             end = start  # Bybit da start ms; para warmup usamos start como closed_at
         except Exception:
             try:
                 start = int(row.get("start") or row.get("t") or 0)
                 o = float(row.get("open") or row.get("o"))
                 h = float(row.get("high") or row.get("h"))
-                l = float(row.get("low")  or row.get("l"))
+                l = float(row.get("low") or row.get("l"))
                 c = float(row.get("close") or row.get("c"))
                 end = int(row.get("end") or row.get("T") or start)
             except Exception:

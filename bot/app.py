@@ -515,7 +515,6 @@ class App:
         strat = self.strategies[(sym, tf)]
         try:
             candles = await fetch_ohlcv(category, sym, interval_code, limit=self.cfg.warmup_limit)
-            print(interval_code)
             for ohlc in candles:
                 strat.update_only(ohlc)
             try:
