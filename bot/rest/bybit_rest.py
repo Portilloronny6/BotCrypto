@@ -6,7 +6,9 @@ from typing import List, Dict, Any
 import aiohttp
 import certifi
 
-BASE_URLS = [u.strip() for u in os.getenv("BYBIT_BASE_URLS", "https://api.bybit.com,https://api.bytick.com").split(",")
+BASE_URLS = [u.strip() for u in
+             os.getenv("BYBIT_BASE_URLS", "https://api.bybit.com,https://api.bytick.com,https://api.bybit.kz").split(
+                 ",")
              if u.strip()]
 
 
@@ -15,12 +17,14 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
     Trae candles v5/market/kline (público). Devuelve lista de dicts:
     {symbol, interval, open, high, low, close, start, closed_at} ordenada asc.
     Usa múltiples endpoints y proxy opcional para evitar 403 en algunos hostings.
+    Mantiene UNA sola sesión para todos los intentos (evita "Session is closed").
     """
     params = {"category": category, "symbol": symbol.upper(), "interval": interval, "limit": str(limit)}
 
     ssl_ctx = ssl.create_default_context(cafile=certifi.where())
     connector = aiohttp.TCPConnector(ssl=ssl_ctx, family=socket.AF_INET)
-    timeout = aiohttp.ClientTimeout(total=15)
+    # Un poco más de margen por latencias en hosting
+    timeout = aiohttp.ClientTimeout(total=25)
 
     proxy = os.getenv("BYBIT_PROXY") or os.getenv("HTTPS_PROXY") or None
     headers = {
@@ -30,10 +34,10 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
 
     last_error: str | None = None
 
-    for base in BASE_URLS:
-        url = f"{base}/v5/market/kline"
-        try:
-            async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=True) as session:
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=True) as session:
+        for base in BASE_URLS:
+            url = f"{base}/v5/market/kline"
+            try:
                 async with session.get(url, params=params, proxy=proxy, headers=headers) as resp:
                     if resp.status == 403:
                         logging.warning("Bybit REST 403 Forbidden en %s — intento con siguiente endpoint...", base)
@@ -41,58 +45,58 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
                         continue
                     resp.raise_for_status()
                     data = await resp.json()
-        except aiohttp.ClientResponseError as e:
-            last_error = f"{e.status} {e.message}"
-            logging.warning("Bybit REST error %s en %s", e.status, base)
-            continue
-        except Exception as e:
-            last_error = str(e)
-            logging.warning("Bybit REST excepción en %s: %s", base, e)
-            continue
-
-        # Validar retCode de Bybit; si no es éxito, prueba siguiente endpoint
-        try:
-            ret_code = data.get("retCode") if isinstance(data, dict) else None
-            if ret_code not in (0, "0", None):
-                logging.warning("Bybit retCode=%s en %s", ret_code, base)
+            except aiohttp.ClientResponseError as e:
+                last_error = f"{e.status} {e.message}"
+                logging.warning("Bybit REST error %s en %s", e.status, base)
                 continue
-        except Exception as e:
-            logging.warning("Error al validar retCode en %s: %s", base, e)
-            continue
+            except Exception as e:
+                last_error = str(e)
+                logging.warning("Bybit REST excepción en %s: %s", base, e)
+                continue
 
-        result = data.get("result") or {}
-        items = result.get("list") or []
-        if isinstance(items, dict):  # por si viniera anidado
-            items = items.get("list", [])
-
-        out: List[Dict[str, Any]] = []
-        for row in items:
-            # Formato esperado en v5: [start, open, high, low, close, volume, turnover]
+            # Validar retCode de Bybit; si no es éxito, prueba siguiente endpoint
             try:
-                start = int(row[0])
-                o = float(row[1]);
-                h = float(row[2]);
-                l = float(row[3]);
-                c = float(row[4])
-                end = start  # Bybit da start ms; para warmup usamos start como closed_at
-            except Exception:
-                try:
-                    start = int(row.get("start") or row.get("t") or 0)
-                    o = float(row.get("open") or row.get("o"))
-                    h = float(row.get("high") or row.get("h"))
-                    l = float(row.get("low") or row.get("l"))
-                    c = float(row.get("close") or row.get("c"))
-                    end = int(row.get("end") or row.get("T") or start)
-                except Exception:
+                ret_code = data.get("retCode") if isinstance(data, dict) else None
+                if ret_code not in (0, "0", None):
+                    logging.warning("Bybit retCode=%s en %s", ret_code, base)
                     continue
-            out.append({
-                "symbol": symbol.upper(), "interval": interval,
-                "open": o, "high": h, "low": l, "close": c,
-                "start": start, "closed_at": end
-            })
+            except Exception as e:
+                logging.warning("Error al validar retCode en %s: %s", base, e)
+                continue
 
-        out.sort(key=lambda x: x["start"])
-        return out
+            result = data.get("result") or {}
+            items = result.get("list") or []
+            if isinstance(items, dict):  # por si viniera anidado
+                items = items.get("list", [])
+
+            out: List[Dict[str, Any]] = []
+            for row in items:
+                # Formato esperado en v5: [start, open, high, low, close, volume, turnover]
+                try:
+                    start = int(row[0])
+                    o = float(row[1])
+                    h = float(row[2])
+                    l = float(row[3])
+                    c = float(row[4])
+                    end = start  # Bybit da start ms; para warmup usamos start como closed_at
+                except Exception:
+                    try:
+                        start = int(row.get("start") or row.get("t") or 0)
+                        o = float(row.get("open") or row.get("o"))
+                        h = float(row.get("high") or row.get("h"))
+                        l = float(row.get("low") or row.get("l"))
+                        c = float(row.get("close") or row.get("c"))
+                        end = int(row.get("end") or row.get("T") or start)
+                    except Exception:
+                        continue
+                out.append({
+                    "symbol": symbol.upper(), "interval": interval,
+                    "open": o, "high": h, "low": l, "close": c,
+                    "start": start, "closed_at": end
+                })
+
+            out.sort(key=lambda x: x["start"])
+            return out
 
     logging.error("Error al obtener candles (fallaron todos los endpoints): %s", last_error)
     return []
