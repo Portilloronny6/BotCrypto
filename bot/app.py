@@ -11,7 +11,7 @@ import asyncio
 import os
 import contextlib
 import logging
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Any
 
 from bot.config import Config, INTERVAL_MAP
 from bot.notify.console import ConsoleNotifier
@@ -68,6 +68,7 @@ class App:
                 self.cfg.telegram_token,
                 get_open_positions=self.pm.list_open,
                 get_stats=self.pm.get_stats,
+                get_indicators=self.get_indicators_snapshot,
             )
             self._use_on_demand = True
         else:
@@ -329,6 +330,48 @@ class App:
         self.kline_worker_tasks[key] = asyncio.create_task(kw.run())
         self.kline_consumer_tasks[key] = asyncio.create_task(self._consume_kline(sym, tf, self.kline_queues[key]))
 
+    def get_indicators_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        """Devuelve snapshot de indicadores actuales por símbolo y TF.
+
+        Estructura:
+            {
+              "BTCUSDT": {
+                 "1m": {"price": ..., "ema_fast": ..., "ema_slow": ..., "atr": ..., "adx": ..., "lazybear": ...},
+                 "15m": {...}
+              },
+              ...
+            }
+        """
+        out: Dict[str, Dict[str, Any]] = {}
+        try:
+            for (sym, tf), strat in self.strategies.items():
+                try:
+                    vals: Dict[str, Any] = {
+                        "price": round(float(strat.prev_close), 2) if getattr(strat, "prev_close",
+                                                                              None) is not None else None,
+                        "ema_fast": round(float(strat.ema_fast.value), 2) if getattr(strat.ema_fast, "value",
+                                                                                     None) is not None else None,
+                        "ema_slow": round(float(strat.ema_slow.value), 2) if getattr(strat.ema_slow, "value",
+                                                                                     None) is not None else None,
+                        "atr": round(float(strat.atr.value), 2) if getattr(strat.atr, "value",
+                                                                           None) is not None else None,
+                        "adx": round(float(strat.adx.adx), 2) if getattr(strat.adx, "adx", None) is not None else None,
+                        "lazybear": round(float(getattr(strat, "_lb_prev", None)), 4) if getattr(strat, "_lb_prev",
+                                                                                                 None) is not None else None,
+                    }
+                except Exception:
+                    # Si algo falla para este par/TF, continuar con otros
+                    vals = {"price": None, "ema_fast": None, "ema_slow": None, "atr": None, "adx": None,
+                            "lazybear": None}
+                bucket = out.setdefault(sym, {})
+                bucket[tf] = vals
+        except Exception as e:
+            try:
+                log.exception("Error construyendo snapshot de indicadores: %s", e)
+            except Exception:
+                pass
+        return out
+
     async def stop_stream(self, sym: str, tf: str):
         """Detiene WS para (sym, tf) si no quedan suscriptores y gestiona ticker/trade por símbolo."""
         sym = (sym or "").upper()
@@ -472,6 +515,7 @@ class App:
         strat = self.strategies[(sym, tf)]
         try:
             candles = await fetch_ohlcv(category, sym, interval_code, limit=self.cfg.warmup_limit)
+            print(interval_code)
             for ohlc in candles:
                 strat.update_only(ohlc)
             try:

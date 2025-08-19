@@ -27,6 +27,7 @@ class TelegramNotifier:
     token: str
     get_open_positions: Optional[Callable[[], List[Any]]] = None
     get_stats: Optional[Callable[[], Dict[str, Dict[str, int]]]] = None
+    get_indicators: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None
     chat_ids: Set[int] = field(default_factory=set)
     bot: Optional[Bot] = None
     dp: Optional[Dispatcher] = None
@@ -107,6 +108,44 @@ class TelegramNotifier:
                     else:
                         lines.append("Bajas: Ninguna")
                     lines.append(f"Activos ahora: {len(self.chat_ids)}")
+                    # Adjuntar snapshot de indicadores si está disponible
+                    snap_lines = []
+                    if self.get_indicators:
+                        try:
+                            snap = self.get_indicators()
+                        except Exception:
+                            logging.exception("Error obteniendo snapshot de indicadores")
+                            snap = None
+                        if snap:
+                            snap_lines.append("Indicadores recientes:")
+                            # Soportar dos formas: {sym: {tf: {vals}}} o {"sym:tf": {vals}}
+                            try:
+                                for sym in sorted(snap.keys()):
+                                    v = snap.get(sym)
+                                    if isinstance(v, dict) and any(isinstance(x, dict) for x in v.values()):
+                                        # Anidado por TF
+                                        for tf in sorted(v.keys()):
+                                            vals = v.get(tf) or {}
+                                            emaf = vals.get("ema_fast"); emas = vals.get("ema_slow")
+                                            atr = vals.get("atr"); adx = vals.get("adx"); lb = vals.get("lazybear")
+                                            price = vals.get("price")
+                                            snap_lines.append(
+                                                f"  {sym} {tf}: ema21={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
+                                            )
+                                    else:
+                                        # Llave plana "SYM:TF"
+                                        vals = v or {}
+                                        emaf = vals.get("ema_fast"); emas = vals.get("ema_slow")
+                                        atr = vals.get("atr"); adx = vals.get("adx"); lb = vals.get("lazybear")
+                                        price = vals.get("price")
+                                        snap_lines.append(
+                                            f"  {sym}: ema21={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
+                                        )
+                            except Exception:
+                                logging.exception("Error formateando snapshot de indicadores")
+                    if snap_lines:
+                        lines.append("")
+                        lines.extend(snap_lines)
                     logging.info("\n".join(lines))
                 except Exception:
                     logging.exception("Error registrando resumen de suscripciones")
@@ -118,6 +157,59 @@ class TelegramNotifier:
             ],
             resize_keyboard=True,
         )
+
+        # Helpers para construir teclados inline reutilizables
+        def _build_symbols_kb() -> InlineKeyboardMarkup:
+            rows: List[List[InlineKeyboardButton]] = []
+            row: List[InlineKeyboardButton] = []
+            for i, sym in enumerate(self.allowed_symbols, start=1):
+                row.append(InlineKeyboardButton(text=sym, callback_data=f"sym:{sym}"))
+                if i % 2 == 0:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+            return InlineKeyboardMarkup(inline_keyboard=rows)
+
+        def _build_tf_kb() -> InlineKeyboardMarkup:
+            rows: List[List[InlineKeyboardButton]] = []
+            row: List[InlineKeyboardButton] = []
+            for i, (label, tf_internal) in enumerate(self.tf_choices, start=1):
+                row.append(InlineKeyboardButton(text=label, callback_data=f"tf:{tf_internal}"))
+                if i % 3 == 0:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([
+                InlineKeyboardButton(text="⬅️ Atrás", callback_data="back:symbols"),
+                InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+            ])
+            return InlineKeyboardMarkup(inline_keyboard=rows)
+
+        def _render_subs_view(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
+            subs = self.subscriptions.get(chat_id, set())
+            if not subs:
+                text = "No tienes suscripciones activas. Usa ⚙️ Configurar para agregarlas."
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+                return text, kb
+            items = sorted(list(subs), key=lambda x: (x[0], x[1]))
+            lines = ["🧾 <b>Suscripciones activas</b>:"]
+            btn_rows: List[List[InlineKeyboardButton]] = []
+            row: List[InlineKeyboardButton] = []
+            for i, (sym, tf) in enumerate(items, start=1):
+                lines.append(f"• <b>{sym}</b> — TF=<b>{tf}</b>")
+                row.append(InlineKeyboardButton(text=f"❌ {sym} {tf}", callback_data=f"unsub:{sym}:{tf}"))
+                if i % 2 == 0:
+                    btn_rows.append(row)
+                    row = []
+            if row:
+                btn_rows.append(row)
+            # Fila de acciones
+            btn_rows.append([InlineKeyboardButton(text="❎ Cancelar todas", callback_data="unsuball")])
+            btn_rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+            return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=btn_rows)
 
         @self.dp.message(CommandStart())
         async def handle_start(msg: Message):
@@ -162,17 +254,7 @@ class TelegramNotifier:
             self.chat_ids.add(msg.chat.id)
             if not prev:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
-            # Teclado inline con símbolos
-            rows = []
-            row = []
-            for i, sym in enumerate(self.allowed_symbols, start=1):
-                row.append(InlineKeyboardButton(text=sym, callback_data=f"sym:{sym}"))
-                if i % 2 == 0:
-                    rows.append(row)
-                    row = []
-            if row:
-                rows.append(row)
-            await msg.answer("Elige el símbolo:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            await msg.answer("Elige el símbolo:", reply_markup=_build_symbols_kb())
 
         @self.dp.callback_query(F.data.startswith("sym:"))
         async def handle_sym(call: CallbackQuery):
@@ -193,18 +275,8 @@ class TelegramNotifier:
                     lbl = str(chat_id)
                 self._recent_subscribed.append((chat_id, lbl))
             self._pending_symbol[chat_id] = sym
-            # Mostrar siguientes opciones de TF
-            rows = []
-            row = []
-            for i, (label, tf_internal) in enumerate(self.tf_choices, start=1):
-                row.append(InlineKeyboardButton(text=label, callback_data=f"tf:{tf_internal}"))
-                if i % 3 == 0:
-                    rows.append(row)
-                    row = []
-            if row:
-                rows.append(row)
             await call.message.edit_text(f"Símbolo: <b>{sym}</b>\nAhora elige la temporalidad:",
-                                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+                                         reply_markup=_build_tf_kb())
             await call.answer()
 
         @self.dp.callback_query(F.data.startswith("tf:"))
@@ -276,16 +348,100 @@ class TelegramNotifier:
         @self.dp.message(F.text == "🧾 Suscripciones activas")
         async def handle_list_subscriptions(msg: Message):
             chat_id = msg.chat.id
-            subs = self.subscriptions.get(chat_id, set())
-            if not subs:
-                await msg.answer("No tienes suscripciones activas. Usa ⚙️ Configurar para agregarlas.")
+            text, kb = _render_subs_view(chat_id)
+            await msg.answer(text, reply_markup=kb)
+
+        # Navegación hacia atrás y cancelación de suscripciones
+        @self.dp.callback_query(F.data == "back:main")
+        async def handle_back_main(call: CallbackQuery):
+            try:
+                if call.message:
+                    await call.message.edit_text("⬅️ Volviste al menú principal. Usa los botones de abajo.")
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data == "back:symbols")
+        async def handle_back_symbols(call: CallbackQuery):
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            # Limpiar símbolo pendiente para re-selección
+            with contextlib.suppress(Exception):
+                self._pending_symbol.pop(chat_id, None)
+            try:
+                if call.message:
+                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb())
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data.startswith("unsub:"))
+        async def handle_unsub(call: CallbackQuery):
+            parts = call.data.split(":", 2)
+            if len(parts) < 3:
+                await call.answer("Formato inválido", show_alert=True)
                 return
-            # Ordenar por símbolo y TF para consistencia
-            items = sorted(list(subs), key=lambda x: (x[0], x[1]))
-            lines = ["🧾 <b>Suscripciones activas</b>:"]
-            for sym, tf in items:
-                lines.append(f"• <b>{sym}</b> — TF=<b>{tf}</b>")
-            await msg.answer("\n".join(lines))
+            _, sym, tf = parts
+            sym = sym.upper()
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            subs = self.subscriptions.get(chat_id, set())
+            changed = False
+            if (sym, tf) in subs:
+                subs.remove((sym, tf))
+                changed = True
+                if self.on_unsubscribe:
+                    with contextlib.suppress(Exception):
+                        await self.on_unsubscribe(sym, tf)
+            text, kb = _render_subs_view(chat_id)
+            try:
+                if call.message:
+                    await call.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                pass
+            # Enviar confirmación visible al chat
+            try:
+                confirm = (
+                    f"❌ Se canceló la suscripción: <b>{sym}</b> — TF=<b>{tf}</b>"
+                    if changed else f"No estabas suscrito a <b>{sym}</b> — TF=<b>{tf}</b>"
+                )
+                if call.message:
+                    await call.message.answer(confirm)
+                else:
+                    with contextlib.suppress(Exception):
+                        await self.bot.send_message(chat_id, confirm)
+            except Exception:
+                pass
+            await call.answer("Suscripción cancelada" if changed else "No estaba suscrito", show_alert=not changed)
+
+        @self.dp.callback_query(F.data == "unsuball")
+        async def handle_unsub_all(call: CallbackQuery):
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            removed = list(self.subscriptions.pop(chat_id, set()))
+            if self.on_unsubscribe:
+                for sym, tf in removed:
+                    with contextlib.suppress(Exception):
+                        await self.on_unsubscribe(sym, tf)
+            text, kb = _render_subs_view(chat_id)
+            try:
+                if call.message:
+                    await call.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                pass
+            # Enviar confirmación visible al chat sobre el resultado
+            try:
+                n = len(removed)
+                confirm = (
+                    "❎ Se cancelaron todas las suscripciones" if n > 0 else "No tenías suscripciones activas."
+                ) if n > 1 else (
+                    "❎ Se canceló 1 suscripción" if n == 1 else "No tenías suscripciones activas."
+                )
+                if call.message:
+                    await call.message.answer(confirm)
+                else:
+                    with contextlib.suppress(Exception):
+                        await self.bot.send_message(chat_id, confirm)
+            except Exception:
+                pass
+            await call.answer(f"Se cancelaron {len(removed)} suscripciones")
 
         # tareas en segundo plano: logger y polling
         self._subs_log_task = asyncio.create_task(_subscriptions_logger_loop())
@@ -516,18 +672,18 @@ class TelegramNotifier:
         grand_total = grand_pos + grand_neg + grand_even
         overall_wr = (grand_pos / grand_total * 100.0) if grand_total > 0 else 0.0
         lines.append(
-            f"— <b>Totales</b>: 🟢 {grand_pos}  🔴 {grand_neg}  ➖ {grand_even}  | "
-            f"Total={grand_total}  | WR={overall_wr:.1f}%"
+            f"— <b>Totales</b>: 🟢 {grand_pos}\n🔴 {grand_neg}\n➖ {grand_even}\n\n"
+            f"Total={grand_total}\nWR={overall_wr:.1f}%"
         )
 
         # Mejores/peores combinaciones (símbolo+TF)
         if best_entry:
             lines.append(
-                f"🏆 Mejor: <b>{best_entry[0]}</b> ({best_entry[1]}) — Total={best_entry[2]}, WR={best_entry[3]:.1f}%"
+                f"🏆 Mejor: <b>{best_entry[0]}</b> ({best_entry[1]})\nTotal={best_entry[2]}\nWR={best_entry[3]:.1f}%"
             )
         if worst_entry and (not best_entry or (worst_entry[0], worst_entry[1]) != (best_entry[0], best_entry[1])):
             lines.append(
-                f"⚠️ Peor: <b>{worst_entry[0]}</b> ({worst_entry[1]}) — Total={worst_entry[2]}, WR={worst_entry[3]:.1f}%"
+                f"⚠️ Peor: <b>{worst_entry[0]}</b> ({worst_entry[1]})\nTotal={worst_entry[2]}\nWR={worst_entry[3]:.1f}%"
             )
 
         # Disclaimer sugerido

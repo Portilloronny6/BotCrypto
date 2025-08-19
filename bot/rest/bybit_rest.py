@@ -11,15 +11,13 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
     """
     Trae candles v5/market/kline (público). Devuelve lista de dicts:
     {symbol, interval, open, high, low, close, start, closed_at} ordenada asc.
-    Tolera errores de red y retCode != 0 devolviendo lista vacía para no interrumpir el flujo.
     """
     url = f"{BASE_URL}/v5/market/kline"
     params = {"category": category, "symbol": symbol.upper(), "interval": interval, "limit": str(limit)}
 
     ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-    # Permitir IPv4/IPv6 (no forzar AF_INET)
-    connector = aiohttp.TCPConnector(ssl=ssl_ctx)
-    timeout = aiohttp.ClientTimeout(total=20)
+    connector = aiohttp.TCPConnector(ssl=ssl_ctx, family=socket.AF_INET)
+    timeout = aiohttp.ClientTimeout(total=15)
 
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
