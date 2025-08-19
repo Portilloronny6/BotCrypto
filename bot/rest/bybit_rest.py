@@ -1,73 +1,98 @@
 import logging
 import ssl, socket
+import os
 from typing import List, Dict, Any
 
 import aiohttp
 import certifi
 
-BASE_URL = "https://api.bybit.com"
+BASE_URLS = [u.strip() for u in os.getenv("BYBIT_BASE_URLS", "https://api.bybit.com,https://api.bytick.com").split(",")
+             if u.strip()]
 
 
 async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 200) -> List[Dict[str, Any]]:
     """
     Trae candles v5/market/kline (público). Devuelve lista de dicts:
     {symbol, interval, open, high, low, close, start, closed_at} ordenada asc.
+    Usa múltiples endpoints y proxy opcional para evitar 403 en algunos hostings.
     """
-    url = f"{BASE_URL}/v5/market/kline"
     params = {"category": category, "symbol": symbol.upper(), "interval": interval, "limit": str(limit)}
 
     ssl_ctx = ssl.create_default_context(cafile=certifi.where())
     connector = aiohttp.TCPConnector(ssl=ssl_ctx, family=socket.AF_INET)
     timeout = aiohttp.ClientTimeout(total=15)
 
-    try:
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-            async with session.get(url, params=params) as resp:
-                resp.raise_for_status()
-                data = await resp.json()
-    except Exception as e:
-        logging.error("Error al obtener candles: %s", e)
-        return []
+    proxy = os.getenv("BYBIT_PROXY") or os.getenv("HTTPS_PROXY") or None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; BotCryptoWarmup/1.0; +railway.app)",
+        "Accept": "application/json",
+    }
 
-    # Validar retCode de Bybit; si no es éxito, no hay datos útiles
-    try:
-        ret_code = data.get("retCode")
-        if ret_code not in (0, "0", None):
-            return []
-    except Exception as e:
-        logging.error("Error al validar retCode: %s", e)
-        pass
+    last_error: str | None = None
 
-    result = data.get("result") or {}
-    items = result.get("list") or []
-    if isinstance(items, dict):  # por si viniera anidado
-        items = items.get("list", [])
-
-    out: List[Dict[str, Any]] = []
-    for row in items:
-        # Formato esperado en v5: [start, open, high, low, close, volume, turnover]
+    for base in BASE_URLS:
+        url = f"{base}/v5/market/kline"
         try:
-            start = int(row[0])
-            o = float(row[1]);
-            h = float(row[2]);
-            l = float(row[3]);
-            c = float(row[4])
-            end = start  # Bybit da start ms; para warmup usamos start como closed_at
-        except Exception:
-            try:
-                start = int(row.get("start") or row.get("t") or 0)
-                o = float(row.get("open") or row.get("o"))
-                h = float(row.get("high") or row.get("h"))
-                l = float(row.get("low") or row.get("l"))
-                c = float(row.get("close") or row.get("c"))
-                end = int(row.get("end") or row.get("T") or start)
-            except Exception:
-                continue
-        out.append({
-            "symbol": symbol.upper(), "interval": interval,
-            "open": o, "high": h, "low": l, "close": c,
-            "start": start, "closed_at": end
-        })
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=True) as session:
+                async with session.get(url, params=params, proxy=proxy, headers=headers) as resp:
+                    if resp.status == 403:
+                        logging.warning("Bybit REST 403 Forbidden en %s — intento con siguiente endpoint...", base)
+                        last_error = f"403 Forbidden {base}"
+                        continue
+                    resp.raise_for_status()
+                    data = await resp.json()
+        except aiohttp.ClientResponseError as e:
+            last_error = f"{e.status} {e.message}"
+            logging.warning("Bybit REST error %s en %s", e.status, base)
+            continue
+        except Exception as e:
+            last_error = str(e)
+            logging.warning("Bybit REST excepción en %s: %s", base, e)
+            continue
 
-    out.sort(key=lambda x: x["start"])
-    return out
+        # Validar retCode de Bybit; si no es éxito, prueba siguiente endpoint
+        try:
+            ret_code = data.get("retCode") if isinstance(data, dict) else None
+            if ret_code not in (0, "0", None):
+                logging.warning("Bybit retCode=%s en %s", ret_code, base)
+                continue
+        except Exception as e:
+            logging.warning("Error al validar retCode en %s: %s", base, e)
+            continue
+
+        result = data.get("result") or {}
+        items = result.get("list") or []
+        if isinstance(items, dict):  # por si viniera anidado
+            items = items.get("list", [])
+
+        out: List[Dict[str, Any]] = []
+        for row in items:
+            # Formato esperado en v5: [start, open, high, low, close, volume, turnover]
+            try:
+                start = int(row[0])
+                o = float(row[1]);
+                h = float(row[2]);
+                l = float(row[3]);
+                c = float(row[4])
+                end = start  # Bybit da start ms; para warmup usamos start como closed_at
+            except Exception:
+                try:
+                    start = int(row.get("start") or row.get("t") or 0)
+                    o = float(row.get("open") or row.get("o"))
+                    h = float(row.get("high") or row.get("h"))
+                    l = float(row.get("low") or row.get("l"))
+                    c = float(row.get("close") or row.get("c"))
+                    end = int(row.get("end") or row.get("T") or start)
+                except Exception:
+                    continue
+            out.append({
+                "symbol": symbol.upper(), "interval": interval,
+                "open": o, "high": h, "low": l, "close": c,
+                "start": start, "closed_at": end
+            })
+
+        out.sort(key=lambda x: x["start"])
+        return out
+
+    logging.error("Error al obtener candles (fallaron todos los endpoints): %s", last_error)
+    return []
