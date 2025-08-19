@@ -43,6 +43,8 @@ class Config:
         "ETHUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
         "BNBUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
         "THETAUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
+        "SOLUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
+        "XRPUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
     })
     telegram_token: str = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     use_trades_for_tpsl: bool = os.getenv("USE_TRADES_FOR_TPSL", "0") == "1"

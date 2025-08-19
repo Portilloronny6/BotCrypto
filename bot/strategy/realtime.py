@@ -9,12 +9,12 @@ from bot.indicators.lazybear import LazyBearState
 
 
 class StrategyRT:
-    """EMA(21/55) + ADX(14) + LazyBear (en cierre de vela)."""
+    """EMA(10/55) + ADX(14) + LazyBear (en cierre de vela)."""
 
     def __init__(self, symbol: str, interval: str, refractory_seconds: int = 300):
         self.symbol = symbol
         self.interval = interval
-        self.ema_fast = EMAState(period=21)
+        self.ema_fast = EMAState(period=10)
         self.ema_slow = EMAState(period=55)
         self.atr = ATRState(period=14)
         self.adx = ADXState(period=14)
@@ -38,7 +38,6 @@ class StrategyRT:
         self.adx_hist.append(adx_v)
         lb_v = self.lb.update(h, l, c)  # aprox
         self.prev_close = c
-        # print(f"LB: {lb_v}, {self.adx_hist}, {adx_v}, {self._lb_prev}")
         if len(self.adx_hist) < 3:
             self._lb_prev = lb_v
             # reiniciar flags de cierre
@@ -62,25 +61,28 @@ class StrategyRT:
                 darkred = True
         self._lb_prev = lb_v
 
-        # Calcular condiciones de cierre según requerimiento
-        any_slope = adx_pos_slope or adx_neg_slope
-        self.close_long = any_slope and (darkgreen or red)
-        self.close_short = any_slope and (darkred or green)
+        # Calcular condiciones de cierre según requerimiento (precio vs EMAs)
+        self.close_long = (c < emaf) and (c <= emas)
+        self.close_short = (c > emaf) and (c >= emas)
 
         # Filtro adicional: precio por encima de ambas EMAs
         price_above_emas = (c > emaf) and (c > emas)
         price_below_emas = (c < emaf) and (c < emas)
 
-        # Condición BUY
+        # Condición BUY (precio > EMAs, EMA10 > EMA55, LazyBear segun regla)
         cond_long = (
+            price_above_emas and (emaf > emas) and (
                 (darkred and adx_neg_slope) or
                 (green and (adx_pos_slope or adx_neg_slope))
+            )
         )
 
-        # Condición SELL (short)
+        # Condición SELL (precio < EMAs, EMA10 < EMA55, LazyBear segun regla)
         cond_short = (
+            price_below_emas and (emaf < emas) and (
                 (darkgreen and adx_neg_slope) or
                 (red and (adx_pos_slope or adx_neg_slope))
+            )
         )
 
         if not (cond_long or cond_short):

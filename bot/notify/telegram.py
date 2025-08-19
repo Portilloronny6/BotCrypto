@@ -26,7 +26,7 @@ class TelegramNotifier:
 
     token: str
     get_open_positions: Optional[Callable[[], List[Any]]] = None
-    get_stats: Optional[Callable[[], Dict[str, Dict[str, int]]]] = None
+    get_stats: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None
     get_indicators: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None
     chat_ids: Set[int] = field(default_factory=set)
     bot: Optional[Bot] = None
@@ -40,7 +40,8 @@ class TelegramNotifier:
     on_subscribe: Optional[Callable[[str, str], Awaitable[None]]] = None
     on_unsubscribe: Optional[Callable[[str, str], Awaitable[None]]] = None
     # Símbolos y TF disponibles en el flujo de configuración (se sobreescriben desde App)
-    allowed_symbols: List[str] = field(default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "THETAUSDT"])
+    allowed_symbols: List[str] = field(
+        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "THETAUSDT", "SOLUSDT", "XRPUSDT"])
     tf_choices: List[Tuple[str, str]] = field(
         default_factory=lambda: [("1m", "1m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"), ("1w", "1w"),
                                  ("1M", "1M")])
@@ -126,8 +127,11 @@ class TelegramNotifier:
                                         # Anidado por TF
                                         for tf in sorted(v.keys()):
                                             vals = v.get(tf) or {}
-                                            emaf = vals.get("ema_fast"); emas = vals.get("ema_slow")
-                                            atr = vals.get("atr"); adx = vals.get("adx"); lb = vals.get("lazybear")
+                                            emaf = vals.get("ema_fast");
+                                            emas = vals.get("ema_slow")
+                                            atr = vals.get("atr");
+                                            adx = vals.get("adx");
+                                            lb = vals.get("lazybear")
                                             price = vals.get("price")
                                             snap_lines.append(
                                                 f"  {sym} {tf}: ema21={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
@@ -135,8 +139,11 @@ class TelegramNotifier:
                                     else:
                                         # Llave plana "SYM:TF"
                                         vals = v or {}
-                                        emaf = vals.get("ema_fast"); emas = vals.get("ema_slow")
-                                        atr = vals.get("atr"); adx = vals.get("adx"); lb = vals.get("lazybear")
+                                        emaf = vals.get("ema_fast");
+                                        emas = vals.get("ema_slow")
+                                        atr = vals.get("atr");
+                                        adx = vals.get("adx");
+                                        lb = vals.get("lazybear")
                                         price = vals.get("price")
                                         snap_lines.append(
                                             f"  {sym}: ema21={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
@@ -192,7 +199,8 @@ class TelegramNotifier:
             subs = self.subscriptions.get(chat_id, set())
             if not subs:
                 text = "No tienes suscripciones activas. Usa ⚙️ Configurar para agregarlas."
-                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
                 return text, kb
             items = sorted(list(subs), key=lambda x: (x[0], x[1]))
             lines = ["🧾 <b>Suscripciones activas</b>:"]
@@ -550,7 +558,7 @@ class TelegramNotifier:
                 return obj.get(name, default)
             return default
 
-        lines = ["📂 <b>Posiciones abiertas</b>:"]
+        lines = ["📂 <b>Posiciones abiertas</b>:\n"]
         for p in positions:
             if not _get(p, "open", True):
                 continue
@@ -561,24 +569,17 @@ class TelegramNotifier:
             entry = meta.get("entry") if isinstance(meta, dict) else None
             iv_s = f"\nTF={interval}" if interval else ""
             en_s = f"\nEntrada={entry}" if entry is not None else ""
-            lines.append(f"• <b>{sym}</b> ({side}){iv_s}{en_s}")
+            lines.append(f"• <b>{sym}</b> ({side}){iv_s}{en_s}\n")
         return "\n".join(lines)
 
     @staticmethod
     def fmt_stats(stats: Dict[str, Dict[str, int]]) -> str:
-        """Formatea estadísticas por símbolo **y** temporalidad.
+        """Formatea estadísticas por símbolo, TF y lado (BUY/LONG vs SELL/SHORT).
 
-        Estructura soportada (se normaliza internamente):
-        1) Anidada por TF (recomendada):
-           {
-             "BTCUSDT": {
-               "1m":   {"pos": 1, "neg": 2, "even": 0},
-               "4h":   {"pos": 3, "neg": 0, "even": 1},
-             },
-             "ETHUSDT": { ... }
-           }
-        2) Plana (compatibilidad): {"BTCUSDT": {"pos": 1, "neg": 2, "even": 0}}
-           → se mostrará como TF="ALL" para ese símbolo.
+        Soporta múltiples formatos de entrada; se normaliza a:
+        {symbol: {tf: {side: {pos,neg,even}}}}
+        - Si no hay TF: se usa TF="ALL".
+        - Si no hay lado: se usa side="ALL" (compatibilidad).
         """
         if not stats:
             return (
@@ -586,108 +587,154 @@ class TelegramNotifier:
                 "Cuando el bot complete una operación, aquí aparecerán tus estadísticas."
             )
 
-        # --- Normalización a {sym: {tf: {pos,neg,even}}} ---
-        nested: Dict[str, Dict[str, Dict[str, int]]] = {}
+        # --- Normalización a {sym: {tf: {side: {pos,neg,even}}}} ---
+        nested: Dict[str, Dict[str, Dict[str, Dict[str, int]]]] = {}
         for sym, v in stats.items():
             if not isinstance(v, dict):
                 continue
-            # Caso 2: plano con pos/neg/even en el primer nivel
+            # Caso plano: {pos,neg,even}
             if all(k in v for k in ("pos", "neg", "even")):
-                nested.setdefault(sym, {})["ALL"] = {
+                nested.setdefault(sym, {}).setdefault("ALL", {})["ALL"] = {
                     "pos": int(v.get("pos", 0)),
                     "neg": int(v.get("neg", 0)),
                     "even": int(v.get("even", 0)),
                 }
-            else:
-                # Caso 1: anidado por TF
-                bucket = nested.setdefault(sym, {})
-                for tf, vv in v.items():
-                    if not isinstance(vv, dict):
-                        continue
-                    bucket[str(tf)] = {
+                continue
+            # Caso por TF
+            tf_bucket = nested.setdefault(sym, {})
+            for tf, vv in v.items():
+                if not isinstance(vv, dict):
+                    continue
+                tf = str(tf)
+                # Puede ser {pos,neg,even} o {side: {pos,neg,even}}
+                if all(k in vv for k in ("pos", "neg", "even")):
+                    tf_bucket.setdefault(tf, {})["ALL"] = {
                         "pos": int(vv.get("pos", 0)),
                         "neg": int(vv.get("neg", 0)),
                         "even": int(vv.get("even", 0)),
+                        "pnl": float(vv.get("pnl", 0.0)),
                     }
+                else:
+                    side_bucket = tf_bucket.setdefault(tf, {})
+                    for side, vals in vv.items():
+                        if not isinstance(vals, dict):
+                            continue
+                        side_bucket[str(side)] = {
+                            "pos": int(vals.get("pos", 0)),
+                            "neg": int(vals.get("neg", 0)),
+                            "even": int(vals.get("even", 0)),
+                            "pnl": float(vals.get("pnl", 0.0)),
+                        }
 
         if not nested:
             return (
                 "📊 Aún no hay estadísticas procesables.\n"
-                "(Revisa el proveedor de get_stats: debe devolver conteos por símbolo/TF.)"
+                "(Revisa el proveedor de get_stats: debe devolver conteos por símbolo/TF/lado.)"
             )
 
         # --- Construcción de tablas por símbolo ---
-        lines: List[str] = ["📊 <b>Estadísticas (por símbolo y TF)</b>"]
+        lines: List[str] = ["📊 <b>Estadísticas (por símbolo, TF y lado)</b>"]
         grand_pos = grand_neg = grand_even = 0
-        best_entry: Optional[Tuple[str, str, int, float]] = None  # (sym, tf, tot, wr)
-        worst_entry: Optional[Tuple[str, str, int, float]] = None
+        grand_pnl = 0.0
+        best_entry: Optional[Tuple[str, str, str, int, float]] = None  # (sym, tf, side, tot, wr)
+        worst_entry: Optional[Tuple[str, str, str, int, float]] = None
 
         for sym in sorted(nested.keys()):
             tfs = nested[sym]
             if not tfs:
                 continue
-            # Armamos filas por TF
-            rows: List[Tuple[str, int, int, int, int, float]] = []
+            # Armamos filas por TF y lado
+            rows: List[Tuple[str, str, int, int, int, int, float]] = []
             for tf in sorted(tfs.keys(), key=lambda x: (x == "ALL", x)):
-                d = tfs[tf]
-                pos = int(d.get("pos", 0)); neg = int(d.get("neg", 0)); even = int(d.get("even", 0))
-                tot = pos + neg + even
-                wr = (pos / tot * 100.0) if tot > 0 else 0.0
-                rows.append((tf, pos, neg, even, tot, wr))
-                # ranking global por combinación (sym, tf)
-                if tot > 0:
-                    entry = (sym, tf, tot, wr)
-                    if best_entry is None or wr > best_entry[3]:
-                        best_entry = entry
-                    if worst_entry is None or wr < worst_entry[3]:
-                        worst_entry = entry
+                sides = tfs[tf] or {}
+                for side in sorted(sides.keys(), key=lambda s: (s == "ALL", s)):
+                    d = sides[side]
+                    pos = int(d.get("pos", 0))
+                    neg = int(d.get("neg", 0))
+                    even = int(d.get("even", 0))
+                    tot = pos + neg + even
+                    wr = (pos / tot * 100.0) if tot > 0 else 0.0
+                    rows.append((tf, side, pos, neg, even, tot, wr))
+                    if tot > 0:
+                        entry = (sym, tf, side, tot, wr)
+                        if best_entry is None or wr > best_entry[4]:
+                            best_entry = entry
+                        if worst_entry is None or wr < worst_entry[4]:
+                            worst_entry = entry
 
-            # Totales por símbolo
-            sym_pos = sum(r[1] for r in rows)
-            sym_neg = sum(r[2] for r in rows)
-            sym_even = sum(r[3] for r in rows)
-            sym_tot = sum(r[4] for r in rows)
+            # Totales por símbolo (sumando todos los TF/side)
+            sym_pos = sum(r[2] for r in rows)
+            sym_neg = sum(r[3] for r in rows)
+            sym_even = sum(r[4] for r in rows)
+            sym_tot = sum(r[5] for r in rows)
             sym_wr = (sym_pos / sym_tot * 100.0) if sym_tot > 0 else 0.0
-            grand_pos += sym_pos; grand_neg += sym_neg; grand_even += sym_even
+            grand_pos += sym_pos
+            grand_neg += sym_neg
+            grand_even += sym_even
 
-            # Tabla monoespaciada de TFs
-            tf_w = max(len("TF"), max(len(r[0]) for r in rows))
-            pos_w = max(len("Pos"), max(len(str(r[1])) for r in rows), 3)
-            neg_w = max(len("Neg"), max(len(str(r[2])) for r in rows), 3)
-            eve_w = max(len("Even"), max(len(str(r[3])) for r in rows), 4)
-            tot_w = max(len("Tot"), max(len(str(r[4])) for r in rows), 3)
-            wr_w  = max(len("WR"), 6)
+            # Tabla monoespaciada TF+Side
+            tf_w = max(len("TF"), max(len(r[0]) for r in rows) if rows else 2)
+            side_w = max(len("Side"), max(len(str(r[1])) for r in rows) if rows else 4)
+            pos_w = max(len("Pos"), max(len(str(r[2])) for r in rows) if rows else 3)
+            neg_w = max(len("Neg"), max(len(str(r[3])) for r in rows) if rows else 3)
+            eve_w = max(len("Even"), max(len(str(r[4])) for r in rows) if rows else 4)
+            tot_w = max(len("Tot"), max(len(str(r[5])) for r in rows) if rows else 3)
+            wr_w = max(len("WR"), 6)
 
-            header = f"{'TF':<{tf_w}}  {'Pos':>{pos_w}}  {'Neg':>{neg_w}}  {'Even':>{eve_w}}  {'Tot':>{tot_w}}  {'WR':>{wr_w}}"
+            header = f"{'TF':<{tf_w}}  {'Side':<{side_w}}  {'Pos':>{pos_w}}  {'Neg':>{neg_w}}  {'Even':>{eve_w}}  {'Tot':>{tot_w}}  {'WR':>{wr_w}}"
             body = [
-                f"{tf:<{tf_w}}  {pos:>{pos_w}}  {neg:>{neg_w}}  {even:>{eve_w}}  {tot:>{tot_w}}  {wr:>{wr_w - 1}.1f}%"
-                for (tf, pos, neg, even, tot, wr) in rows
+                f"{tf:<{tf_w}}  {(str(side).upper()):<{side_w}}  {pos:>{pos_w}}  {neg:>{neg_w}}  {even:>{eve_w}}  {tot:>{tot_w}}  {wr:>{wr_w - 1}.1f}%"
+                for (tf, side, pos, neg, even, tot, wr) in rows
             ]
             table = "<pre>" + "\n".join([header] + body) + "</pre>"
 
             lines.append(f"\n<b>{sym}</b> — Total={sym_tot}, WR={sym_wr:.1f}%")
             lines.append(table)
+            # PnL por TF para este símbolo
+            try:
+                tf_pnls_lines = []
+                sym_pnl = 0.0
+                for tf in sorted(tfs.keys(), key=lambda x: (x == "ALL", x)):
+                    sides = tfs.get(tf) or {}
+                    tf_pnl = 0.0
+                    if isinstance(sides, dict):
+                        for side, d in sides.items():
+                            if isinstance(d, dict):
+                                tf_pnl += float(d.get("pnl", 0.0))
+                    if tf != "ALL":
+                        tf_pnls_lines.append(f"  {tf}: {tf_pnl:.2f}")
+                    sym_pnl += tf_pnl if tf != "ALL" else 0.0
+                if tf_pnls_lines:
+                    lines.append("💰 PnL por TF:")
+                    lines.extend(tf_pnls_lines)
+                # Agregar PnL del símbolo y acumular global
+                lines.append(f"Σ PnL {sym}: <b>{sym_pnl:.2f}</b>")
+                grand_pnl += sym_pnl
+            except Exception:
+                pass
 
         # Totales globales
         grand_total = grand_pos + grand_neg + grand_even
         overall_wr = (grand_pos / grand_total * 100.0) if grand_total > 0 else 0.0
         lines.append(
-            f"— <b>Totales</b>: 🟢 {grand_pos}\n🔴 {grand_neg}\n➖ {grand_even}\n\n"
-            f"Total={grand_total}\nWR={overall_wr:.1f}%"
+            f"\n— <b>Totales</b>:\n🟢 {grand_pos}\n🔴 {grand_neg}\n➖ {grand_even}\n"
+            f"Total operaciones={grand_total}\nWR={overall_wr:.1f}%\n💎 PnL total global: <b>{grand_pnl:.2f}</b>\n"
         )
 
-        # Mejores/peores combinaciones (símbolo+TF)
+        # Mejores/peores combinaciones (símbolo+TF+lado)
         if best_entry:
             lines.append(
-                f"🏆 Mejor: <b>{best_entry[0]}</b> ({best_entry[1]})\nTotal={best_entry[2]}\nWR={best_entry[3]:.1f}%"
+                f"🏆 Mejor: <b>{best_entry[0]}</b> ({best_entry[1]} · {best_entry[2]})\nTotal={best_entry[3]}\nWR={best_entry[4]:.1f}%"
             )
-        if worst_entry and (not best_entry or (worst_entry[0], worst_entry[1]) != (best_entry[0], best_entry[1])):
+        if worst_entry and (
+                not best_entry or (worst_entry[0], worst_entry[1], worst_entry[2]) != (best_entry[0], best_entry[1],
+                                                                                       best_entry[2])):
             lines.append(
-                f"⚠️ Peor: <b>{worst_entry[0]}</b> ({worst_entry[1]})\nTotal={worst_entry[2]}\nWR={worst_entry[3]:.1f}%"
+                f"⚠️ Peor: <b>{worst_entry[0]}</b> ({worst_entry[1]} · {worst_entry[2]})\nTotal={worst_entry[3]}\nWR={worst_entry[4]:.1f}%"
             )
 
-        # Disclaimer sugerido
-        lines.append("\n🔎 <i>Nota:</i> el rendimiento varía por temporalidad; compara TFs del mismo par.")
+        # Disclaimer
+        lines.append("\n🔎 <i>Nota:</i> compara TFs y lados para el mismo par; los rendimientos pueden variar.")
 
         return "\n".join(lines)
 

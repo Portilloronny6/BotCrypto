@@ -5,8 +5,9 @@ from .models import Position
 class PositionManager:
     def __init__(self):
         self.positions: Dict[str, List[Position]] = {}
-        # Estadísticas por símbolo: operaciones positivas/negativas/empate
-        self.stats: Dict[str, Dict[str, int]] = {}
+        # Estadísticas: {symbol: {tf: {side: {pos, neg, even}}}}
+        # side ∈ {"long","short"}; tf es la temporalidad (p.ej. "1m").
+        self.stats: Dict[str, Dict[str, Dict[str, Dict[str, int]]]] = {}
 
     def add(self, symbol: str, side: str, tp: Optional[float], sl: Optional[float],
             meta: Optional[dict] = None) -> Position:
@@ -61,17 +62,25 @@ class PositionManager:
             pnl = float(exit_price) - entry
         else:
             pnl = entry - float(exit_price)
-        # actualizar estadísticas
-        st = self.stats.setdefault(symbol, {"pos": 0, "neg": 0, "even": 0})
+        # actualizar estadísticas por símbolo/TF/lado
+        tf = str((meta or {}).get("interval") or interval or "ALL")
+        side_key = 'long' if side == 'long' else 'short'
+        bucket = self.stats.setdefault(symbol, {}).setdefault(tf, {}).setdefault(side_key, {"pos": 0, "neg": 0, "even": 0, "pnl": 0.0})
         if pnl > 0:
-            st["pos"] += 1
+            bucket["pos"] += 1
             outcome = "POS"
         elif pnl < 0:
-            st["neg"] += 1
+            bucket["neg"] += 1
             outcome = "NEG"
         else:
-            st["even"] += 1
+            bucket["even"] += 1
             outcome = "EVEN"
+        # acumular PnL total por símbolo/TF/lado
+        try:
+            bucket["pnl"] = float(bucket.get("pnl", 0.0)) + float(pnl)
+        except Exception:
+            # fallback por si valores corruptos
+            bucket["pnl"] = float(pnl)
         # actualizar meta
         meta = dict(meta)
         if closed_at is not None:
@@ -89,17 +98,30 @@ class PositionManager:
         p.meta = meta
         return event
 
-    def get_stats(self, symbol: Optional[str] = None) -> Dict[str, Dict[str, int]]:
-        """Devuelve estadísticas de Pos/Neg/Even por símbolo.
+    def get_stats(self, symbol: Optional[str] = None) -> Dict[str, Dict[str, Dict[str, Dict[str, int]]]]:
+        """Devuelve estadísticas de Pos/Neg/Even por símbolo, TF y lado.
 
-        Args:
-            symbol: Si se especifica, devuelve solo ese símbolo (en mayúsculas).
-        Returns:
-            Diccionario {symbol: {"pos": int, "neg": int, "even": int}}
+        Estructura: {symbol: {tf: {side: {pos,neg,even}}}}
+        - side ∈ {"long","short"}
         """
+        def _safe_bucket(d: Dict[str, Dict[str, Dict[str, int]]]) -> Dict[str, Dict[str, Dict[str, int]]]:
+            out: Dict[str, Dict[str, Dict[str, int]]] = {}
+            for tf, sides in (d or {}).items():
+                tf_dict: Dict[str, Dict[str, int]] = {}
+                if isinstance(sides, dict):
+                    for side, vals in sides.items():
+                        if not isinstance(vals, dict):
+                            continue
+                        tf_dict[side] = {
+                            "pos": int(vals.get("pos", 0)),
+                            "neg": int(vals.get("neg", 0)),
+                            "even": int(vals.get("even", 0)),
+                            "pnl": float(vals.get("pnl", 0.0)),
+                        }
+                out[str(tf)] = tf_dict
+            return out
+
         if symbol is not None:
             sym = symbol.upper()
-            st = self.stats.get(sym, {"pos": 0, "neg": 0, "even": 0})
-            return {sym: {"pos": int(st.get("pos", 0)), "neg": int(st.get("neg", 0)), "even": int(st.get("even", 0))}}
-        # todos los símbolos con valores seguros
-        return {s: {"pos": int(v.get("pos", 0)), "neg": int(v.get("neg", 0)), "even": int(v.get("even", 0))} for s, v in self.stats.items()}
+            return {sym: _safe_bucket(self.stats.get(sym, {}))}
+        return {s: _safe_bucket(v) for s, v in self.stats.items()}
