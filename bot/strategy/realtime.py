@@ -1,6 +1,6 @@
-import logging
 from collections import deque
 from typing import Optional
+from statistics import mean
 
 from bot.indicators.adx import ADXState
 from bot.indicators.atr import ATRState
@@ -20,7 +20,17 @@ class StrategyRT:
         self.adx = ADXState(period=14)
         self.lb = LazyBearState()
         self.last_signal_ts: Optional[int] = None
+        # Historial corto solo para pendiente ADX inmediata
         self.adx_hist = deque(maxlen=3)
+        # Historias de 200 velas para análisis de régimen
+        self.hist_close = deque(maxlen=200)
+        self.hist_high = deque(maxlen=200)
+        self.hist_low = deque(maxlen=200)
+        self.ema10_hist = deque(maxlen=200)
+        self.ema55_hist = deque(maxlen=200)
+        self.atr_hist = deque(maxlen=200)
+        self.adx_hist_long = deque(maxlen=200)
+        # Estado
         self.prev_close: Optional[float] = None
         self._lb_prev: Optional[float] = None  # para colores lazybear
         self.refractory_seconds = refractory_seconds
@@ -29,6 +39,157 @@ class StrategyRT:
         self.close_short: bool = False
         # Última condición de mercado calculada en cierre de vela
         self.last_condition: Optional[dict] = None
+        # Régimen (UP/DOWN/RANGE/TRANSITION)
+        self.regime: Optional[dict] = None
+
+    def _linreg_slope(self, values):
+        n = len(values)
+        if n < 2:
+            return 0.0
+        x_mean = (n - 1) / 2
+        y_mean = mean(values)
+        num = sum((i - x_mean) * (v - y_mean) for i, v in enumerate(values))
+        den = sum((i - x_mean) ** 2 for i in range(n))
+        return 0.0 if den == 0 else num / den
+
+    def _hh_hl_score(self, highs, lows, pivot: int = 2) -> int:
+        n = len(highs)
+        if n < pivot * 2 + 3:
+            return 0
+        ph, pl = [], []
+        for i in range(pivot, n - pivot):
+            if all(highs[i] > highs[i - k] for k in range(1, pivot + 1)) and \
+                    all(highs[i] > highs[i + k] for k in range(1, pivot + 1)):
+                ph.append(highs[i])
+            if all(lows[i] < lows[i - k] for k in range(1, pivot + 1)) and \
+                    all(lows[i] < lows[i + k] for k in range(1, pivot + 1)):
+                pl.append(lows[i])
+        score = 0
+        for arr in (ph, pl):
+            for j in range(1, len(arr)):
+                if arr[j] > arr[j - 1]:
+                    score += 1
+                elif arr[j] < arr[j - 1]:
+                    score -= 1
+        return score
+
+    def _analyze_regime(self) -> Optional[dict]:
+        n = len(self.hist_close)
+        if n < 100:
+            return None
+        closes = list(self.hist_close)
+        highs = list(self.hist_high)
+        lows = list(self.hist_low)
+        ema10 = list(self.ema10_hist)
+        ema55 = list(self.ema55_hist)
+        adx = list(self.adx_hist_long)
+        atr = list(self.atr_hist)
+
+        price_avg = mean(closes) if closes else 0.0
+        if price_avg == 0:
+            return None
+
+        def safe_ratio(cond):
+            return sum(1 for i in range(n) if cond(i)) / n
+
+        above_both = safe_ratio(
+            lambda i: i < len(ema10) and i < len(ema55) and closes[i] > ema10[i] and closes[i] > ema55[i])
+        below_both = safe_ratio(
+            lambda i: i < len(ema10) and i < len(ema55) and closes[i] < ema10[i] and closes[i] < ema55[i])
+        ema10_above_ema55 = safe_ratio(lambda i: i < len(ema10) and i < len(ema55) and ema10[i] > ema55[i])
+        between_emas = max(0.0, 1.0 - (above_both + below_both))
+
+        lr_slope_norm = self._linreg_slope(closes) / price_avg
+        if len(ema55) >= 2:
+            ema55_slope_norm = mean(ema55[i] - ema55[i - 1] for i in range(1, len(ema55))) / price_avg
+        else:
+            ema55_slope_norm = 0.0
+
+        adx_mean = mean(adx) if adx else 0.0
+        adx_up_ratio = sum(1 for i in range(2, len(adx)) if adx[i] > adx[i - 1] > adx[i - 2]) / max(1,
+                                                                                                    len(adx) - 2) if len(
+            adx) >= 3 else 0.0
+        atr_pct_mean = mean(a / c for a, c in zip(atr, closes) if c > 0) if atr else 0.0
+        hh_hl = self._hh_hl_score(highs, lows, pivot=2)
+
+        up = down = rng = 0
+        thr_ratio_main = 0.60
+        thr_ratio_price = 0.55
+        thr_slope = 0.0002
+
+        if ema10_above_ema55 > thr_ratio_main:
+            up += 2
+        if ema10_above_ema55 < 1 - thr_ratio_main:
+            down += 2
+
+        if above_both > thr_ratio_price:
+            up += 1
+        if below_both > thr_ratio_price:
+            down += 1
+        if above_both > 0.65:
+            up += 1
+        if below_both > 0.65:
+            down += 1
+
+        if lr_slope_norm > thr_slope:
+            up += 1
+        if lr_slope_norm < -thr_slope:
+            down += 1
+        if ema55_slope_norm > thr_slope:
+            up += 1
+        if ema55_slope_norm < -thr_slope:
+            down += 1
+
+        if adx_mean > 28:
+            if lr_slope_norm > 0:
+                up += 2
+            elif lr_slope_norm < 0:
+                down += 2
+        elif adx_mean > 22:
+            if lr_slope_norm > 0:
+                up += 1
+            elif lr_slope_norm < 0:
+                down += 1
+        else:
+            rng += 2
+
+        if between_emas > 0.35:
+            rng += 1
+        if abs(lr_slope_norm) < thr_slope / 2 and abs(ema55_slope_norm) < thr_slope / 2:
+            rng += 1
+        if hh_hl > 2:
+            up += 1
+        if hh_hl < -2:
+            down += 1
+
+        scores = {"UP": up, "DOWN": down, "RANGE": rng}
+        top_dir, top_val = max(scores.items(), key=lambda kv: kv[1])
+        second_val = sorted(scores.values(), reverse=True)[1]
+        delta = top_val - second_val
+        total = max(1, sum(scores.values()))
+        confidence = max(0.0, min(1.0, delta / total))
+
+        direction = top_dir
+        if top_dir in ("UP", "DOWN") and (rng >= top_val - 1 or adx_mean < 18):
+            direction = "TRANSITION"
+
+        return {
+            "direction": direction,
+            "confidence": round(confidence, 3),
+            "metrics": {
+                "ratio_price_above_both": round(above_both, 3),
+                "ratio_price_below_both": round(below_both, 3),
+                "ratio_ema10_above_ema55": round(ema10_above_ema55, 3),
+                "ratio_between_emas": round(between_emas, 3),
+                "lr_slope_norm": round(lr_slope_norm, 6),
+                "ema55_slope_norm": round(ema55_slope_norm, 6),
+                "adx_mean": round(adx_mean, 2),
+                "adx_up_ratio": round(adx_up_ratio, 3),
+                "atr_pct_mean": round(atr_pct_mean, 4),
+                "hh_hl_score": hh_hl,
+                "window": n,
+            },
+        }
 
     def on_candle_close(self, ohlc: dict) -> Optional[dict]:
         o, h, l, c, t = ohlc["open"], ohlc["high"], ohlc["low"], ohlc["close"], ohlc["closed_at"]
@@ -40,6 +201,21 @@ class StrategyRT:
         self.adx_hist.append(adx_v)
         lb_v = self.lb.update(h, l, c)  # aprox
         self.prev_close = c
+
+        # Alimentar historiales de 200 velas para análisis de régimen
+        self.hist_close.append(c)
+        self.hist_high.append(h)
+        self.hist_low.append(l)
+        self.ema10_hist.append(ema_10)
+        self.ema55_hist.append(ema_55)
+        if atr_v is not None:
+            self.atr_hist.append(atr_v)
+        if adx_v is not None:
+            self.adx_hist_long.append(float(adx_v))
+        # Recalcular régimen cuando exista suficiente data
+        if len(self.hist_close) >= 100:
+            self.regime = self._analyze_regime()
+
         if len(self.adx_hist) < 3:
             self._lb_prev = lb_v
             # reiniciar flags de cierre
@@ -95,7 +271,7 @@ class StrategyRT:
                 price_above_emas and (ema_10 > ema_55) and (
                 (darkred and adx_neg_slope) or
                 (green and (adx_pos_slope or adx_neg_slope))
-            )
+        )
         )
 
         # Condición SELL (precio < EMAs, EMA10 < EMA55, LazyBear segun regla)
@@ -103,11 +279,20 @@ class StrategyRT:
                 price_below_emas and (ema_10 < ema_55) and (
                 (darkgreen and adx_neg_slope) or
                 (red and (adx_pos_slope or adx_neg_slope))
-            )
+        )
         )
 
         if not (cond_long or cond_short):
             return None
+
+        # Filtro por régimen para evitar ir contra tendencia dominante
+        if self.regime:
+            dir_reg = self.regime.get("direction")
+            conf_reg = float(self.regime.get("confidence", 0.0))
+            if cond_long and dir_reg == "DOWN" and conf_reg >= 0.3:
+                return None
+            if cond_short and dir_reg == "UP" and conf_reg >= 0.3:
+                return None
 
         signal_type = "BUY" if cond_long else "SELL"
         return {
@@ -221,6 +406,9 @@ class StrategyRT:
             "lb_color": lb_color,
             "adx_trend": adx_trend,
             "description": desc,
+            "regime_direction": (self.regime or {}).get("direction", "UNKNOWN"),
+            "regime_confidence": (self.regime or {}).get("confidence", 0.0),
+            "regime_metrics": (self.regime or {}).get("metrics", {}),
         }
 
     def update_only(self, ohlc: dict) -> None:
@@ -230,11 +418,26 @@ class StrategyRT:
         l = float(ohlc["low"])
         c = float(ohlc["close"])
         # EMA/ATR/ADX/LazyBear incrementales
-        self.ema_fast.update(c)
-        self.ema_slow.update(c)
-        self.atr.update(h, l, self.prev_close)
+        ema_10 = self.ema_fast.update(c)
+        ema_55 = self.ema_slow.update(c)
+        atr_v = self.atr.update(h, l, self.prev_close)
         adx_v = self.adx.update(h, l, c)
         self.adx_hist.append(adx_v)
         lb_v = self.lb.update(h, l, c)
         self._lb_prev = lb_v
         self.prev_close = c
+
+        # Alimentar historiales de 200 velas
+        self.hist_close.append(c)
+        self.hist_high.append(h)
+        self.hist_low.append(l)
+        self.ema10_hist.append(ema_10)
+        self.ema55_hist.append(ema_55)
+        if atr_v is not None:
+            self.atr_hist.append(atr_v)
+        if adx_v is not None:
+            self.adx_hist_long.append(float(adx_v))
+
+        # Recalcular régimen si hay suficiente data
+        if len(self.hist_close) >= 100:
+            self.regime = self._analyze_regime()

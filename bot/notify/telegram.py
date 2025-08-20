@@ -583,12 +583,14 @@ class TelegramNotifier:
         desc = cond.get('description')
         return (
             f"📊 <b>Condición de mercado</b>\n"
-            f"• {cond.get('symbol')}  TF={cond.get('interval')}\n"
+            f"• {cond.get('symbol')}\n"
+            f"• TF={cond.get('interval')}\n"
             f"• Precio: <b>{cond.get('price')}</b>\n"
             f"• Estado: <b>{state_line}</b>\n"
-            f"• LazyBear: {lb_color}   ADX: {cond.get('adx')} ({adx_trend})\n"
+            f"• LazyBear: {lb_color}\n"
+            f"• ADX: {cond.get('adx')} ({adx_trend})\n"
             f"• Diagnóstico: {desc}\n"
-            f"EMAf/EMAs: {cond.get('ema_fast')}/{cond.get('ema_slow')}"
+            f"• EMAf/EMAs: {cond.get('ema_fast')}/{cond.get('ema_slow')}"
         )
 
     @staticmethod
