@@ -31,8 +31,8 @@ class StrategyRT:
     def on_candle_close(self, ohlc: dict) -> Optional[dict]:
         o, h, l, c, t = ohlc["open"], ohlc["high"], ohlc["low"], ohlc["close"], ohlc["closed_at"]
         # indicadores incrementales
-        emaf = self.ema_fast.update(c)
-        emas = self.ema_slow.update(c)
+        ema_10 = self.ema_fast.update(c)
+        ema_55 = self.ema_slow.update(c)
         atr_v = self.atr.update(h, l, self.prev_close)
         adx_v = self.adx.update(h, l, c)
         self.adx_hist.append(adx_v)
@@ -62,16 +62,16 @@ class StrategyRT:
         self._lb_prev = lb_v
 
         # Calcular condiciones de cierre según requerimiento (precio vs EMAs)
-        self.close_long = (c < emaf) and (c <= emas)
-        self.close_short = (c > emaf) and (c >= emas)
+        self.close_long = (c < ema_10) and (c <= ema_55)
+        self.close_short = (c > ema_10) and (c >= ema_55)
 
         # Filtro adicional: precio por encima de ambas EMAs
-        price_above_emas = (c > emaf) and (c > emas)
-        price_below_emas = (c < emaf) and (c < emas)
+        price_above_emas = (c > ema_10) and (c > ema_55)
+        price_below_emas = (c < ema_10) and (c < ema_55)
 
         # Condición BUY (precio > EMAs, EMA10 > EMA55, LazyBear segun regla)
         cond_long = (
-            price_above_emas and (emaf > emas) and (
+                price_above_emas and (ema_10 > ema_55) and (
                 (darkred and adx_neg_slope) or
                 (green and (adx_pos_slope or adx_neg_slope))
             )
@@ -79,7 +79,7 @@ class StrategyRT:
 
         # Condición SELL (precio < EMAs, EMA10 < EMA55, LazyBear segun regla)
         cond_short = (
-            price_below_emas and (emaf < emas) and (
+                price_below_emas and (ema_10 < ema_55) and (
                 (darkgreen and adx_neg_slope) or
                 (red and (adx_pos_slope or adx_neg_slope))
             )
@@ -94,8 +94,8 @@ class StrategyRT:
             "interval": self.interval,
             "type": signal_type,
             "price": round(c, 2),
-            "ema_fast": round(emaf, 2),
-            "ema_slow": round(emas, 2),
+            "ema_fast": round(ema_10, 2),
+            "ema_slow": round(ema_55, 2),
             "atr": round(atr_v, 2) if atr_v is not None else None,
             "adx": round(float(adx_v), 2),
             "lazybear": round(lb_v, 4),

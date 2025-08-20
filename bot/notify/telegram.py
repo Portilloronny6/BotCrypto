@@ -127,26 +127,26 @@ class TelegramNotifier:
                                         # Anidado por TF
                                         for tf in sorted(v.keys()):
                                             vals = v.get(tf) or {}
-                                            emaf = vals.get("ema_fast");
+                                            emaf = vals.get("ema_fast")
                                             emas = vals.get("ema_slow")
-                                            atr = vals.get("atr");
-                                            adx = vals.get("adx");
+                                            atr = vals.get("atr")
+                                            adx = vals.get("adx")
                                             lb = vals.get("lazybear")
                                             price = vals.get("price")
                                             snap_lines.append(
-                                                f"  {sym} {tf}: ema21={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
+                                                f"  {sym} {tf}: ema10={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
                                             )
                                     else:
                                         # Llave plana "SYM:TF"
                                         vals = v or {}
-                                        emaf = vals.get("ema_fast");
+                                        emaf = vals.get("ema_fast")
                                         emas = vals.get("ema_slow")
-                                        atr = vals.get("atr");
-                                        adx = vals.get("adx");
+                                        atr = vals.get("atr")
+                                        adx = vals.get("adx")
                                         lb = vals.get("lazybear")
                                         price = vals.get("price")
                                         snap_lines.append(
-                                            f"  {sym}: ema21={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
+                                            f"  {sym}: ema10={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
                                         )
                             except Exception:
                                 logging.exception("Error formateando snapshot de indicadores")
@@ -450,6 +450,47 @@ class TelegramNotifier:
             except Exception:
                 pass
             await call.answer(f"Se cancelaron {len(removed)} suscripciones")
+
+        # ==============================
+        # Catch-all logging handlers
+        # ==============================
+        @self.dp.message()
+        async def handle_any_message(msg: Message):
+            """Registra en logs quién envió qué mensaje (texto/caption o tipo de contenido)."""
+            try:
+                u = msg.from_user
+                chat = msg.chat
+                user_id = u.id if u else None
+                username = f"@{u.username}" if u and getattr(u, 'username', None) else None
+                fullname = (f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}").strip() if u else None
+                who = username or fullname or (str(user_id) if user_id is not None else _label_from_message(msg))
+                chat_id = getattr(chat, 'id', None) if chat else None
+                chat_type = getattr(chat, 'type', None) if chat else None
+                text = getattr(msg, 'text', None)
+                caption = getattr(msg, 'caption', None)
+                content_type = getattr(msg, 'content_type', None)
+                what = text or caption or f"<non-text:{content_type}>"
+                logging.info(f"[Telegram] Msg from {who} (uid={user_id}) in chat {chat_id} [{chat_type}]: {what}")
+            except Exception:
+                logging.exception("Error registrando mensaje entrante")
+
+        @self.dp.callback_query()
+        async def handle_any_callback_log(call: CallbackQuery):
+            """Registra en logs cualquier callback (botón) y quién lo pulsó."""
+            try:
+                u = getattr(call, 'from_user', None)
+                # Chat sólo si viene de un mensaje
+                chat = getattr(call.message, 'chat', None) if getattr(call, 'message', None) else None
+                chat_id = getattr(chat, 'id', None) if chat else None
+                chat_type = getattr(chat, 'type', None) if chat else None
+                user_id = getattr(u, 'id', None) if u else None
+                username = f"@{u.username}" if u and getattr(u, 'username', None) else None
+                fullname = (f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}").strip() if u else None
+                who = username or fullname or (str(user_id) if user_id is not None else "unknown")
+                data = getattr(call, 'data', None)
+                logging.info(f"[Telegram] Callback from {who} (uid={user_id}) in chat {chat_id} [{chat_type}]: data='{data}'")
+            except Exception:
+                logging.exception("Error registrando callback entrante")
 
         # tareas en segundo plano: logger y polling
         self._subs_log_task = asyncio.create_task(_subscriptions_logger_loop())

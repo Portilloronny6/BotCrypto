@@ -35,7 +35,7 @@ class KlineWorker(WSWorker):
                 close_time = int(it.get("end") or it.get("timestamp") or 0)
                 if self.queue.full():
                     with contextlib.suppress(asyncio.QueueEmpty):
-                        self.queue.get_nowait();
+                        self.queue.get_nowait()
                         self.queue.task_done()
                 # Enviar símbolo, intervalo (código bybit) y OHLC completo + timestamp de cierre
                 await self.queue.put((self.symbol, self.interval, open_price, high_price, low_price, close_price, close_time))
