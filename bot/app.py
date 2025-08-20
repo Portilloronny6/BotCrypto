@@ -38,6 +38,10 @@ class App:
         ticker_workers: Lista de productores WS de tickers (precio/bid/ask).
         trade_workers: Lista de productores WS de trades públicos (opcional para TP/SL).
         strategies: Estrategias por (símbolo, timeframe).
+
+    Nota: Para verificar el estado de las conexiones WebSocket en tiempo real, use
+    - los métodos de cada worker: is_connected(), get_status()
+    - o App.get_ws_statuses() para obtener un resumen de todas las conexiones.
     """
 
     def __init__(self, cfg: Config):
@@ -368,6 +372,32 @@ class App:
         except Exception as e:
             try:
                 log.exception("Error construyendo snapshot de indicadores: %s", e)
+            except Exception:
+                pass
+        return out
+
+    def get_ws_statuses(self) -> Dict[str, Any]:
+        """Resumen del estado de los WebSockets (kline/ticker/trade)."""
+        out: Dict[str, Any] = {"kline": {}, "ticker": {}, "trade": {}}
+        try:
+            for (sym, tf), w in self.kline_workers.items():
+                try:
+                    out["kline"].setdefault(sym, {})[tf] = w.get_status()
+                except Exception:
+                    out["kline"].setdefault(sym, {})[tf] = {"connected": False}
+            for sym, w in self.ticker_workers.items():
+                try:
+                    out["ticker"][sym] = w.get_status()
+                except Exception:
+                    out["ticker"][sym] = {"connected": False}
+            for sym, w in self.trade_workers.items():
+                try:
+                    out["trade"][sym] = w.get_status()
+                except Exception:
+                    out["trade"][sym] = {"connected": False}
+        except Exception as e:
+            try:
+                log.exception("Error construyendo estado WS: %s", e)
             except Exception:
                 pass
         return out
