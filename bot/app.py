@@ -65,6 +65,8 @@ class App:
         self.strategies: Dict[Tuple[str, str], StrategyRT] = {}
         self.stream_refs: Dict[Tuple[str, str], int] = {}
         self.symbol_refs: Dict[str, int] = {}
+        # Últimos precios en vivo por símbolo (desde TickerWorker)
+        self.last_prices: Dict[str, float] = {}
 
         # Notifier
         if self.cfg.telegram_token:
@@ -124,6 +126,11 @@ class App:
             bid: Mejor precio de compra.
             ask: Mejor precio de venta.
         """
+        # Guardar último precio en vivo para snapshots
+        try:
+            self.last_prices[str(symbol).upper()] = float(last)
+        except Exception:
+            pass
         events = self.pm.on_price(symbol, last, bid, ask)
         for ev in events:
             text = (self.notifier.fmt_tp_sl(ev) if hasattr(self.notifier, 'fmt_tp_sl') else str(ev))
@@ -275,6 +282,25 @@ class App:
                                 # En modo Telegram, si no hay suscriptores para (sym, tf), no enviar broadcast
                             else:
                                 await self.notifier.send_text(msg_close)
+            # Enviar condición de mercado por vela cerrada a suscriptores activos
+            cond = getattr(strat, 'last_condition', None)
+            if cond:
+                msg_cond = self.notifier.fmt_market_condition(cond) if hasattr(self.notifier, 'fmt_market_condition') else str(cond)
+                subs = getattr(self.notifier, 'subscriptions', None)
+                has_target = False
+                if hasattr(self.notifier, 'send_for'):
+                    if isinstance(subs, dict):
+                        try:
+                            for _cid, s in subs.items():
+                                if (sym, tf) in s:
+                                    has_target = True
+                                    break
+                        except Exception:
+                            has_target = False
+                    if has_target:
+                        await self.notifier.send_for(sym, tf, msg_cond)
+                else:
+                    await self.notifier.send_text(msg_cond)
             # Completar elemento de cola
             q.task_done()
 
@@ -350,9 +376,14 @@ class App:
         try:
             for (sym, tf), strat in self.strategies.items():
                 try:
+                    live = None
+                    try:
+                        live = float(self.last_prices.get(sym)) if self.last_prices and sym in self.last_prices else None
+                    except Exception:
+                        live = None
+                    price_val = live if live is not None else (float(strat.prev_close) if getattr(strat, "prev_close", None) is not None else None)
                     vals: Dict[str, Any] = {
-                        "price": round(float(strat.prev_close), 2) if getattr(strat, "prev_close",
-                                                                              None) is not None else None,
+                        "price": round(float(price_val), 2) if price_val is not None else None,
                         "ema_fast": round(float(strat.ema_fast.value), 2) if getattr(strat.ema_fast, "value",
                                                                                      None) is not None else None,
                         "ema_slow": round(float(strat.ema_slow.value), 2) if getattr(strat.ema_slow, "value",

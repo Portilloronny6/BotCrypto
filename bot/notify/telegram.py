@@ -325,7 +325,14 @@ class TelegramNotifier:
             except Exception as e:
                 await msg.answer(f"Error obteniendo posiciones: {e}")
                 return
-            text = self.fmt_positions(positions)
+            # Obtener snapshot de indicadores/precios en el momento de la solicitud
+            snapshot = None
+            if self.get_indicators:
+                try:
+                    snapshot = self.get_indicators() or None
+                except Exception:
+                    snapshot = None
+            text = self.fmt_positions(positions, indicators=snapshot)
             await msg.answer(text)
 
         @self.dp.message(F.text == "📊 Estadísticas")
@@ -562,6 +569,29 @@ class TelegramNotifier:
         )
 
     @staticmethod
+    def fmt_market_condition(cond: dict) -> str:
+        """Formatea la condición de mercado para Telegram (HTML)."""
+        section = cond.get('section')
+        if section == 'ARRIBA':
+            state_line = 'ARRIBA de EMA10 y EMA55'
+        elif section == 'DEBAJO':
+            state_line = 'DEBAJO de EMA10 y EMA55'
+        else:
+            state_line = 'ENTRE EMAs (precio entre EMA10 y EMA55)'
+        lb_color = cond.get('lb_color')
+        adx_trend = cond.get('adx_trend')
+        desc = cond.get('description')
+        return (
+            f"📊 <b>Condición de mercado</b>\n"
+            f"• {cond.get('symbol')}  TF={cond.get('interval')}\n"
+            f"• Precio: <b>{cond.get('price')}</b>\n"
+            f"• Estado: <b>{state_line}</b>\n"
+            f"• LazyBear: {lb_color}   ADX: {cond.get('adx')} ({adx_trend})\n"
+            f"• Diagnóstico: {desc}\n"
+            f"EMAf/EMAs: {cond.get('ema_fast')}/{cond.get('ema_slow')}"
+        )
+
+    @staticmethod
     def fmt_tp_sl(ev: dict) -> str:
         """Formatea un evento de TP o SL para Telegram (HTML)."""
         icon = "🎯 TP" if ev.get("type") == "TP_HIT" else "🛑 SL"
@@ -583,11 +613,13 @@ class TelegramNotifier:
         )
 
     @staticmethod
-    def fmt_positions(positions: List[Any]) -> str:
+    def fmt_positions(positions: List[Any], indicators: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
         """Formatea una lista de posiciones abiertas para su envío por Telegram.
 
         Acepta objetos con atributos (dataclasses) o diccionarios con claves:
         symbol, side, meta, open.
+        Además, si se provee `indicators`, se espera formato {sym: {tf: {"price": ...}}}
+        para calcular el % vs precio de entrada al momento de la solicitud.
         """
         if not positions:
             return "📂 No hay posiciones abiertas."
@@ -598,6 +630,38 @@ class TelegramNotifier:
             if isinstance(obj, dict):
                 return obj.get(name, default)
             return default
+
+        def _current_price(sym: str, tf: Optional[str]) -> Optional[float]:
+            try:
+                if not indicators:
+                    return None
+                bucket = indicators.get(sym)
+                if not isinstance(bucket, dict):
+                    return None
+                if tf and isinstance(bucket.get(tf), dict):
+                    val = bucket[tf].get("price")
+                    return float(val) if val is not None else None
+                # fallback: primer TF con price
+                for tfk, vals in bucket.items():
+                    if isinstance(vals, dict) and (vals.get("price") is not None):
+                        return float(vals.get("price"))
+            except Exception:
+                return None
+            return None
+
+        def _pct_change(entry: Any, cur: Any, side: Any) -> Optional[float]:
+            try:
+                e = float(entry)
+                c = float(cur)
+                if e <= 0 or c <= 0:
+                    return None
+                s = str(side).lower()
+                if s in ("short", "sell"):
+                    return (e - c) / e * 100.0
+                # default long/buy
+                return (c - e) / e * 100.0
+            except Exception:
+                return None
 
         lines = ["📂 <b>Posiciones abiertas</b>:\n"]
         for p in positions:
@@ -610,7 +674,16 @@ class TelegramNotifier:
             entry = meta.get("entry") if isinstance(meta, dict) else None
             iv_s = f"\nTF={interval}" if interval else ""
             en_s = f"\nEntrada={entry}" if entry is not None else ""
-            lines.append(f"• <b>{sym}</b> ({side}){iv_s}{en_s}\n")
+            # calcular % si tenemos entry y precio actual
+            delta_s = ""
+            try:
+                cur = _current_price(str(sym), str(interval) if interval else None)
+                pct = _pct_change(entry, cur, side) if (entry is not None and cur is not None) else None
+                if pct is not None:
+                    delta_s = f"\nΔ={pct:+.2f}%"
+            except Exception:
+                pass
+            lines.append(f"• <b>{sym}</b> ({side}){iv_s}{en_s}{delta_s}\n")
         return "\n".join(lines)
 
     @staticmethod

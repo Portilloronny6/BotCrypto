@@ -28,6 +28,11 @@ class ConsoleNotifier:
         return "[SIGNAL] " + json.dumps(sig, ensure_ascii=False)
 
     @staticmethod
+    def fmt_market_condition(cond: dict) -> str:
+        """Formatea una condición de mercado a una cadena legible."""
+        return "[MARKET] " + json.dumps(cond, ensure_ascii=False)
+
+    @staticmethod
     def fmt_telemetry(snapshot: dict) -> str:
         """Formatea una telemetría de cierre de vela a una cadena legible."""
         return "[TELEMETRY] " + json.dumps(snapshot, ensure_ascii=False)
