@@ -581,16 +581,35 @@ class TelegramNotifier:
         lb_color = cond.get('lb_color')
         adx_trend = cond.get('adx_trend')
         desc = cond.get('description')
+
+        # Datos de régimen
+        rdir = cond.get('regime_direction', 'UNKNOWN')
+        rconf = cond.get('regime_confidence', 0.0)
+        rmetrics = cond.get('regime_metrics', {})
+        try:
+            rconf_pct = f"{float(rconf) * 100:.1f}%"
+        except Exception:
+            rconf_pct = str(rconf)
+        metrics_str = ""
+        try:
+            if isinstance(rmetrics, dict) and rmetrics:
+                items = [f"{k}={v}" for k, v in rmetrics.items()]
+                metrics_str = ", ".join(items)
+        except Exception:
+            metrics_str = str(rmetrics)
+
         return (
             f"📊 <b>Condición de mercado</b>\n"
             f"• {cond.get('symbol')}\n"
             f"• TF={cond.get('interval')}\n"
-            f"• Precio: <b>{cond.get('price')}</b>\n"
-            f"• Estado: <b>{state_line}</b>\n"
+            f"• Precio: <b>{cond.get('price')}</b>\n\n"
+            f"• Estado: <b>{state_line}</b>\n\n"
             f"• LazyBear: {lb_color}\n"
             f"• ADX: {cond.get('adx')} ({adx_trend})\n"
             f"• Diagnóstico: {desc}\n"
-            f"• EMAf/EMAs: {cond.get('ema_fast')}/{cond.get('ema_slow')}"
+            f"• EMAf/EMAs: {cond.get('ema_fast')}/{cond.get('ema_slow')}\n\n"
+            f"• Régimen: {rdir} (conf={rconf_pct})\n"
+            f"• Métricas: {metrics_str}"
         )
 
     @staticmethod

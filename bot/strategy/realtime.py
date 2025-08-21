@@ -348,7 +348,7 @@ class StrategyRT:
             if lb_color == "Verde claro" and adx_key == "+":
                 desc = "Subida fuerte"
             elif lb_color == "Verde claro" and adx_key == "-":
-                desc = "Subida débil → posible retroceso a EMA55"
+                desc = "Subida un poco débil → posible retroceso a EMA55"
             elif lb_color == "Verde oscuro" and adx_key == "+":
                 desc = "Subida dudosa"
             elif lb_color == "Verde oscuro" and adx_key == "-":
