@@ -1,12 +1,14 @@
 import asyncio
 import logging
 import contextlib
+import time
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, \
     CallbackQuery
+from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError
 from dataclasses import dataclass, field
 from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable
 
@@ -51,6 +53,18 @@ class TelegramNotifier:
     log_interval_seconds: int = 600
     _recent_subscribed: List[Tuple[int, str]] = field(default_factory=list)
     _recent_unsubscribed: List[Tuple[int, str]] = field(default_factory=list)
+
+    # Cola y envío serializado con rate limiting y reintentos
+    _out_q: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=1000))
+    _sender_task: Optional[asyncio.Task] = None
+    _per_chat_last_send: Dict[int, float] = field(default_factory=dict)
+    _global_min_spacing: float = 0.04  # ~25 msgs/seg global
+    _per_chat_spacing: float = 1.1     # ~1 msg/seg por chat
+
+    # Coalescing buffers por chat
+    _buf: Dict[int, List[str]] = field(default_factory=dict)
+    _buf_task: Dict[int, asyncio.Task] = field(default_factory=dict)
+    _buf_window: float = 0.5  # ventana de acumulación en segundos
 
     async def start(self):
         """Inicializa bot/dispatcher, registra handlers y lanza el polling."""
@@ -502,9 +516,98 @@ class TelegramNotifier:
             except Exception:
                 logging.exception("Error registrando callback entrante")
 
-        # tareas en segundo plano: logger y polling
+        # tareas en segundo plano: logger, sender y polling
         self._subs_log_task = asyncio.create_task(_subscriptions_logger_loop())
+        # iniciar sender loop
+        if self._sender_task is None or self._sender_task.done():
+            self._sender_task = asyncio.create_task(self._sender_loop())
         self._polling_task = asyncio.create_task(self.dp.start_polling(self.bot))
+
+    async def _safe_send_once(self, chat_id: int, text: str, kwargs: Dict[str, Any]):
+        await self.bot.send_message(chat_id, text, **kwargs)
+
+    async def _safe_send(self, chat_id: int, text: str, kwargs: Optional[Dict[str, Any]] = None):
+        if kwargs is None:
+            kwargs = {"disable_web_page_preview": True}
+        attempts = 0
+        while True:
+            attempts += 1
+            # rate limit por chat
+            now = time.monotonic()
+            last = self._per_chat_last_send.get(chat_id, 0.0)
+            wait_chat = self._per_chat_spacing - (now - last)
+            if wait_chat > 0:
+                await asyncio.sleep(wait_chat)
+            # pequeño espaciamiento global
+            await asyncio.sleep(self._global_min_spacing)
+            try:
+                await self._safe_send_once(chat_id, text, kwargs)
+                self._per_chat_last_send[chat_id] = time.monotonic()
+                return
+            except TelegramRetryAfter as e:
+                ra = float(getattr(e, "retry_after", 1.0))
+                logging.warning(f"[Telegram] FloodWait para chat {chat_id}: retry_after={ra}s")
+                await asyncio.sleep(ra + 0.1)
+            except TelegramForbiddenError:
+                # usuario bloqueó al bot u otros permisos
+                self.chat_ids.discard(chat_id)
+                with contextlib.suppress(Exception):
+                    self.subscriptions.pop(chat_id, None)
+                logging.warning(f"[Telegram] Chat {chat_id} removido (forbidden/bot blocked)")
+                return
+            except TelegramNetworkError as e:
+                if attempts <= 3:
+                    backoff = 0.5 * attempts
+                    logging.warning(f"[Telegram] Network error (attempt {attempts}) chat {chat_id}: {e}. Retry in {backoff}s")
+                    await asyncio.sleep(backoff)
+                    continue
+                logging.warning(f"[Telegram] Network error dando por fallido chat {chat_id}: {e}")
+                return
+            except TelegramBadRequest as e:
+                logging.warning(f"[Telegram] BadRequest enviando a {chat_id}: {e}")
+                return
+            except Exception:
+                logging.exception(f"[Telegram] Error inesperado enviando a {chat_id}")
+                return
+
+    async def _sender_loop(self):
+        while True:
+            chat_id, text, kwargs = await self._out_q.get()
+            try:
+                await self._safe_send(chat_id, text, kwargs)
+            finally:
+                self._out_q.task_done()
+
+    async def _enqueue(self, chat_id: int, text: str, kwargs: Optional[Dict[str, Any]] = None):
+        # Evitar bloqueo total si la cola está llena; hacer put con espera corta
+        try:
+            await self._out_q.put((chat_id, text, kwargs or {"disable_web_page_preview": True}))
+        except Exception:
+            # fallback
+            await self._out_q.put((chat_id, text, kwargs or {"disable_web_page_preview": True}))
+
+    async def _flush_buf(self, chat_id: int):
+        await asyncio.sleep(self._buf_window)
+        lines = self._buf.pop(chat_id, None) or []
+        if not lines:
+            return
+        text = "\n\n".join(lines)
+        await self._enqueue(chat_id, text)
+
+    async def _send_coalesced(self, chat_id: int, text: str):
+        bucket = self._buf.setdefault(chat_id, [])
+        bucket.append(text)
+        task = self._buf_task.get(chat_id)
+        if task and not task.done():
+            return
+        self._buf_task[chat_id] = asyncio.create_task(self._flush_buf(chat_id))
+
+    def _is_coalescable(self, text: str) -> bool:
+        # Coalescer sólo "Condición de mercado"
+        try:
+            return text.strip().startswith("📊 <b>Condición de mercado</b>")
+        except Exception:
+            return False
 
     async def send_text(self, text: str):
         """Envía un texto a todos los chats suscritos.
@@ -514,7 +617,9 @@ class TelegramNotifier:
         """
         if not self.bot or not self.chat_ids:
             return
-        await asyncio.gather(*(self.bot.send_message(cid, text) for cid in list(self.chat_ids)), return_exceptions=True)
+        for cid in list(self.chat_ids):
+            # broadcast: no coalescamos
+            await self._enqueue(cid, text)
 
     async def send_for(self, symbol: str, interval: str, text: str):
         """Envía un texto sólo a los usuarios suscritos a (symbol, interval).
@@ -531,7 +636,12 @@ class TelegramNotifier:
         target_ids = [uid for uid, subs in self.subscriptions.items() if (sym, iv) in subs]
         if not target_ids:
             return
-        await asyncio.gather(*(self.bot.send_message(cid, text) for cid in target_ids), return_exceptions=True)
+        coalesce = self._is_coalescable(text)
+        for cid in target_ids:
+            if coalesce:
+                await self._send_coalesced(cid, text)
+            else:
+                await self._enqueue(cid, text)
 
     async def stop(self, broadcast_text: Optional[str] = None):
         """Detiene el bot de Telegram, cancelando polling y tareas internas.
@@ -548,7 +658,7 @@ class TelegramNotifier:
         except Exception:
             logging.exception("Error enviando mensaje de apagado")
         # Cancelar tareas internas
-        for t in (self._subs_log_task, self._polling_task):
+        for t in (self._subs_log_task, self._polling_task, self._sender_task):
             if t:
                 t.cancel()
                 with contextlib.suppress(Exception):
