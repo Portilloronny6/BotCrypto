@@ -469,7 +469,8 @@ class TelegramNotifier:
                 chat = msg.chat
                 user_id = u.id if u else None
                 username = f"@{u.username}" if u and getattr(u, 'username', None) else None
-                fullname = (f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}").strip() if u else None
+                fullname = (
+                    f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}").strip() if u else None
                 who = username or fullname or (str(user_id) if user_id is not None else _label_from_message(msg))
                 chat_id = getattr(chat, 'id', None) if chat else None
                 chat_type = getattr(chat, 'type', None) if chat else None
@@ -492,10 +493,12 @@ class TelegramNotifier:
                 chat_type = getattr(chat, 'type', None) if chat else None
                 user_id = getattr(u, 'id', None) if u else None
                 username = f"@{u.username}" if u and getattr(u, 'username', None) else None
-                fullname = (f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}").strip() if u else None
+                fullname = (
+                    f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}").strip() if u else None
                 who = username or fullname or (str(user_id) if user_id is not None else "unknown")
                 data = getattr(call, 'data', None)
-                logging.info(f"[Telegram] Callback from {who} (uid={user_id}) in chat {chat_id} [{chat_type}]: data='{data}'")
+                logging.info(
+                    f"[Telegram] Callback from {who} (uid={user_id}) in chat {chat_id} [{chat_type}]: data='{data}'")
             except Exception:
                 logging.exception("Error registrando callback entrante")
 
@@ -582,22 +585,6 @@ class TelegramNotifier:
         adx_trend = cond.get('adx_trend')
         desc = cond.get('description')
 
-        # Datos de régimen
-        rdir = cond.get('regime_direction', 'UNKNOWN')
-        rconf = cond.get('regime_confidence', 0.0)
-        rmetrics = cond.get('regime_metrics', {})
-        try:
-            rconf_pct = f"{float(rconf) * 100:.1f}%"
-        except Exception:
-            rconf_pct = str(rconf)
-        metrics_str = ""
-        try:
-            if isinstance(rmetrics, dict) and rmetrics:
-                items = [f"{k}={v}" for k, v in rmetrics.items()]
-                metrics_str = ", ".join(items)
-        except Exception:
-            metrics_str = str(rmetrics)
-
         return (
             f"📊 <b>Condición de mercado</b>\n"
             f"• {cond.get('symbol')}\n"
@@ -608,8 +595,6 @@ class TelegramNotifier:
             f"• ADX: {cond.get('adx')} ({adx_trend})\n"
             f"• Diagnóstico: {desc}\n"
             f"• EMAf/EMAs: {cond.get('ema_fast')}/{cond.get('ema_slow')}\n\n"
-            f"• Régimen: {rdir} (conf={rconf_pct})\n"
-            f"• Métricas: {metrics_str}"
         )
 
     @staticmethod
