@@ -593,8 +593,8 @@ class TelegramNotifier:
             f"• Estado: <b>{state_line}</b>\n\n"
             f"• LazyBear: {lb_color}\n"
             f"• ADX: {cond.get('adx')} ({adx_trend})\n"
-            f"• Diagnóstico: {desc}\n"
             f"• EMAf/EMAs: {cond.get('ema_fast')}/{cond.get('ema_slow')}\n\n"
+            f"• Diagnóstico: {desc}"
         )
 
     @staticmethod
