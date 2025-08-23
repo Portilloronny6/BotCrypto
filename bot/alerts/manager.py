@@ -201,7 +201,7 @@ class AlertManager:
         if r.direction == 'both' and not (crossed_up or crossed_down):
             return
         arrow = '⬆️' if crossed_up else '⬇️'
-        text = f"🔔 Alerta {r.symbol} — Cruce {arrow} nivel {r.value}\nPrecio: <b>{price}</b> (prev: {prev})"
+        text = f"🔔 Alerta {r.symbol} — Cruce {arrow} nivel {r.value}\nPrecio: <b>{price}</b>"
         await self._send(r.chat_id, text)
         r.last_triggered_at = now
         if not r.repeat:

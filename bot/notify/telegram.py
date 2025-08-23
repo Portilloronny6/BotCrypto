@@ -181,8 +181,8 @@ class TelegramNotifier:
         keyboard = ReplyKeyboardMarkup(
             keyboard=
             [
-                # [KeyboardButton(text="🎯 Analizar"), KeyboardButton(text="🎛 Modo")],
-                # [KeyboardButton(text="📂 Posiciones abiertas"), KeyboardButton(text="🧾 Suscripciones activas")],
+                [KeyboardButton(text="🎯 Analizar"), KeyboardButton(text="🎛 Modo")],
+                [KeyboardButton(text="📂 Posiciones abiertas"), KeyboardButton(text="🧾 Suscripciones activas")],
                 [KeyboardButton(text="🔔 Alertas")],
             ],
             resize_keyboard=True,
@@ -767,7 +767,7 @@ class TelegramNotifier:
                     "\n".join([
                         f"Símbolo {sym}\n",
                         "Cómo funciona la alerta por precio:",
-                        "• Te avisaremos cuando el precio cruce ese nivel (al alza o a la baja).",
+                        "• Te avisaré cuando el precio cruce ese nivel (al alza o a la baja).",
                         "• Se repite por defecto; cooldown de 5 minutos entre avisos.",
                         "• El precio debe ser mayor que 0. Se aceptan decimales y coma (ej: 0,8).",
                         "",
