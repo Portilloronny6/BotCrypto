@@ -30,7 +30,8 @@ class ConsoleNotifier:
     @staticmethod
     def fmt_market_condition(cond: dict) -> str:
         """Formatea una condición de mercado a una cadena legible."""
-        return "[MARKET] " + json.dumps(cond, ensure_ascii=False)
+        from bot.config import MARKET_CONDITION_DISCLAIMER_TEXT
+        return "[MARKET] " + json.dumps(cond, ensure_ascii=False) + " | " + MARKET_CONDITION_DISCLAIMER_TEXT
 
     @staticmethod
     def fmt_telemetry(snapshot: dict) -> str:

@@ -100,3 +100,74 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
 
     logging.error("Error al obtener candles (fallaron todos los endpoints): %s", last_error)
     return []
+
+
+async def fetch_last_price(category: str, symbol: str) -> float | None:
+    """Obtiene el último precio (lastPrice) vía Bybit v5/market/tickers.
+
+    Usa los mismos endpoints y política de timeouts que fetch_ohlcv.
+    Devuelve float o None si falla en todos los endpoints.
+    """
+    import aiohttp
+    import certifi
+    import ssl, socket
+
+    params = {"category": str(category or "spot"), "symbol": str(symbol or "").upper()}
+
+    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    connector = aiohttp.TCPConnector(ssl=ssl_ctx, family=socket.AF_INET)
+    timeout = aiohttp.ClientTimeout(total=15)
+
+    proxy = os.getenv("BYBIT_PROXY") or os.getenv("HTTPS_PROXY") or None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; BotCryptoTicker/1.0; +railway.app)",
+        "Accept": "application/json",
+    }
+
+    last_error: str | None = None
+
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=True) as session:
+        for base in BASE_URLS:
+            url = f"{base}/v5/market/tickers"
+            try:
+                async with session.get(url, params=params, proxy=proxy, headers=headers) as resp:
+                    if resp.status == 403:
+                        logging.warning("Bybit REST 403 Forbidden en %s — intento con siguiente endpoint...", base)
+                        last_error = f"403 Forbidden {base}"
+                        continue
+                    resp.raise_for_status()
+                    data = await resp.json()
+            except aiohttp.ClientResponseError as e:
+                last_error = f"{e.status} {e.message}"
+                logging.warning("Bybit REST error %s en %s", e.status, base)
+                continue
+            except Exception as e:
+                last_error = str(e)
+                logging.warning("Bybit REST excepción en %s: %s", base, e)
+                continue
+
+            try:
+                ret_code = data.get("retCode") if isinstance(data, dict) else None
+                if ret_code not in (0, "0", None):
+                    logging.warning("Bybit retCode=%s en %s", ret_code, base)
+                    continue
+            except Exception as e:
+                logging.warning("Error al validar retCode en %s: %s", base, e)
+                continue
+
+            result = data.get("result") or {}
+            items = result.get("list") or []
+            if not isinstance(items, list) or not items:
+                continue
+            item = items[0] or {}
+            # Algunas claves posibles para precio
+            for key in ("lastPrice", "last_price", "lp", "markPrice", "ask1Price"):
+                try:
+                    v = item.get(key)
+                    if v is None:
+                        continue
+                    return float(v)
+                except Exception:
+                    continue
+    logging.error("Error al obtener lastPrice (fallaron todos los endpoints): %s", last_error)
+    return None

@@ -5,7 +5,7 @@ import time
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, \
     CallbackQuery
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError
@@ -27,8 +27,8 @@ class TelegramNotifier:
     """
 
     token: str
-    get_open_positions: Optional[Callable[[], List[Any]]] = None
-    get_stats: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None
+    get_open_positions: Optional[Callable[[int], List[Any]]] = None
+    get_stats: Optional[Callable[[int], Dict[str, Dict[str, Any]]]] = None
     get_indicators: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None
     chat_ids: Set[int] = field(default_factory=set)
     bot: Optional[Bot] = None
@@ -41,6 +41,13 @@ class TelegramNotifier:
     # Callbacks para activar/desactivar streams bajo demanda
     on_subscribe: Optional[Callable[[str, str], Awaitable[None]]] = None
     on_unsubscribe: Optional[Callable[[str, str], Awaitable[None]]] = None
+    # Callbacks para controlar el modo de operación (inyectados desde App)
+    on_set_trade_direction: Optional[Callable[[str], Awaitable[str]]] = None
+    get_trade_direction: Optional[Callable[[], str]] = None
+    # Modo por usuario (BUY/SELL/BOTH)
+    user_modes: Dict[int, str] = field(default_factory=dict)
+    # Preferencia por usuario para recibir condiciones de mercado (default=True)
+    user_market_updates_enabled: Dict[int, bool] = field(default_factory=dict)
     # Símbolos y TF disponibles en el flujo de configuración (se sobreescriben desde App)
     allowed_symbols: List[str] = field(
         default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "THETAUSDT", "SOLUSDT", "XRPUSDT"])
@@ -59,12 +66,12 @@ class TelegramNotifier:
     _sender_task: Optional[asyncio.Task] = None
     _per_chat_last_send: Dict[int, float] = field(default_factory=dict)
     _global_min_spacing: float = 0.04  # ~25 msgs/seg global
-    _per_chat_spacing: float = 1.1     # ~1 msg/seg por chat
+    _per_chat_spacing: float = 1.1  # ~1 msg/seg por chat
 
     # Coalescing buffers por chat
     _buf: Dict[int, List[str]] = field(default_factory=dict)
     _buf_task: Dict[int, asyncio.Task] = field(default_factory=dict)
-    _buf_window: float = 0.5  # ventana de acumulación en segundos
+    _buf_window: float = 1  # ventana de acumulación en segundos
 
     async def start(self):
         """Inicializa bot/dispatcher, registra handlers y lanza el polling."""
@@ -172,9 +179,12 @@ class TelegramNotifier:
                     logging.exception("Error registrando resumen de suscripciones")
 
         keyboard = ReplyKeyboardMarkup(
-            keyboard=[
-                [KeyboardButton(text="⚙️ Configurar"), KeyboardButton(text="📂 Posiciones abiertas")],
-                [KeyboardButton(text="📊 Estadísticas"), KeyboardButton(text="🧾 Suscripciones activas")],
+            keyboard=
+            [
+                [KeyboardButton(text="🎯 Analizar"), KeyboardButton(text="🎛 Modo")],
+                [KeyboardButton(text="📂 Posiciones abiertas"), KeyboardButton(text="🧾 Suscripciones activas")],
+                [KeyboardButton(text="📊 Estadísticas"), KeyboardButton(text="🔔 Alertas"),
+                 KeyboardButton(text="📈 Condiciones")],
             ],
             resize_keyboard=True,
         )
@@ -209,10 +219,21 @@ class TelegramNotifier:
             ])
             return InlineKeyboardMarkup(inline_keyboard=rows)
 
+        def _build_mode_kb(current: str) -> InlineKeyboardMarkup:
+            cur = (current or "BOTH").upper()
+            options = ["BOTH", "BUY", "SELL"]
+            row: List[InlineKeyboardButton] = []
+            for opt in options:
+                # Mostrar un check en la opción actual
+                label = f"{opt} ✅" if opt == cur else opt
+                row.append(InlineKeyboardButton(text=label, callback_data=f"MODE:{opt}"))
+            return InlineKeyboardMarkup(
+                inline_keyboard=[row, [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+
         def _render_subs_view(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
             subs = self.subscriptions.get(chat_id, set())
             if not subs:
-                text = "No tienes suscripciones activas. Usa ⚙️ Configurar para agregarlas."
+                text = "No tienes suscripciones activas. Usa 🎯 Analizar para agregarlas."
                 kb = InlineKeyboardMarkup(
                     inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
                 return text, kb
@@ -238,15 +259,13 @@ class TelegramNotifier:
             """Suscribe el chat que envía /start y confirma por mensaje."""
             prev = msg.chat.id in self.chat_ids
             self.chat_ids.add(msg.chat.id)
+            # Inicializar preferencia de condiciones de mercado por defecto en True
+            if msg.chat.id not in self.user_market_updates_enabled:
+                self.user_market_updates_enabled[msg.chat.id] = True
             if not prev:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
             await msg.answer(
-                "👋 Mamaguevo! Bienvenido al <b>BotPortillo</b>\n\n"
-                "✅ Has quedado suscrito a las notificaciones.\n"
-                "• Usa ⚙️ Configurar para elegir símbolo y temporalidad.\n"
-                "• Toca 📂 Posiciones abiertas para ver tus posiciones actuales.\n"
-                "• Revisa 📊 Estadísticas para ver tu rendimiento.\n\n"
-                "Escribe /stop para desuscribirte cuando quieras.\n\n"
+                "Bienvenido al <b>BotPortillo</b>\n\n"
                 "🔎 <i>Disclaimer:</i> este bot funciona mejor en temporalidades altas (≥ 1h).",
                 reply_markup=keyboard,
             )
@@ -269,14 +288,16 @@ class TelegramNotifier:
                         pass
             await msg.answer(f"🛑 Desuscrito. Suscripciones canceladas: {len(removed)}")
 
-        @self.dp.message(F.text == "⚙️ Configurar")
+        @self.dp.message(F.text == "🎯 Analizar")
         async def handle_config(msg: Message):
             """Inicia el flujo de configuración: primero elige símbolo."""
             prev = msg.chat.id in self.chat_ids
             self.chat_ids.add(msg.chat.id)
             if not prev:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
-            await msg.answer("Elige el símbolo:", reply_markup=_build_symbols_kb())
+            chat_id = msg.chat.id
+            cur = str(self.user_modes.get(chat_id, "BOTH")).upper()
+            await msg.answer(f"Modo actual: {cur}\nElige el símbolo:", reply_markup=_build_symbols_kb())
 
         @self.dp.callback_query(F.data.startswith("sym:"))
         async def handle_sym(call: CallbackQuery):
@@ -314,7 +335,7 @@ class TelegramNotifier:
                 # No agregar duplicado, avisar
                 await call.answer("Ya existe esta suscripción.", show_alert=True)
                 await call.message.edit_text(
-                    f"⚠️ Ya estás suscrito a <b>{sym}</b> — TF=<b>{tf_internal}</b>.\nUsa ⚙️ Configurar para agregar otras combinaciones.")
+                    f"⚠️ Ya estás suscrito a <b>{sym}</b> — TF=<b>{tf_internal}</b>.\nUsa 🎯 Analizar para agregar otras combinaciones.")
                 return
             subs.add((sym, tf_internal))
             # Notificar al orquestador para activar stream bajo demanda
@@ -325,8 +346,90 @@ class TelegramNotifier:
                     pass
             # Confirmar al usuario
             await call.message.edit_text(
-                f"✅ Suscripción guardada: <b>{sym}</b> — TF=<b>{tf_internal}</b>\nPuedes agregar más pares/TF desde ⚙️ Configurar.")
+                f"✅ Suscripción guardada: <b>{sym}</b> — TF=<b>{tf_internal}</b>\nPuedes agregar más pares/TF desde 🎯 Analizar.")
             await call.answer("Suscripción guardada")
+
+        # ==============================
+        # Control de modo BUY/SELL/BOTH
+        # ==============================
+        @self.dp.message(F.text == "🎛 Modo")
+        async def handle_mode_btn(msg: Message):
+            # Mostrar el modo por USUARIO (consistente con /mode y con la selección previa)
+            chat_id = msg.chat.id
+            cur = str(self.user_modes.get(chat_id, "BOTH")).upper()
+            await msg.answer(
+                f"Selecciona el modo de operación (actual: {cur}).\nEste ajuste aplica SOLO para tu cuenta.",
+                reply_markup=_build_mode_kb(cur),
+            )
+
+        @self.dp.message(Command("mode"))
+        async def handle_mode_cmd(msg: Message):
+            chat_id = msg.chat.id
+            cur = str(self.user_modes.get(chat_id, "BOTH")).upper()
+            await msg.answer(
+                f"Selecciona el modo de operación (actual: {cur}).\nEste ajuste aplica SOLO para tu cuenta.",
+                reply_markup=_build_mode_kb(cur),
+            )
+
+        @self.dp.callback_query(F.data.startswith("MODE:"))
+        async def handle_mode_select(call: CallbackQuery):
+            try:
+                mode = call.data.split(":", 1)[1].upper()
+            except Exception:
+                return await call.answer("Formato inválido", show_alert=True)
+            if mode not in ("BUY", "SELL", "BOTH"):
+                return await call.answer("Modo inválido", show_alert=True)
+            # Guardar modo por usuario
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            self.user_modes[chat_id] = mode
+            # Re-render keyboard with new selection
+            try:
+                txt = f"Modo actualizado: {mode}. Selecciona para cambiar:"
+                if call.message:
+                    await call.message.edit_text(txt, reply_markup=_build_mode_kb(str(mode).upper()))
+            except Exception:
+                pass
+            await call.answer(f"Modo: {mode}")
+
+        # ==============================
+        # Preferencia: Condiciones de mercado ON/OFF
+        # ==============================
+        def _build_mc_toggle_kb(cid: int) -> InlineKeyboardMarkup:
+            enabled = bool(self.user_market_updates_enabled.get(cid, True))
+            label = "🔕 Desactivar" if enabled else "🔔 Activar"
+            return InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=label, callback_data="MC:TOGGLE")],
+                [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")],
+            ])
+
+        @self.dp.message(F.text == "📈 Condiciones")
+        async def handle_mc_pref(msg: Message):
+            chat_id = msg.chat.id
+            enabled = bool(self.user_market_updates_enabled.get(chat_id, True))
+            status = "ACTIVADAS ✅" if enabled else "DESACTIVADAS ⛔️"
+            await msg.answer(
+                f"Notificaciones de condiciones de mercado: {status}\n"
+                f"Se envían en cada cierre de vela de tus suscripciones activas.",
+                reply_markup=_build_mc_toggle_kb(chat_id),
+            )
+
+        @self.dp.callback_query(F.data == "MC:TOGGLE")
+        async def handle_mc_toggle(call: CallbackQuery):
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            cur = bool(self.user_market_updates_enabled.get(chat_id, True))
+            new_val = not cur
+            self.user_market_updates_enabled[chat_id] = new_val
+            status = "ACTIVADAS ✅" if new_val else "DESACTIVADAS ⛔️"
+            try:
+                if call.message:
+                    await call.message.edit_text(
+                        f"Notificaciones de condiciones de mercado: {status}\n"
+                        f"Se envían en cada cierre de vela de tus suscripciones activas.",
+                        reply_markup=_build_mc_toggle_kb(chat_id),
+                    )
+            except Exception:
+                pass
+            await call.answer("Preferencia actualizada")
 
         @self.dp.message(F.text == "📂 Posiciones abiertas")
         async def handle_open_positions(msg: Message):
@@ -335,7 +438,7 @@ class TelegramNotifier:
                 await msg.answer("No hay soporte para listar posiciones en este bot.")
                 return
             try:
-                positions = self.get_open_positions()
+                positions = self.get_open_positions(msg.chat.id)
             except Exception as e:
                 await msg.answer(f"Error obteniendo posiciones: {e}")
                 return
@@ -356,7 +459,7 @@ class TelegramNotifier:
                 await msg.answer("No hay soporte para estadísticas en este bot.")
                 return
             try:
-                stats = self.get_stats()
+                stats = self.get_stats(msg.chat.id)
             except Exception as e:
                 await msg.answer(f"Error obteniendo estadísticas: {e}")
                 return
@@ -368,7 +471,7 @@ class TelegramNotifier:
                 await msg.answer("No hay soporte para estadísticas en este bot.")
                 return
             try:
-                stats = self.get_stats()
+                stats = self.get_stats(msg.chat.id)
             except Exception as e:
                 await msg.answer(f"Error obteniendo estadísticas: {e}")
                 return
@@ -475,7 +578,7 @@ class TelegramNotifier:
         # ==============================
         # Catch-all logging handlers
         # ==============================
-        @self.dp.message()
+        @self.dp.message(~F.text.in_({"🔔 Alertas"}) & ~F.text.regexp(r"^-?\d+(?:[.,]\d+)?$"))
         async def handle_any_message(msg: Message):
             """Registra en logs quién envió qué mensaje (texto/caption o tipo de contenido)."""
             try:
@@ -496,7 +599,7 @@ class TelegramNotifier:
             except Exception:
                 logging.exception("Error registrando mensaje entrante")
 
-        @self.dp.callback_query()
+        @self.dp.callback_query(~F.data.startswith("ALP_"))
         async def handle_any_callback_log(call: CallbackQuery):
             """Registra en logs cualquier callback (botón) y quién lo pulsó."""
             try:
@@ -515,6 +618,253 @@ class TelegramNotifier:
                     f"[Telegram] Callback from {who} (uid={user_id}) in chat {chat_id} [{chat_type}]: data='{data}'")
             except Exception:
                 logging.exception("Error registrando callback entrante")
+
+        # ==============================
+        # UI de Alertas (mínimo viable)
+        # ==============================
+        syms_alerts = [s for s in self.allowed_symbols if s in {"BTCUSDT", "ETHUSDT", "BNBUSDT", "THETAUSDT"}]
+        _pending_alert: Dict[int, Dict[str, str]] = {}
+
+        def _build_alerts_symbols_kb() -> InlineKeyboardMarkup:
+            rows: List[List[InlineKeyboardButton]] = []
+            row: List[InlineKeyboardButton] = []
+            for i, s in enumerate(syms_alerts, start=1):
+                row.append(InlineKeyboardButton(text=s, callback_data=f"ALP_PICK:{s}"))
+                if i % 2 == 0:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([
+                InlineKeyboardButton(text="📋 Mis alertas", callback_data="ALP_LIST"),
+                InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+            ])
+            return InlineKeyboardMarkup(inline_keyboard=rows)
+
+        @self.dp.message(Command("alerts"))
+        async def _alerts_menu(msg: Message):
+            await msg.answer("Elige el par para la alerta:", reply_markup=_build_alerts_symbols_kb())
+
+        @self.dp.message(F.text == "🔔 Alertas")
+        async def _alerts_menu_btn(msg: Message):
+            await _alerts_menu(msg)
+
+        @self.dp.callback_query(F.data.startswith("ALP_PICK:"))
+        async def _alerts_pick_symbol(call: CallbackQuery):
+            try:
+                sym = call.data.split(":", 1)[1]
+            except Exception:
+                return await call.answer("Error.")
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="Por %", callback_data=f"ALP_SYM:{sym}:pct"),
+                    InlineKeyboardButton(text="Por precio", callback_data=f"ALP_SYM:{sym}:abs"),
+                ],
+                [
+                    InlineKeyboardButton(text="⬅️ Símbolos", callback_data="ALP_MENU"),
+                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+                ]
+            ])
+            try:
+                if call.message:
+                    await call.message.edit_text(f"Símbolo: <b>{sym}</b>\nSelecciona el tipo de alerta:",
+                                                 reply_markup=kb)
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data == "ALP_MENU")
+        async def _alerts_menu_back(call: CallbackQuery):
+            try:
+                if call.message:
+                    await call.message.edit_text("Elige el par para la alerta:",
+                                                 reply_markup=_build_alerts_symbols_kb())
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data == "ALP_LIST")
+        async def _alerts_list_cb(call: CallbackQuery):
+            cid = call.message.chat.id if call.message else call.from_user.id
+            lister = getattr(self, "_alerts_list", None)
+            if not lister:
+                return await call.answer("No disponible.", show_alert=True)
+            try:
+                rules = await lister(cid)
+                if not rules:
+                    kb_empty = InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="⬅️ Símbolos", callback_data="ALP_MENU")],
+                        [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")],
+                    ])
+                    if call.message:
+                        await call.message.edit_text("No tienes alertas.", reply_markup=kb_empty)
+                    return await call.answer()
+                lines = []
+                buttons = []
+                for r in rules:
+                    dir_ = {"both": "↕️", "up": "⬆️", "down": "⬇️"}.get(getattr(r, 'direction', 'both'), "↕️")
+                    if getattr(r, 'kind', '') == "percent":
+                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}%")
+                    else:
+                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}")
+                    buttons.append([InlineKeyboardButton(text=f"❌ {r.id}", callback_data=f"ALP_DEL:{r.id}")])
+                buttons.append([InlineKeyboardButton(text="⬅️ Símbolos", callback_data="ALP_MENU")])
+                buttons.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+                kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+                if call.message:
+                    await call.message.edit_text("Tus alertas:\n" + "\n".join(lines), reply_markup=kb)
+                # Responder siempre el callback para evitar spinner colgado en el cliente
+                await call.answer()
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    await call.answer(f"Error: {e}", show_alert=True)
+
+        @self.dp.message(Command("alerts_add_pct"))
+        async def _alerts_add_pct_cmd(msg: Message):
+            if not syms_alerts:
+                return await msg.answer("No hay símbolos soportados para alertas.")
+            buttons = [InlineKeyboardButton(text=s, callback_data=f"ALP_SYM:{s}:pct") for s in syms_alerts]
+            kb = InlineKeyboardMarkup(inline_keyboard=[buttons[i:i + 3] for i in range(0, len(buttons), 3)])
+            await msg.answer("Elige símbolo para alerta por %:", reply_markup=kb)
+
+        @self.dp.message(Command("alerts_add_abs"))
+        async def _alerts_add_abs_cmd(msg: Message):
+            if not syms_alerts:
+                return await msg.answer("No hay símbolos soportados para alertas.")
+            buttons = [InlineKeyboardButton(text=s, callback_data=f"ALP_SYM:{s}:abs") for s in syms_alerts]
+            kb = InlineKeyboardMarkup(inline_keyboard=[buttons[i:i + 3] for i in range(0, len(buttons), 3)])
+            await msg.answer("Elige símbolo para alerta por precio:", reply_markup=kb)
+
+        @self.dp.callback_query(F.data.startswith("ALP_SYM:"))
+        async def _alerts_symbol_pick(call: CallbackQuery):
+            try:
+                _, sym, mode = call.data.split(":", 2)
+            except Exception:
+                return await call.answer("Error.")
+            cid = call.message.chat.id if call.message else call.from_user.id
+            _pending_alert[cid] = {"mode": mode, "symbol": sym}
+            if mode == "pct":
+                await call.message.answer(
+                    "\n".join([
+                        f"Símbolo {sym}\n",
+                        "Cómo funciona la alerta por %:",
+                        "• Te avisaremos cada vez que el precio se mueva ese porcentaje desde el último aviso (ancla móvil), en cualquier dirección.",
+                        "• Mínimo 45s entre avisos de la misma regla.",
+                        "• Ingresa un valor entre 0 y 100. Se aceptan decimales y coma (ej: 4, 2.5, 0,8).",
+                        "",
+                        "Envía el porcentaje deseado:",
+                    ])
+                )
+            else:
+                get_lp = getattr(self, "_get_last_price", None)
+                cur = None
+                try:
+                    if callable(get_lp):
+                        cur = await get_lp(sym)
+                except Exception:
+                    cur = None
+                cur_s = f"{cur}" if (cur is not None) else "desconocido"
+                await call.message.answer(
+                    "\n".join([
+                        f"Símbolo {sym}\n",
+                        "Cómo funciona la alerta por precio:",
+                        "• Te avisaremos cuando el precio cruce ese nivel (al alza o a la baja).",
+                        "• Por defecto es de una sola vez.",
+                        "• Mínimo 45s entre avisos de la misma regla si se repite.",
+                        "• El precio debe ser mayor que 0. Se aceptan decimales y coma (ej: 0,8).",
+                        "",
+                        f"Precio actual: ${cur_s}",
+                        "Envía el precio umbral:",
+                    ])
+                )
+            await call.answer()
+
+        @self.dp.message(F.text.regexp(r"^-?\d+(?:[.,]\d+)?$"))
+        async def _alerts_value_input(msg: Message):
+            cid = msg.chat.id
+            st = _pending_alert.get(cid)
+            if not st:
+                return
+            raw = (msg.text or "").strip().replace(",", ".")
+            try:
+                val = float(raw)
+            except Exception:
+                await msg.answer("Formato inválido. Envía un número (ej: 4 o 0.8).")
+                return
+            sym = st["symbol"]
+            mode = st["mode"]
+            add_pct_cb = getattr(self, "_alerts_add_pct", None)
+            add_abs_cb = getattr(self, "_alerts_add_abs", None)
+            if mode == "pct":
+                if val <= 0 or val > 100:
+                    await msg.answer("❌ El porcentaje debe estar entre 0 y 100. Envía otro valor:")
+                    return
+                if add_pct_cb:
+                    try:
+                        rule = await add_pct_cb(cid, sym, val)
+                        await msg.answer(f"✅ Alerta por % creada: {sym} {val}% (id={rule.id})")
+                        _pending_alert.pop(cid, None)
+                    except Exception as e:
+                        await msg.answer(f"Error creando alerta por %: {e}\nEnvía otro valor:")
+                else:
+                    await msg.answer("No disponible.")
+            else:
+                if val <= 0:
+                    await msg.answer("❌ El precio debe ser mayor que 0. Envía otro valor:")
+                    return
+                if add_abs_cb:
+                    try:
+                        rule = await add_abs_cb(cid, sym, val)
+                        await msg.answer(f"✅ Alerta por precio creada: {sym} {val} (id={rule.id})")
+                        _pending_alert.pop(cid, None)
+                    except Exception as e:
+                        await msg.answer(f"Error creando alerta por precio: {e}\nEnvía otro valor:")
+                else:
+                    await msg.answer("No disponible.")
+
+        @self.dp.message(Command("alerts_list"))
+        async def _alerts_list_cmd(msg: Message):
+            cid = msg.chat.id
+            lister = getattr(self, "_alerts_list", None)
+            if not lister:
+                return await msg.answer("No disponible.")
+            try:
+                rules = await lister(cid)
+                if not rules:
+                    return await msg.answer("No tienes alertas.")
+                lines = []
+                for r in rules:
+                    dir_ = {"both": "↕️", "up": "⬆️", "down": "⬇️"}.get(getattr(r, 'direction', 'both'), "↕️")
+                    if getattr(r, 'kind', '') == "percent":
+                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}%")
+                    else:
+                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}")
+                buttons = [[InlineKeyboardButton(text=f"❌ {r.id}", callback_data=f"ALP_DEL:{r.id}")] for r in
+                           rules[:50]]
+                kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+                await msg.answer("Tus alertas:\n" + "\n".join(lines), reply_markup=kb)
+            except Exception as e:
+                await msg.answer(f"Error listando alertas: {e}")
+
+        @self.dp.callback_query(F.data.startswith("ALP_DEL:"))
+        async def _alerts_delete(call: CallbackQuery):
+            try:
+                rid = call.data.split(":", 1)[1]
+            except Exception:
+                return await call.answer("Error.")
+            deleter = getattr(self, "_alerts_delete", None)
+            if not deleter:
+                return await call.answer("No disponible.")
+            cid = call.message.chat.id if call.message else call.from_user.id
+            ok = await deleter(cid, rid)
+            if ok:
+                # Enviar confirmación visible en el chat además del toast del callback
+                if call.message:
+                    with contextlib.suppress(Exception):
+                        await call.message.answer(f"✅ Alerta eliminada (id={rid})")
+                await call.answer("Eliminada.")
+            else:
+                await call.answer("No encontrada.")
 
         # tareas en segundo plano: logger, sender y polling
         self._subs_log_task = asyncio.create_task(_subscriptions_logger_loop())
@@ -558,7 +908,8 @@ class TelegramNotifier:
             except TelegramNetworkError as e:
                 if attempts <= 3:
                     backoff = 0.5 * attempts
-                    logging.warning(f"[Telegram] Network error (attempt {attempts}) chat {chat_id}: {e}. Retry in {backoff}s")
+                    logging.warning(
+                        f"[Telegram] Network error (attempt {attempts}) chat {chat_id}: {e}. Retry in {backoff}s")
                     await asyncio.sleep(backoff)
                     continue
                 logging.warning(f"[Telegram] Network error dando por fallido chat {chat_id}: {e}")
@@ -591,7 +942,39 @@ class TelegramNotifier:
         lines = self._buf.pop(chat_id, None) or []
         if not lines:
             return
-        text = "\n\n".join(lines)
+        # Coalescer mensajes de "Condición de mercado" eliminando encabezado/aviso repetidos
+        if len(lines) > 1:
+            try:
+                from bot.config import MARKET_CONDITION_DISCLAIMER_HTML as _DISC
+            except Exception:
+                _DISC = None
+            header = "📊 <b>Condición de mercado</b>"
+            cleaned_blocks: List[str] = []
+            for raw in lines:
+                t = str(raw or "").strip()
+                # Quitar encabezado (primera línea) si está presente
+                if t.startswith(header):
+                    nl = t.find("\n")
+                    t = t[nl + 1:] if nl != -1 else ""
+                # Quitar aviso/disclaimer si está presente (y espacios previos)
+                if _DISC:
+                    idx = t.rfind(_DISC)
+                    if idx != -1:
+                        t = t[:idx]
+                        t = t.rstrip()
+                t = t.strip()
+                if t:
+                    cleaned_blocks.append(t)
+            if cleaned_blocks:
+                sep = "\n----------------------------------\n"
+                body = sep.join(cleaned_blocks)
+                text = header + "\n\n" + body
+                if _DISC:
+                    text += "\n\n" + _DISC
+            else:
+                text = "\n\n".join(lines)
+        else:
+            text = "\n\n".join(lines)
         await self._enqueue(chat_id, text)
 
     async def _send_coalesced(self, chat_id: int, text: str):
@@ -637,11 +1020,18 @@ class TelegramNotifier:
         if not target_ids:
             return
         coalesce = self._is_coalescable(text)
+        if coalesce:
+            # Filtrar por preferencia del usuario para mercado ON/OFF (default=True)
+            target_ids = [cid for cid in target_ids if bool(self.user_market_updates_enabled.get(cid, True))]
         for cid in target_ids:
             if coalesce:
                 await self._send_coalesced(cid, text)
             else:
                 await self._enqueue(cid, text)
+
+    async def send_to_chat(self, chat_id: int, text: str):
+        """Envía un mensaje a un chat específico usando la cola y rate limiting."""
+        await self._enqueue(chat_id, text)
 
     async def stop(self, broadcast_text: Optional[str] = None):
         """Detiene el bot de Telegram, cancelando polling y tareas internas.
@@ -684,6 +1074,7 @@ class TelegramNotifier:
     @staticmethod
     def fmt_market_condition(cond: dict) -> str:
         """Formatea la condición de mercado para Telegram (HTML)."""
+        from bot.config import MARKET_CONDITION_DISCLAIMER_HTML
         section = cond.get('section')
         if section == 'ARRIBA':
             state_line = 'ARRIBA de EMA10 y EMA55'
@@ -695,7 +1086,7 @@ class TelegramNotifier:
         adx_trend = cond.get('adx_trend')
         desc = cond.get('description')
 
-        return (
+        base = (
             f"📊 <b>Condición de mercado</b>\n"
             f"• {cond.get('symbol')}\n"
             f"• TF={cond.get('interval')}\n"
@@ -706,6 +1097,7 @@ class TelegramNotifier:
             f"• EMAf/EMAs: {cond.get('ema_fast')}/{cond.get('ema_slow')}\n\n"
             f"• Diagnóstico: {desc}"
         )
+        return base + f"\n\n{MARKET_CONDITION_DISCLAIMER_HTML}"
 
     @staticmethod
     def fmt_tp_sl(ev: dict) -> str:
@@ -859,7 +1251,7 @@ class TelegramNotifier:
         if not nested:
             return (
                 "📊 Aún no hay estadísticas procesables.\n"
-                "(Revisa el proveedor de get_stats: debe devolver conteos por símbolo/TF/lado.)"
+                "(Revisa el proveedor de get_stats: debe devolver conteos por Analizar/lado.)"
             )
 
         # --- Construcción de tablas por símbolo ---

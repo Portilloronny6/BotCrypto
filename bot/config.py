@@ -35,6 +35,7 @@ class Config:
         ws_ping_interval: Intervalo de ping para WS.
         ws_ping_timeout: Timeout de ping para WS.
         bybit_ping_heartbeat: Heartbeat deseado para Bybit (referencial).
+        trade_direction: Modo de operación ("BUY", "SELL" o "BOTH").
     """
 
     market: str = os.getenv("MARKET", "spot")  # spot|linear|inverse
@@ -61,3 +62,16 @@ class Config:
     bybit_ping_heartbeat: int = 20
     warmup_enabled: bool = os.getenv("WARMUP_ENABLED", "1") == "1"
     warmup_limit: int = int(os.getenv("WARMUP_LIMIT", 200))
+    trade_direction: str = os.getenv("TRADE_DIRECTION", "BOTH").upper()
+
+# Avisos y disclaimers comunes
+# Para mensajes HTML (Telegram)
+MARKET_CONDITION_DISCLAIMER_HTML = (
+    "<i>⚠️ Aviso:</i> Utilice este análisis como referencia informativa; no como señal de trading. "
+    "Sustente siempre sus decisiones con su propio análisis y estrategia."
+)
+# Para mensajes de texto plano (Consola u otros)
+MARKET_CONDITION_DISCLAIMER_TEXT = (
+    "⚠️ Aviso: Utilice este análisis como referencia informativa; no como señal de trading. "
+    "Sustente siempre sus decisiones con su propio análisis y estrategia."
+)

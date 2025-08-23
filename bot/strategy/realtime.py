@@ -282,6 +282,12 @@ class StrategyRT:
         )
         )
 
+        # Usar la señal opuesta como condición adicional de cierre
+        # - En BUY-only, un SELL no abrirá short pero sí cerrará el long
+        # - En SELL-only, un BUY no abrirá long pero sí cerrará el short
+        self.close_long = bool(self.close_long or cond_short)
+        self.close_short = bool(self.close_short or cond_long)
+
         if not (cond_long or cond_short):
             return None
 
