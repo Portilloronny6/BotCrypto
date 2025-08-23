@@ -90,7 +90,7 @@ class AlertManager:
         await self._retain(sym)
         return rule
 
-    async def add_absolute(self, chat_id: int, symbol: str, price: float, direction: str = 'both', repeat: bool = False) -> AlertRule:
+    async def add_absolute(self, chat_id: int, symbol: str, price: float, direction: str = 'both', repeat: bool = True) -> AlertRule:
         sym = symbol.upper()
         if sym not in self.allowed:
             raise ValueError(f"Símbolo no permitido para alertas: {sym}")
@@ -103,7 +103,7 @@ class AlertManager:
             if r.kind == 'absolute' and abs(float(r.value) - val) <= 1e-9:
                 raise ValueError(f"Ya tienes una alerta por precio en {sym} a {val}")
         rule = AlertRule(id=uuid.uuid4().hex[:8], chat_id=chat_id, symbol=sym,
-                         kind='absolute', value=val, direction=direction, repeat=repeat)
+                         kind='absolute', value=val, direction=direction, repeat=repeat, cool_down_s=300)
         self.rules_by_chat.setdefault(chat_id, {}).setdefault(sym, []).append(rule)
         await self._retain(sym)
         return rule

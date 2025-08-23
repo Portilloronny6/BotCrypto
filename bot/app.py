@@ -270,18 +270,6 @@ class App:
                             side = 'long' if stype == 'BUY' else 'short'
                             p = pmu.add(symbol=sym, side=side, tp=None, sl=None,
                                         meta={"interval": tf, "entry": price, "entry_at": t})
-                            open_event = {
-                                "symbol": sym,
-                                "side": side,
-                                "price": price,
-                                "meta": p.meta or {},
-                                "type": "OPEN",
-                            }
-                            msg_open = self.notifier.fmt_open(open_event) if hasattr(self.notifier, 'fmt_open') else str(open_event)
-                            if hasattr(self.notifier, 'send_to_chat'):
-                                await self.notifier.send_to_chat(cid, msg_open)
-                            else:
-                                await self.notifier.send_text(msg_open)
 
             # Cierre por usuario: revisar todas las PM por usuario para este par/TF
             if getattr(self, 'pm_by_user', None):
@@ -601,7 +589,7 @@ class App:
                     return await self.alerts.add_percent(chat_id, sym, pct, direction='both', repeat=True)
 
                 async def _alerts_add_abs(chat_id: int, sym: str, price: float):
-                    return await self.alerts.add_absolute(chat_id, sym, price, direction='both', repeat=False)
+                    return await self.alerts.add_absolute(chat_id, sym, price, direction='both')
 
                 async def _alerts_list(chat_id: int):
                     return self.alerts.list_rules(chat_id)
