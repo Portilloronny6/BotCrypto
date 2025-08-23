@@ -183,7 +183,7 @@ class TelegramNotifier:
             [
                 [KeyboardButton(text="🎯 Analizar"), KeyboardButton(text="🎛 Modo")],
                 [KeyboardButton(text="📂 Posiciones abiertas"), KeyboardButton(text="🧾 Suscripciones activas")],
-                [KeyboardButton(text="🔔 Alertas")],
+                [KeyboardButton(text='📈 Condiciones'), KeyboardButton(text="🔔 Alertas")],
             ],
             resize_keyboard=True,
         )
