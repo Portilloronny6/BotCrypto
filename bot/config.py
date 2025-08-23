@@ -62,7 +62,7 @@ class Config:
     bybit_ping_heartbeat: int = 20
     warmup_enabled: bool = os.getenv("WARMUP_ENABLED", "1") == "1"
     warmup_limit: int = int(os.getenv("WARMUP_LIMIT", 200))
-    trade_direction: str = os.getenv("TRADE_DIRECTION", "BOTH").upper()
+    trade_direction: str = os.getenv("TRADE_DIRECTION", "BUY").upper()
 
 # Avisos y disclaimers comunes
 # Para mensajes HTML (Telegram)

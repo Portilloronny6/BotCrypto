@@ -219,7 +219,7 @@ class TelegramNotifier:
             return InlineKeyboardMarkup(inline_keyboard=rows)
 
         def _build_mode_kb(current: str) -> InlineKeyboardMarkup:
-            cur = (current or "BOTH").upper()
+            cur = (current or "BUY").upper()
             options = ["BOTH", "BUY", "SELL"]
             row: List[InlineKeyboardButton] = []
             for opt in options:
@@ -295,7 +295,7 @@ class TelegramNotifier:
             if not prev:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
             chat_id = msg.chat.id
-            cur = str(self.user_modes.get(chat_id, "BOTH")).upper()
+            cur = str(self.user_modes.get(chat_id, "BUY")).upper()
             await msg.answer(f"Modo actual: {cur}\nElige el símbolo:", reply_markup=_build_symbols_kb())
 
         @self.dp.callback_query(F.data.startswith("sym:"))
@@ -355,7 +355,7 @@ class TelegramNotifier:
         async def handle_mode_btn(msg: Message):
             # Mostrar el modo por USUARIO (consistente con /mode y con la selección previa)
             chat_id = msg.chat.id
-            cur = str(self.user_modes.get(chat_id, "BOTH")).upper()
+            cur = str(self.user_modes.get(chat_id, "BUY")).upper()
             await msg.answer(
                 f"Selecciona el modo de operación (actual: {cur}).\nEste ajuste aplica SOLO para tu cuenta.",
                 reply_markup=_build_mode_kb(cur),
@@ -364,7 +364,7 @@ class TelegramNotifier:
         @self.dp.message(Command("mode"))
         async def handle_mode_cmd(msg: Message):
             chat_id = msg.chat.id
-            cur = str(self.user_modes.get(chat_id, "BOTH")).upper()
+            cur = str(self.user_modes.get(chat_id, "BUY")).upper()
             await msg.answer(
                 f"Selecciona el modo de operación (actual: {cur}).\nEste ajuste aplica SOLO para tu cuenta.",
                 reply_markup=_build_mode_kb(cur),

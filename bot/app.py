@@ -248,11 +248,11 @@ class App:
             if sig and target_ids:
                 msg_sig = self.notifier.fmt_signal(sig) if hasattr(self.notifier, 'fmt_signal') else str(sig)
                 for cid in list(target_ids):
-                    # Modo por usuario: default BOTH
+                    # Modo por usuario: default BUY
                     try:
-                        user_mode = str(getattr(self.notifier, 'user_modes', {}).get(cid, 'BOTH')).upper()
+                        user_mode = str(getattr(self.notifier, 'user_modes', {}).get(cid, 'BUY')).upper()
                     except Exception:
-                        user_mode = 'BOTH'
+                        user_mode = 'BUY'
                     stype = str(sig.get('type')).upper()
                     if user_mode in ('BUY', 'SELL') and stype != user_mode:
                         continue
@@ -553,7 +553,7 @@ class App:
         try:
             m = str(mode or "").strip().upper()
         except Exception:
-            m = "BOTH"
+            m = "BUY"
         if m not in ("BUY", "SELL", "BOTH"):
             # No válido: devolver el actual sin cambiar
             return str(self.cfg.trade_direction).upper()
