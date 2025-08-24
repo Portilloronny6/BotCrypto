@@ -132,6 +132,35 @@ class WSWorker:
                         async for raw in ws:
                             now = time.monotonic()
                             self.last_message_at = now
+                            # Detectar y responder pings del servidor (Bybit v5)
+                            try:
+                                if isinstance(raw, (bytes, bytearray)):
+                                    try:
+                                        s = raw.decode("utf-8", "ignore")
+                                    except Exception:
+                                        s = str(raw)
+                                else:
+                                    s = str(raw)
+                                if '"op":"ping"' in s or '"op": "ping"' in s:
+                                    # Intentar preservar req_id si existe
+                                    req_id = None
+                                    try:
+                                        msg_obj = json.loads(s)
+                                        if isinstance(msg_obj, dict):
+                                            req_id = msg_obj.get("req_id") or msg_obj.get("reqId")
+                                    except Exception:
+                                        req_id = None
+                                    pong = {"op": "pong"}
+                                    if req_id is not None:
+                                        pong["req_id"] = req_id
+                                    await ws.send(json.dumps(pong))
+                                    # Considerar pong "recibido"/gestionado a efectos de salud
+                                    self.last_pong_at = time.monotonic()
+                                    continue
+                            except Exception:
+                                # En caso de error en detección de ping, continuar flujo normal
+                                pass
+                            # Marcar pong si aplica y despachar al worker específico
                             self._maybe_mark_pong(raw)
                             await self.on_message(raw)
                     finally:

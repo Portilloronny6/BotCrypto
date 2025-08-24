@@ -22,7 +22,7 @@ class KlineWorker(WSWorker):
             msg = json.loads(raw)
         except Exception:
             return
-        if isinstance(msg, dict) and msg.get("op") in {"pong", "subscribe"}:
+        if isinstance(msg, dict) and msg.get("op") in {"ping", "pong", "subscribe"}:
             return
         if msg.get("topic", "").startswith("kline."):
             for it in msg.get("data") or []:

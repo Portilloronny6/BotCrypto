@@ -13,13 +13,27 @@ class TickerWorker(WSWorker):
         url = BYBIT_WS_BASE[market]
         sub_payload = {"op": "subscribe", "args": [build_ticker_topic(symbol)]}
         super().__init__(url, sub_payload, ping_every, ping_timeout)
+        self._ticks_since_connect = 0
+
+    async def on_connected(self):
+        try:
+            log.info("[ticker] %s connected", self.symbol)
+        except Exception:
+            pass
+        self._ticks_since_connect = 0
+
+    async def on_disconnected(self):
+        try:
+            log.info("[ticker] %s disconnected", self.symbol)
+        except Exception:
+            pass
 
     async def on_message(self, raw: str):
         try:
             msg = json.loads(raw)
         except Exception:
             return
-        if isinstance(msg, dict) and msg.get("op") in {"pong", "subscribe"}:
+        if isinstance(msg, dict) and msg.get("op") in {"ping", "pong", "subscribe"}:
             return
 
         topic = msg.get("topic")
@@ -57,5 +71,13 @@ class TickerWorker(WSWorker):
 
             if last is None:
                 continue
+
+            # Loggear el primer tick tras conectar, para correlacionar reconexión y reanudación de datos
+            if self._ticks_since_connect == 0:
+                try:
+                    log.info("[ticker] %s first tick after connect: last=%s bid=%s ask=%s", self.symbol, last, bid, ask)
+                except Exception:
+                    pass
+            self._ticks_since_connect += 1
 
             await self.position_callback(self.symbol, last, bid, ask)

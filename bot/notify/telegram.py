@@ -636,6 +636,7 @@ class TelegramNotifier:
                 rows.append(row)
             rows.append([
                 InlineKeyboardButton(text="📋 Mis alertas", callback_data="ALP_LIST"),
+                InlineKeyboardButton(text="❓ Cómo funciona", callback_data="ALP_HELP"),
                 InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
             ])
             return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -682,6 +683,46 @@ class TelegramNotifier:
                 pass
             await call.answer()
 
+        @self.dp.callback_query(F.data == "ALP_HELP")
+        async def _alerts_help(call: CallbackQuery):
+            help_text = "\n".join([
+                "<b>Cómo funcionan las alertas</b>",
+                "",
+                "<b>Alerta por porcentaje (%)</b>",
+                "• Se ancla al primer precio recibido tras crearla y mide el movimiento relativo a ese ancla.",
+                "• Reancla tras avisarte.",
+                "• Cooldown de ~45s entre avisos de la misma regla.",
+                "",
+                "<b>Ejemplo (%):</b>\n",
+                "Creas una alerta de 0.8% en BTCUSDT cuando BTC está en 60,000:",
+                "• Primer aviso si sube a ≈ 60,480 (+0.8%) o baja a ≈ 59,520 (−0.8%).",
+                "• Tras avisarte a 60,480, el ancla pasa a 60,480 y el siguiente aviso será alrededor de 60,964 o 59,996, etc."
+                "• Cada nuevo 0.8% desde el último aviso.",
+                "",
+                "<b>Alerta por precio (umbral absoluto)</b>",
+                "• Te avisará cuando el último precio cruce el nivel configurado (⬆️ o ⬇️).",
+                "• Cooldown = 5 minutos entre avisos.",
+                "• Re-avisará si luego vuelve a cruzar en el sentido contrario (respetando el cooldown).",
+                "",
+                "<b>Ejemplo (precio):</b>\n",
+                "Creas alerta en BTCUSDT a 60,000.",
+                "• Te avisará cuando el precio cruce ⬆️ 60,000 (por ejemplo de 59,950 a 60,005).",
+                "• Si más tarde cruza ⬇️ 60,000 (por ejemplo de 60,020 a 59,995), te volverá a avisar (siempre y cuando ya hayan transcurrido los 5 minutos de cooldown, esto es para evitar muchas alertas a la vez en momentos de volatidad).",
+                "• Si la creas exactamente cuando está en 60,000, esperará al siguiente cruce (no dispara por estar 'igual').",
+                "",
+                "Nota: ambas usan el ‘last price’ de Bybit.",
+            ])
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="⬅️ Símbolos", callback_data="ALP_MENU")],
+                [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")],
+            ])
+            try:
+                if call.message:
+                    await call.message.edit_text(help_text, reply_markup=kb)
+            except Exception:
+                pass
+            await call.answer()
+
         @self.dp.callback_query(F.data == "ALP_LIST")
         async def _alerts_list_cb(call: CallbackQuery):
             cid = call.message.chat.id if call.message else call.from_user.id
@@ -700,19 +741,61 @@ class TelegramNotifier:
                     return await call.answer()
                 lines = []
                 buttons = []
+                get_lp = getattr(self, "_get_last_price", None)
+
+                def _fmt(v):
+                    try:
+                        fv = float(v)
+                        if fv >= 1:
+                            return f"{fv:.2f}"
+                        return (f"{fv:.6f}").rstrip("0").rstrip(".")
+                    except Exception:
+                        return str(v)
+
                 for r in rules:
                     dir_ = {"both": "↕️", "up": "⬆️", "down": "⬇️"}.get(getattr(r, 'direction', 'both'), "↕️")
                     if getattr(r, 'kind', '') == "percent":
-                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}%")
+                        anchor = getattr(r, 'anchor_price', None)
+                        step = None
+                        try:
+                            step = float(getattr(r, 'value', 0.0)) / 100.0
+                        except Exception:
+                            step = None
+                        if anchor is None:
+                            cur = None
+                            try:
+                                if callable(get_lp):
+                                    cur = await get_lp(r.symbol)
+                            except Exception:
+                                cur = None
+                            anchor = cur
+                        extra = ""
+                        if anchor and step:
+                            next_k = int(getattr(r, 'steps_hit', 0)) + 1
+                            ups = downs = ""
+                            if getattr(r, 'direction', 'both') in ('both', 'up'):
+                                up_level = anchor * (1 + step * next_k)
+                                ups = f"↑{_fmt(up_level)}"
+                            if getattr(r, 'direction', 'both') in ('both', 'down'):
+                                down_level = anchor * (1 - step * next_k)
+                                downs = f"↓{_fmt(down_level)}"
+                            if ups and downs:
+                                extra = f"\nAncla≈{_fmt(anchor)}\nAlerta: {ups}, {downs}\n"
+                            elif ups:
+                                extra = f"\nAncla≈{_fmt(anchor)}\nAlerta: {ups}\n"
+                            elif downs:
+                                extra = f"\nAncla≈{_fmt(anchor)}\nAlerta: {downs}\n"
+                        else:
+                            extra = " (ancla pendiente)"
+                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}%{extra}")
                     else:
-                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}")
+                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}\n")
                     buttons.append([InlineKeyboardButton(text=f"❌ {r.id}", callback_data=f"ALP_DEL:{r.id}")])
                 buttons.append([InlineKeyboardButton(text="⬅️ Símbolos", callback_data="ALP_MENU")])
                 buttons.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
                 kb = InlineKeyboardMarkup(inline_keyboard=buttons)
                 if call.message:
-                    await call.message.edit_text("Tus alertas:\n" + "\n".join(lines), reply_markup=kb)
-                # Responder siempre el callback para evitar spinner colgado en el cliente
+                    await call.message.edit_text("<b>Tus alertas:</b>\n\n" + "\n".join(lines), reply_markup=kb)
                 await call.answer()
             except Exception as e:
                 with contextlib.suppress(Exception):
@@ -746,12 +829,8 @@ class TelegramNotifier:
                 await call.message.answer(
                     "\n".join([
                         f"Símbolo {sym}\n",
-                        "Cómo funciona la alerta por %:",
-                        "• Te avisaremos cada vez que el precio se mueva ese porcentaje desde el último aviso (ancla móvil), en cualquier dirección.",
-                        "• Mínimo 45s entre avisos de la misma regla.",
-                        "• Ingresa un valor entre 0 y 100. Se aceptan decimales y coma (ej: 4, 2.5, 0,8).",
-                        "",
-                        "Envía el porcentaje deseado:",
+                        "<b>Ver «Como funciona» en caso de dudas</b>\n",
+                        "Envía el porcentaje deseado (sin el simbolo de %):",
                     ])
                 )
             else:
@@ -766,13 +845,9 @@ class TelegramNotifier:
                 await call.message.answer(
                     "\n".join([
                         f"Símbolo {sym}\n",
-                        "Cómo funciona la alerta por precio:",
-                        "• Te avisaré cuando el precio cruce ese nivel (al alza o a la baja).",
-                        "• Se repite por defecto; cooldown de 5 minutos entre avisos.",
-                        "• El precio debe ser mayor que 0. Se aceptan decimales y coma (ej: 0,8).",
-                        "",
+                        "<b>Ver «Como funciona» en caso de dudas</b>\n",
                         f"Precio actual: ${cur_s}",
-                        "Envía el precio umbral:",
+                        "Envía el precio ancla:",
                     ])
                 )
             await call.answer()
@@ -800,7 +875,49 @@ class TelegramNotifier:
                 if add_pct_cb:
                     try:
                         rule = await add_pct_cb(cid, sym, val)
-                        await msg.answer(f"✅ Alerta por % creada: {sym} {val}% (id={rule.id})")
+                        # Mostrar contexto de ancla y próximos niveles similares a "Mis alertas"
+                        get_lp = getattr(self, "_get_last_price", None)
+                        anchor = None
+                        try:
+                            if callable(get_lp):
+                                anchor = await get_lp(sym)
+                        except Exception:
+                            anchor = None
+
+                        def _fmt(v):
+                            try:
+                                fv = float(v)
+                                if fv >= 1:
+                                    return f"{fv:.2f}"
+                                return (f"{fv:.6f}").rstrip("0").rstrip(".")
+                            except Exception:
+                                return str(v)
+
+                        details = ""
+                        if anchor and val > 0:
+                            step = float(val) / 100.0
+                            next_k = 1
+                            dir_ = getattr(rule, 'direction', 'both')
+                            ups = downs = ""
+                            if dir_ in ('both', 'up'):
+                                up_level = anchor * (1 + step * next_k)
+                                ups = f"↑{_fmt(up_level)}"
+                            if dir_ in ('both', 'down'):
+                                down_level = anchor * (1 - step * next_k)
+                                downs = f"↓{_fmt(down_level)}"
+                            if ups and downs:
+                                details = f"\nAncla≈{_fmt(anchor)}\nAlerta: {ups}, {downs}"
+                            elif ups:
+                                details = f"\nAncla≈{_fmt(anchor)}\nAlerta: {ups}"
+                            elif downs:
+                                details = f"\nAncla≈{_fmt(anchor)}\nAlerta: {downs}"
+                        else:
+                            details = "Ancla pendiente (se fijará con el próximo precio)."
+                        text = "\n".join([
+                            f"✅ Alerta por % creada: <b>{sym}</b> {val}% (id={rule.id})",
+                            details,
+                        ])
+                        await msg.answer(text)
                         _pending_alert.pop(cid, None)
                     except Exception as e:
                         await msg.answer(f"Error creando alerta por %: {e}\nEnvía otro valor:")
@@ -813,7 +930,23 @@ class TelegramNotifier:
                 if add_abs_cb:
                     try:
                         rule = await add_abs_cb(cid, sym, val)
-                        await msg.answer(f"✅ Alerta por precio creada: {sym} {val} (id={rule.id})")
+                        # Obtener precio actual (si disponible) para contexto
+                        cur = None
+                        get_lp = getattr(self, "_get_last_price", None)
+                        try:
+                            if callable(get_lp):
+                                cur = await get_lp(sym)
+                        except Exception:
+                            cur = None
+                        cur_s = f"{cur}" if (cur is not None) else "desconocido"
+                        direction_text = "⬆️ o ⬇️"
+                        text = "\n".join([
+                            f"✅ Alerta por precio creada: <b>{sym}</b> (id={rule.id})",
+                            f"Ancla: <b>{val}</b>",
+                            f"\nSe ejecutará al cruce {direction_text} del nivel {val}.",
+                            f"Precio actual: {cur_s}",
+                        ])
+                        await msg.answer(text)
                         _pending_alert.pop(cid, None)
                     except Exception as e:
                         await msg.answer(f"Error creando alerta por precio: {e}\nEnvía otro valor:")
@@ -831,16 +964,59 @@ class TelegramNotifier:
                 if not rules:
                     return await msg.answer("No tienes alertas.")
                 lines = []
+                get_lp = getattr(self, "_get_last_price", None)
+
+                def _fmt(v):
+                    try:
+                        fv = float(v)
+                        if fv >= 1:
+                            return f"{fv:.2f}"
+                        return (f"{fv:.6f}").rstrip("0").rstrip(".")
+                    except Exception:
+                        return str(v)
+
                 for r in rules:
                     dir_ = {"both": "↕️", "up": "⬆️", "down": "⬇️"}.get(getattr(r, 'direction', 'both'), "↕️")
                     if getattr(r, 'kind', '') == "percent":
-                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}%")
+                        anchor = getattr(r, 'anchor_price', None)
+                        step = None
+                        try:
+                            step = float(getattr(r, 'value', 0.0)) / 100.0
+                        except Exception:
+                            step = None
+                        if anchor is None:
+                            cur = None
+                            try:
+                                if callable(get_lp):
+                                    cur = await get_lp(r.symbol)
+                            except Exception:
+                                cur = None
+                            anchor = cur
+                        extra = ""
+                        if anchor and step:
+                            next_k = int(getattr(r, 'steps_hit', 0)) + 1
+                            ups = downs = ""
+                            if getattr(r, 'direction', 'both') in ('both', 'up'):
+                                up_level = anchor * (1 + step * next_k)
+                                ups = f"↑{_fmt(up_level)}"
+                            if getattr(r, 'direction', 'both') in ('both', 'down'):
+                                down_level = anchor * (1 - step * next_k)
+                                downs = f"↓{_fmt(down_level)}"
+                            if ups and downs:
+                                extra = f" (\nAncla≈{_fmt(anchor)}\nAlerta: {ups}, {downs})\n"
+                            elif ups:
+                                extra = f" (\nAncla≈{_fmt(anchor)}\nAlerta: {ups})\n"
+                            elif downs:
+                                extra = f" (\nAncla≈{_fmt(anchor)}\nAlerta: {downs})\n"
+                        else:
+                            extra = " (ancla pendiente)"
+                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}%{extra}")
                     else:
-                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}")
+                        lines.append(f"• [{r.id}] {r.symbol} {dir_} {r.value}\n")
                 buttons = [[InlineKeyboardButton(text=f"❌ {r.id}", callback_data=f"ALP_DEL:{r.id}")] for r in
                            rules[:50]]
                 kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
-                await msg.answer("Tus alertas:\n" + "\n".join(lines), reply_markup=kb)
+                await msg.answer("<b>Tus alertas:</b>\n\n" + "\n".join(lines), reply_markup=kb)
             except Exception as e:
                 await msg.answer(f"Error listando alertas: {e}")
 

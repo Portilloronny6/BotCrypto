@@ -1,15 +1,11 @@
 import logging
 import ssl, socket
-import os
 from typing import List, Dict, Any
 
 import aiohttp
 import certifi
 
-BASE_URLS = [u.strip() for u in
-             os.getenv("BYBIT_BASE_URLS", "https://api.bybit.com,https://api.bytick.com,https://api.bybit.kz").split(
-                 ",")
-             if u.strip()]
+BASE_URLS = ["https://api.bybit.com"]
 
 
 async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 200) -> List[Dict[str, Any]]:
@@ -26,21 +22,15 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
     # Un poco más de margen por latencias en hosting
     timeout = aiohttp.ClientTimeout(total=25)
 
-    proxy = os.getenv("BYBIT_PROXY") or os.getenv("HTTPS_PROXY") or None
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; BotCryptoWarmup/1.0; +railway.app)",
-        "Accept": "application/json",
-    }
-
     last_error: str | None = None
 
     async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=True) as session:
         for base in BASE_URLS:
             url = f"{base}/v5/market/kline"
             try:
-                async with session.get(url, params=params, proxy=proxy, headers=headers) as resp:
+                async with session.get(url, params=params) as resp:
                     if resp.status == 403:
-                        logging.warning("Bybit REST 403 Forbidden en %s — intento con siguiente endpoint...", base)
+                        logging.warning("Bybit REST 403 Forbidden en %s", base)
                         last_error = f"403 Forbidden {base}"
                         continue
                     resp.raise_for_status()
@@ -98,7 +88,7 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
             out.sort(key=lambda x: x["start"])
             return out
 
-    logging.error("Error al obtener candles (fallaron todos los endpoints): %s", last_error)
+    logging.error("Error al obtener candles (falló el endpoint único): %s", last_error)
     return []
 
 
@@ -108,9 +98,6 @@ async def fetch_last_price(category: str, symbol: str) -> float | None:
     Usa los mismos endpoints y política de timeouts que fetch_ohlcv.
     Devuelve float o None si falla en todos los endpoints.
     """
-    import aiohttp
-    import certifi
-    import ssl, socket
 
     params = {"category": str(category or "spot"), "symbol": str(symbol or "").upper()}
 
@@ -118,21 +105,15 @@ async def fetch_last_price(category: str, symbol: str) -> float | None:
     connector = aiohttp.TCPConnector(ssl=ssl_ctx, family=socket.AF_INET)
     timeout = aiohttp.ClientTimeout(total=15)
 
-    proxy = os.getenv("BYBIT_PROXY") or os.getenv("HTTPS_PROXY") or None
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; BotCryptoTicker/1.0; +railway.app)",
-        "Accept": "application/json",
-    }
-
     last_error: str | None = None
 
     async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=True) as session:
         for base in BASE_URLS:
             url = f"{base}/v5/market/tickers"
             try:
-                async with session.get(url, params=params, proxy=proxy, headers=headers) as resp:
+                async with session.get(url, params=params) as resp:
                     if resp.status == 403:
-                        logging.warning("Bybit REST 403 Forbidden en %s — intento con siguiente endpoint...", base)
+                        logging.warning("Bybit REST 403 Forbidden en %s", base)
                         last_error = f"403 Forbidden {base}"
                         continue
                     resp.raise_for_status()
@@ -161,7 +142,7 @@ async def fetch_last_price(category: str, symbol: str) -> float | None:
                 continue
             item = items[0] or {}
             # Algunas claves posibles para precio
-            for key in ("lastPrice", "last_price", "lp", "markPrice", "ask1Price"):
+            for key in ("lastPrice",):
                 try:
                     v = item.get(key)
                     if v is None:
@@ -169,5 +150,5 @@ async def fetch_last_price(category: str, symbol: str) -> float | None:
                     return float(v)
                 except Exception:
                     continue
-    logging.error("Error al obtener lastPrice (fallaron todos los endpoints): %s", last_error)
+    logging.error("Error al obtener lastPrice (falló el endpoint único): %s", last_error)
     return None

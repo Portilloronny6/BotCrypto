@@ -603,7 +603,13 @@ class App:
                 setattr(self.notifier, "_alerts_delete", _alerts_delete)
             # Exponer precio actual por símbolo para UI de alertas por precio
             async def _get_last_price(sym: str):
-                """Devuelve el último precio conocido; si no hay WS activo, intenta REST y lo cachea."""
+                """Devuelve el último precio conocido; si no hay WS activo, intenta REST sin cachearlo.
+
+                - Si hay un precio de WS en memoria (self.last_prices), se usa ese valor (es dinámico).
+                - Si no, se consulta a REST en cada llamada para obtener un valor fresco y se devuelve
+                  directamente sin almacenarlo en self.last_prices, evitando quedarse con un valor viejo
+                  entre pulsaciones del botón en la UI.
+                """
                 try:
                     sym_u = str(sym).upper()
                 except Exception:
@@ -615,15 +621,10 @@ class App:
                         return float(val)
                 except Exception:
                     pass
-                # 2) Fallback REST
+                # 2) Fallback REST (no cachear aquí para forzar refresco en cada consulta)
                 try:
                     lp = await fetch_last_price(self.cfg.market, sym_u)
                     if lp is not None:
-                        # Guardar en cache para siguientes consultas
-                        try:
-                            self.last_prices[sym_u] = float(lp)
-                        except Exception:
-                            pass
                         return float(lp)
                 except Exception:
                     return None

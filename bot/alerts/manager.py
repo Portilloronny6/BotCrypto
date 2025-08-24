@@ -175,7 +175,41 @@ class AlertManager:
         new_level = (r.steps_hit + 1) * step
         pct_txt = round(new_level * 100, 3)
         direction = 'alza' if delta > 0 else 'baja'
-        text = f"🔔 Alerta {r.symbol} — Movimiento {pct_txt}% a la {direction}\nPrecio: <b>{price}</b>\nAncla: {r.anchor_price}"
+        # Formateo amigable para precios
+        def _fmt(v):
+            try:
+                fv = float(v)
+                if fv >= 1:
+                    return f"{fv:.2f}"
+                s = f"{fv:.6f}".rstrip("0").rstrip(".")
+                return s if s else "0"
+            except Exception:
+                return str(v)
+        # Determinar ancla efectiva post-aviso y próximos niveles
+        new_anchor = price if r.repeat else r.anchor_price
+        next_k = 1 if r.repeat else (k + 1)
+        ups = downs = ""
+        if r.direction in ('both', 'up') and new_anchor:
+            up_level = float(new_anchor) * (1 + step * next_k)
+            ups = f"↑{_fmt(up_level)}"
+        if r.direction in ('both', 'down') and new_anchor:
+            down_level = float(new_anchor) * (1 - step * next_k)
+            downs = f"↓{_fmt(down_level)}"
+        targets = ""
+        if ups and downs:
+            targets = f"{ups}, {downs}"
+        elif ups:
+            targets = ups
+        elif downs:
+            targets = downs
+        label = "Nueva ancla" if r.repeat else "Ancla"
+        text = (
+            f"🔔 Alerta {r.symbol} — Movimiento {pct_txt}% a la {direction}\n"
+            f"Precio: <b>{_fmt(price)}</b>\n"
+            f"{label}: <b>{_fmt(new_anchor)}</b>"
+        )
+        if targets:
+            text += f"\nPróximos avisos: {targets}"
         await self._send(r.chat_id, text)
         r.last_triggered_at = now
         if r.repeat:

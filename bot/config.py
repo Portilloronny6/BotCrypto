@@ -58,7 +58,7 @@ class Config:
     atr_sl_mult: float = float(os.getenv("ATR_SL_MULT", 3))
 
     ws_ping_interval: int = 20
-    ws_ping_timeout: int = 20
+    ws_ping_timeout: int = 10
     bybit_ping_heartbeat: int = 20
     warmup_enabled: bool = os.getenv("WARMUP_ENABLED", "1") == "1"
     warmup_limit: int = int(os.getenv("WARMUP_LIMIT", 200))
