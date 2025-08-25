@@ -30,6 +30,8 @@ class TelegramNotifier:
     get_open_positions: Optional[Callable[[int], List[Any]]] = None
     get_stats: Optional[Callable[[int], Dict[str, Dict[str, Any]]]] = None
     get_indicators: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None
+    # Callback opcional para obtener un texto de estado de WS (inyectado desde App)
+    get_ws_statuses_text: Optional[Callable[[], str]] = None
     chat_ids: Set[int] = field(default_factory=set)
     bot: Optional[Bot] = None
     dp: Optional[Dispatcher] = None
@@ -475,6 +477,29 @@ class TelegramNotifier:
                 await msg.answer(f"Error obteniendo estadísticas: {e}")
                 return
             await msg.answer(self.fmt_stats(stats))
+
+        # Comando oculto de auditoría: estado de WebSockets
+        @self.dp.message(Command("ws_status"))
+        async def handle_ws_status_cmd(msg: Message):
+            if not self.get_ws_statuses_text:
+                await msg.answer("Comando no disponible.")
+                return
+            try:
+                text = self.get_ws_statuses_text()
+            except Exception as e:
+                await msg.answer(f"Error obteniendo estado WS: {e}")
+                return
+            await msg.answer(text)
+
+        # Alias corto
+        @self.dp.message(F.text == "/ws")
+        async def handle_ws_alias(msg: Message):
+            if not self.get_ws_statuses_text:
+                return
+            try:
+                await msg.answer(self.get_ws_statuses_text())
+            except Exception:
+                await msg.answer("Error obteniendo estado WS.")
 
         @self.dp.message(F.text == "🧾 Suscripciones activas")
         async def handle_list_subscriptions(msg: Message):

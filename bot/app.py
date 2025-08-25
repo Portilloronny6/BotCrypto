@@ -437,6 +437,69 @@ class App:
                 pass
         return out
 
+    def get_ws_statuses_text(self) -> str:
+        """Devuelve un texto compacto con el estado de los WS para auditoría."""
+        def _fmt_status(d: Dict[str, Any]) -> str:
+            if not isinstance(d, dict):
+                return "{}"
+            parts = []
+            try:
+                conn = "✅" if d.get("connected") else "❌"
+                healthy = d.get("healthy")
+                hl = "🟢" if healthy else ("🟡" if healthy is None else "🔴")
+                rc = d.get("reconnects")
+                lm = d.get("last_message_ago")
+                lp = d.get("last_pong_ago")
+                parts.append(f"conn={conn}")
+                if healthy is not None:
+                    parts.append(f"health={hl}")
+                if rc is not None:
+                    parts.append(f"recon={rc}")
+                if lm is not None:
+                    parts.append(f"msg_ago={lm}s")
+                if lp is not None:
+                    parts.append(f"pong_ago={lp}s")
+            except Exception:
+                pass
+            return " ".join(parts) if parts else "{}"
+
+        out = self.get_ws_statuses()
+        lines: List[str] = []
+        try:
+            # Encabezado breve
+            lines.append("WS Status — resumen de conexiones")
+            # KLINE
+            k = out.get("kline") or {}
+            if k:
+                lines.append("\n[KLINE]")
+                for sym in sorted(k.keys()):
+                    tf_map = k.get(sym) or {}
+                    tf_items = []
+                    for tf in sorted(tf_map.keys()):
+                        tf_items.append(f"{tf}({ _fmt_status(tf_map.get(tf) or {}) })")
+                    lines.append(f"- {sym}: " + ", ".join(tf_items))
+            # TICKER
+            t = out.get("ticker") or {}
+            if t:
+                lines.append("\n[TICKER]")
+                for sym in sorted(t.keys()):
+                    lines.append(f"- {sym}: { _fmt_status(t.get(sym) or {}) }")
+            # TRADE
+            tr = out.get("trade") or {}
+            if tr:
+                lines.append("\n[TRADE]")
+                for sym in sorted(tr.keys()):
+                    lines.append(f"- {sym}: { _fmt_status(tr.get(sym) or {}) }")
+            if not k and not t and not tr:
+                lines.append("No hay conexiones activas.")
+        except Exception as e:
+            try:
+                log.exception("Error formateando estado WS: %s", e)
+            except Exception:
+                pass
+            return "No se pudo construir el estado de WS."
+        return "\n".join(lines)
+
     async def stop_stream(self, sym: str, tf: str):
         """Detiene WS para (sym, tf) si no quedan suscriptores y gestiona ticker/trade por símbolo."""
         sym = (sym or "").upper()
@@ -630,6 +693,11 @@ class App:
                     return None
                 return None
             setattr(self.notifier, "_get_last_price", _get_last_price)
+            # Inyectar comando oculto de auditoría para estado de WS
+            try:
+                setattr(self.notifier, "get_ws_statuses_text", self.get_ws_statuses_text)
+            except Exception:
+                pass
             await self.notifier.start()
             # Mantener vivo el proceso (polling corre en una tarea interna)
             self._forever = asyncio.Event()
