@@ -63,8 +63,8 @@ class WSWorker:
     async def _watchdog(self, ws: websockets.WebSocketClientProtocol):
         # Observa staleness y ejecuta acciones (re-subscribe o reconectar)
         rs, rc = self._defaults()
-        # Intervalo fijo de chequeo del watchdog para reacción determinista
-        interval = 2.0
+        # Intervalo de chequeo del watchdog
+        interval = min(5.0, max(1.0, self.ping_every / 2))
         did_resubscribe = False
         while not self._stop.is_set() and self._connected.is_set():
             await asyncio.sleep(interval)
@@ -73,11 +73,10 @@ class WSWorker:
             last_pong_ago = (now - self.last_pong_at) if self.last_pong_at else None
 
             # 1) PONG staleness -> cerrar para forzar reconexión
-            pong_limit = max(self.ping_timeout + 2, 12)
+            pong_limit = max(self.ping_timeout + 5, 15)  # holgura
             if last_pong_ago is not None and last_pong_ago > pong_limit:
                 with contextlib.suppress(Exception):
-                    log.warning("[watchdog] PONG stale (%.1fs > %.1fs) — closing socket", last_pong_ago, pong_limit)
-                self.reconnects += 1
+                    log.warning("[watchdog] PONG stale (%.1fs) — closing socket", last_pong_ago)
                 with contextlib.suppress(Exception):
                     await ws.close(code=4000, reason="pong stale")
                 return
@@ -86,7 +85,6 @@ class WSWorker:
             if last_msg_ago is not None and last_msg_ago > rc:
                 with contextlib.suppress(Exception):
                     log.warning("[watchdog] MSG stale (%.1fs > %.1fs) — reconnecting", last_msg_ago, rc)
-                self.reconnects += 1
                 with contextlib.suppress(Exception):
                     await ws.close(code=4001, reason="message stale")
                 return
@@ -118,17 +116,7 @@ class WSWorker:
             try:
                 await asyncio.sleep(self.ping_every)
                 self.last_ping_sent_at = time.monotonic()
-                pong_waiter = ws.ping()
-                try:
-                    await asyncio.wait_for(pong_waiter, timeout=self.ping_timeout)
-                    self.last_pong_at = time.monotonic()
-                except asyncio.TimeoutError:
-                    with contextlib.suppress(Exception):
-                        log.warning("[heartbeat] PONG timeout (> %ss) — closing socket", self.ping_timeout)
-                    self.reconnects += 1
-                    with contextlib.suppress(Exception):
-                        await ws.close(code=4002, reason="pong timeout")
-                    return
+                await ws.send(json.dumps({"op": "ping"}))
             except Exception:
                 # Salir del heartbeat; run() gestionará la reconexión
                 return
@@ -198,8 +186,8 @@ class WSWorker:
             try:
                 async with websockets.connect(
                     self.url,
-                    ping_interval=None,
-                    ping_timeout=None,
+                    ping_interval=self.ping_every,
+                    ping_timeout=self.ping_timeout,
                 ) as ws:
                     # Suscribirse
                     await ws.send(json.dumps(self.sub_payload))
