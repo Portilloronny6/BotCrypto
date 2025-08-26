@@ -1,83 +1,92 @@
-import asyncio, json, logging, contextlib
-from .base import WSWorker
-from .bybit import BYBIT_WS_BASE, build_ticker_topic
+import asyncio
+import logging
+from typing import Any, Dict
+
+from .bybit import build_ticker_topic
+from .pybit_mux import get_mux
 
 log = logging.getLogger("ws.ticker")
 
 
-class TickerWorker(WSWorker):
+class TickerWorker:
     def __init__(self, market: str, symbol: str, position_callback, ping_every: int, ping_timeout: int):
         self.market = market
         self.symbol = symbol.upper()
         self.position_callback = position_callback
-        url = BYBIT_WS_BASE[market]
-        sub_payload = {"op": "subscribe", "args": [build_ticker_topic(symbol)]}
-        super().__init__(url, sub_payload, ping_every, ping_timeout)
+        self.ping_every = int(ping_every or 20)
+        self.ping_timeout = int(ping_timeout or 10)
+        self.topic = build_ticker_topic(self.symbol)
+        self._stop = asyncio.Event()
+        self._subscribed = False
         self._ticks_since_connect = 0
+        self._mux = None
 
-    async def on_connected(self):
-        try:
-            log.info("[ticker] %s connected", self.symbol)
-        except Exception:
-            pass
-        self._ticks_since_connect = 0
+    async def run(self):
+        self._mux = await get_mux(self.market)
+        if not self._subscribed:
+            await self._mux.subscribe(self.topic, self._on_msg)
+            self._subscribed = True
+            self._ticks_since_connect = 0
+            try:
+                log.info("[ticker] %s subscribed via pybit", self.symbol)
+            except Exception:
+                pass
+        # Mantener viva la tarea hasta stop()
+        await self._stop.wait()
 
-    async def on_disconnected(self):
-        try:
-            log.info("[ticker] %s disconnected", self.symbol)
-        except Exception:
-            pass
+    async def stop(self):
+        if self._subscribed:
+            if self._mux is None:
+                self._mux = await get_mux(self.market)
+            await self._mux.unsubscribe(self.topic, self._on_msg)
+            self._subscribed = False
+            try:
+                log.info("[ticker] %s unsubscribed via pybit", self.symbol)
+            except Exception:
+                pass
+        self._stop.set()
 
-    async def on_message(self, raw: str):
-        try:
-            msg = json.loads(raw)
-        except Exception:
+    async def _on_msg(self, msg: Dict[str, Any]):
+        # Mensaje dict desde pybit
+        if not isinstance(msg, dict):
             return
-        if isinstance(msg, dict) and msg.get("op") in {"ping", "pong", "subscribe"}:
+        if msg.get("topic") != self.topic:
             return
-
-        topic = msg.get("topic")
-        if topic != f"tickers.{self.symbol}":
-            return
-
         data = msg.get("data")
         if data is None:
             return
+        items = data if isinstance(data, list) else [data]
 
-        # Bybit v5 puede enviar `data` como dict (snapshot) o list (delta). Normalizamos a lista.
-        if isinstance(data, dict):
-            items = [data]
-        elif isinstance(data, list):
-            items = data
-        else:
-            # formato inesperado
-            return
+        def _f(x):
+            try:
+                return float(x) if x is not None else None
+            except Exception:
+                return None
 
         for item in items:
             if not isinstance(item, dict):
-                # En caso de que venga como lista de strings (clave), ignora
                 continue
-
-            def _f(x):
-                try:
-                    return float(x) if x is not None else None
-                except Exception:
-                    return None
-
-            # Campos típicos en tickers v5 (spot/linear): lastPrice, bid1Price, ask1Price
             last = _f(item.get("lastPrice") or item.get("lp") or item.get("price"))
             bid = _f(item.get("bid1Price") or item.get("bestBidPrice"))
             ask = _f(item.get("ask1Price") or item.get("bestAskPrice"))
-
             if last is None:
                 continue
-
-            # Loggear el primer tick tras conectar, para correlacionar reconexión y reanudación de datos
             if self._ticks_since_connect == 0:
                 try:
-                    log.info("[ticker] %s first tick after connect: last=%s bid=%s ask=%s", self.symbol, last, bid, ask)
+                    log.info("[ticker] %s first tick after subscribe: last=%s bid=%s ask=%s", self.symbol, last, bid, ask)
                 except Exception:
                     pass
             self._ticks_since_connect += 1
-
             await self.position_callback(self.symbol, last, bid, ask)
+
+    def get_status(self) -> Dict[str, Any]:
+        # Delegar al mux por tópico sin bloquear el loop actual
+        stale = max(self.ping_every * 2, 20)
+        mux = getattr(self, "_mux", None)
+        if mux is not None:
+            st = mux.get_topic_status(self.topic, stale_limit=stale)
+            st["ping_every"] = self.ping_every
+            st["ping_timeout"] = self.ping_timeout
+            return st
+        # Si aún no hay mux (no se ha llamado run()), devolver estado mínimo
+        return {"connected": False, "healthy": None, "topic": self.topic, "ping_every": self.ping_every, "ping_timeout": self.ping_timeout}

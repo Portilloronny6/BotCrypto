@@ -1,30 +1,70 @@
-import json, logging
-from .base import WSWorker
-from .bybit import BYBIT_WS_BASE, build_trade_topic
+import asyncio, logging
+from typing import Any, Dict
+
+from .bybit import build_trade_topic
+from .pybit_mux import get_mux
 
 log = logging.getLogger("ws.trade")
 
 
-class TradeWorker(WSWorker):
+class TradeWorker:
     def __init__(self, market: str, symbol: str, trade_callback, ping_every: int, ping_timeout: int):
         self.market = market
         self.symbol = symbol.upper()
         self.trade_callback = trade_callback
-        url = BYBIT_WS_BASE[market]
-        sub_payload = {"op": "subscribe", "args": [build_trade_topic(symbol)]}
-        super().__init__(url, sub_payload, ping_every, ping_timeout)
+        self.ping_every = int(ping_every or 20)
+        self.ping_timeout = int(ping_timeout or 10)
+        self.topic = build_trade_topic(symbol)
+        self._stop = asyncio.Event()
+        self._subscribed = False
+        self._mux = None
 
-    async def on_message(self, raw: str):
-        try:
-            msg = json.loads(raw)
-        except Exception:
+    async def run(self):
+        self._mux = await get_mux(self.market)
+        if not self._subscribed:
+            await self._mux.subscribe(self.topic, self._on_msg)
+            self._subscribed = True
+            try:
+                log.info("[trade] %s subscribed via pybit", self.symbol)
+            except Exception:
+                pass
+        await self._stop.wait()
+
+    async def stop(self):
+        if self._subscribed:
+            if self._mux is None:
+                self._mux = await get_mux(self.market)
+            await self._mux.unsubscribe(self.topic, self._on_msg)
+            self._subscribed = False
+            try:
+                log.info("[trade] %s unsubscribed via pybit", self.symbol)
+            except Exception:
+                pass
+        self._stop.set()
+
+    async def _on_msg(self, msg: Dict[str, Any]):
+        if not isinstance(msg, dict) or msg.get("topic") != self.topic:
             return
-        if isinstance(msg, dict) and msg.get("op") in {"ping", "pong", "subscribe"}:
-            return
-        if msg.get("topic") != f"publicTrade.{self.symbol}":
-            return
-        for t in msg.get("data") or []:
-            price = float(t.get("p")) if t.get("p") is not None else None
+        data = msg.get("data") or []
+        items = data if isinstance(data, list) else [data]
+        for t in items:
+            if not isinstance(t, dict):
+                continue
+            p = t.get("p")
+            try:
+                price = float(p) if p is not None else None
+            except Exception:
+                price = None
             if price is None:
                 continue
             await self.trade_callback(self.symbol, price)
+
+    def get_status(self) -> Dict[str, Any]:
+        stale = max(self.ping_every * 2, 20)
+        mux = getattr(self, "_mux", None)
+        if mux is not None:
+            st = mux.get_topic_status(self.topic, stale_limit=stale)
+            st["ping_every"] = self.ping_every
+            st["ping_timeout"] = self.ping_timeout
+            return st
+        return {"connected": False, "healthy": None, "topic": self.topic, "ping_every": self.ping_every, "ping_timeout": self.ping_timeout}
