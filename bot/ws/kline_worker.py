@@ -17,23 +17,6 @@ class KlineWorker(WSWorker):
         sub_payload = {"op": "subscribe", "args": [build_kline_topic(bybit_interval, symbol)]}
         super().__init__(url, sub_payload, ping_every, ping_timeout)
 
-    def _defaults(self):
-        # Derivar umbrales desde el intervalo de vela (en minutos o 'D' para diario)
-        iv = str(self.interval).upper()
-        if iv == 'D':
-            secs = 24 * 60 * 60
-        else:
-            try:
-                mins = int(iv)
-                secs = mins * 60
-            except Exception:
-                # fallback conservador
-                secs = 60
-        # Más laxos: re-subscribe ~50% del intervalo (cap 5m), reconectar ~90% (cap 15m)
-        resub = min(max(60.0, secs * 0.5), 300.0)
-        reconn = min(max(120.0, secs * 0.9), 900.0)
-        return resub, reconn
-
     async def on_message(self, raw: str):
         try:
             msg = json.loads(raw)

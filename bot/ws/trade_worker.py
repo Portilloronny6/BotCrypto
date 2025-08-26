@@ -14,10 +14,6 @@ class TradeWorker(WSWorker):
         sub_payload = {"op": "subscribe", "args": [build_trade_topic(symbol)]}
         super().__init__(url, sub_payload, ping_every, ping_timeout)
 
-    def _defaults(self):
-        # Trade stream: estricto para detectar staleness rápido
-        return 15.0, 30.0
-
     async def on_message(self, raw: str):
         try:
             msg = json.loads(raw)
