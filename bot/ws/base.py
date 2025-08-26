@@ -80,14 +80,24 @@ class WSWorker:
                 self.reconnects += 1
                 with contextlib.suppress(Exception):
                     await ws.close(code=4000, reason="pong stale")
+                # Forzar abortar si el cierre elegante no progresa
+                fc = getattr(ws, "fail_connection", None)
+                if callable(fc):
+                    with contextlib.suppress(Exception):
+                        fc()
                 return
 
             # 2) Mensajes staleness
             if last_msg_ago is not None and last_msg_ago > rc:
                 with contextlib.suppress(Exception):
                     log.warning("[watchdog] MSG stale (%.1fs > %.1fs) — reconnecting", last_msg_ago, rc)
+                self.reconnects += 1
                 with contextlib.suppress(Exception):
                     await ws.close(code=4001, reason="message stale")
+                fc = getattr(ws, "fail_connection", None)
+                if callable(fc):
+                    with contextlib.suppress(Exception):
+                        fc()
                 return
 
             if last_msg_ago is not None and last_msg_ago > rs and not did_resubscribe:
@@ -127,6 +137,11 @@ class WSWorker:
                     self.reconnects += 1
                     with contextlib.suppress(Exception):
                         await ws.close(code=4002, reason="pong timeout")
+                    # Forzar abortar si el cierre elegante no progresa
+                    fc = getattr(ws, "fail_connection", None)
+                    if callable(fc):
+                        with contextlib.suppress(Exception):
+                            fc()
                     return
             except Exception:
                 # Salir del heartbeat; run() gestionará la reconexión
@@ -209,11 +224,31 @@ class WSWorker:
 
                     hb = asyncio.create_task(self._heartbeat(ws))
                     wd = asyncio.create_task(self._watchdog(ws))
+                    # Inicializar tiempos para que watchdog actúe incluso sin primer mensaje
+                    now0 = time.monotonic()
+                    self.last_message_at = now0
+                    # No setear last_pong_at aquí: esperamos PONG real para evitar falsos 'stale'
                     # Hook de conexión
                     with contextlib.suppress(Exception):
                         await self.on_connected()
                     try:
-                        async for raw in ws:
+                        # Bucle de recepción con timeout de lectura basado en rc (reconnect_after)
+                        while True:
+                            rs_after, rc_after = self._defaults()
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=rc_after)
+                            except asyncio.TimeoutError:
+                                with contextlib.suppress(Exception):
+                                    log.warning("[reader] Read timeout (> %.1fs) — closing socket", rc_after)
+                                self.reconnects += 1
+                                with contextlib.suppress(Exception):
+                                    await ws.close(code=4003, reason="read timeout")
+                                # Forzar abortar si el cierre elegante no progresa
+                                fc = getattr(ws, "fail_connection", None)
+                                if callable(fc):
+                                    with contextlib.suppress(Exception):
+                                        fc()
+                                break
                             now = time.monotonic()
                             self.last_message_at = now
                             # Detectar y responder pings del servidor (Bybit v5)
