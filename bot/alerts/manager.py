@@ -174,7 +174,7 @@ class AlertManager:
             return
         new_level = (r.steps_hit + 1) * step
         pct_txt = round(new_level * 100, 3)
-        direction = 'alza' if delta > 0 else 'baja'
+        direction = 'alza 🟢' if delta > 0 else 'baja 🔴'
         # Formateo amigable para precios
         def _fmt(v):
             try:
@@ -204,7 +204,7 @@ class AlertManager:
             targets = downs
         label = "Nueva ancla" if r.repeat else "Ancla"
         text = (
-            f"🔔 Alerta {r.symbol} — Movimiento {pct_txt}% a la {direction}\n"
+            f"🔔 Alerta <b>{r.symbol}</b> — Movimiento {pct_txt}% a la {direction}\n\n"
             f"Precio: <b>{_fmt(price)}</b>\n"
             f"{label}: <b>{_fmt(new_anchor)}</b>"
         )

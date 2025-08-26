@@ -15,6 +15,10 @@ class TickerWorker(WSWorker):
         super().__init__(url, sub_payload, ping_every, ping_timeout)
         self._ticks_since_connect = 0
 
+    def _defaults(self):
+        # Ticker requiere baja latencia: re-subscribe 15s, reconectar 30s
+        return 15.0, 30.0
+
     async def on_connected(self):
         try:
             log.info("[ticker] %s connected", self.symbol)
