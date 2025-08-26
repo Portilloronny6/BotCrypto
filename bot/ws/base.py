@@ -6,6 +6,7 @@ import time
 from typing import Any, Dict, Optional, Tuple
 
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 log = logging.getLogger("ws.base")
 
@@ -39,6 +40,7 @@ class WSWorker:
 
         self._stop = asyncio.Event()
         self._connected = asyncio.Event()
+        self._closing = asyncio.Event()
 
         # Métricas/estado
         self.reconnects: int = 0
@@ -78,6 +80,9 @@ class WSWorker:
                 with contextlib.suppress(Exception):
                     log.warning("[watchdog] PONG stale (%.1fs > %.1fs) — closing socket", last_pong_ago, pong_limit)
                 self.reconnects += 1
+                # Marcar cierre inminente y desconectar estado inmediatamente
+                self._closing.set()
+                self._connected.clear()
                 with contextlib.suppress(Exception):
                     await ws.close(code=4000, reason="pong stale")
                 # Forzar abortar si el cierre elegante no progresa
@@ -92,6 +97,9 @@ class WSWorker:
                 with contextlib.suppress(Exception):
                     log.warning("[watchdog] MSG stale (%.1fs > %.1fs) — reconnecting", last_msg_ago, rc)
                 self.reconnects += 1
+                # Marcar cierre inminente y desconectar estado inmediatamente
+                self._closing.set()
+                self._connected.clear()
                 with contextlib.suppress(Exception):
                     await ws.close(code=4001, reason="message stale")
                 fc = getattr(ws, "fail_connection", None)
@@ -135,6 +143,9 @@ class WSWorker:
                     with contextlib.suppress(Exception):
                         log.warning("[heartbeat] PONG timeout (> %ss) — closing socket", self.ping_timeout)
                     self.reconnects += 1
+                    # Marcar cierre inminente y desconectar estado inmediatamente
+                    self._closing.set()
+                    self._connected.clear()
                     with contextlib.suppress(Exception):
                         await ws.close(code=4002, reason="pong timeout")
                     # Forzar abortar si el cierre elegante no progresa
@@ -221,6 +232,7 @@ class WSWorker:
                     # Marcar conectado
                     self._connected.set()
                     self.last_connect_at = time.monotonic()
+                    self._closing.clear()
 
                     hb = asyncio.create_task(self._heartbeat(ws))
                     wd = asyncio.create_task(self._watchdog(ws))
@@ -232,23 +244,39 @@ class WSWorker:
                     with contextlib.suppress(Exception):
                         await self.on_connected()
                     try:
-                        # Bucle de recepción con timeout de lectura basado en rc (reconnect_after)
+                        # Bucle de recepción con timeout en "slices" cortos, para salir rápido si _closing
+                        silence = 0.0
                         while True:
                             rs_after, rc_after = self._defaults()
-                            try:
-                                raw = await asyncio.wait_for(ws.recv(), timeout=rc_after)
-                            except asyncio.TimeoutError:
-                                with contextlib.suppress(Exception):
-                                    log.warning("[reader] Read timeout (> %.1fs) — closing socket", rc_after)
-                                self.reconnects += 1
-                                with contextlib.suppress(Exception):
-                                    await ws.close(code=4003, reason="read timeout")
-                                # Forzar abortar si el cierre elegante no progresa
-                                fc = getattr(ws, "fail_connection", None)
-                                if callable(fc):
-                                    with contextlib.suppress(Exception):
-                                        fc()
+                            if self._closing.is_set():
                                 break
+                            slice_to = min(5.0, float(rc_after))
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=slice_to)
+                                silence = 0.0
+                            except ConnectionClosed:
+                                break
+                            except asyncio.TimeoutError:
+                                if self._closing.is_set():
+                                    break
+                                silence += slice_to
+                                if silence >= float(rc_after):
+                                    with contextlib.suppress(Exception):
+                                        log.warning("[reader] Read timeout (> %.1fs) — closing socket", rc_after)
+                                    self.reconnects += 1
+                                    # Marcar cierre inminente y desconectar estado inmediatamente
+                                    self._closing.set()
+                                    self._connected.clear()
+                                    with contextlib.suppress(Exception):
+                                        await ws.close(code=4003, reason="read timeout")
+                                    # Forzar abortar si el cierre elegante no progresa
+                                    fc = getattr(ws, "fail_connection", None)
+                                    if callable(fc):
+                                        with contextlib.suppress(Exception):
+                                            fc()
+                                    break
+                                else:
+                                    continue
                             now = time.monotonic()
                             self.last_message_at = now
                             # Detectar y responder pings del servidor (Bybit v5)
