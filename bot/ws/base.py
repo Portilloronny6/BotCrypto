@@ -3,7 +3,7 @@ import contextlib
 import json
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import websockets
 
@@ -26,11 +26,16 @@ class WSWorker:
       - wait_connected(timeout: float | None) — espera a que se conecte.
     """
 
-    def __init__(self, url: str, sub_payload: dict, ping_every: int, ping_timeout: int):
+    def __init__(self, url: str, sub_payload: dict, ping_every: int, ping_timeout: int,
+                 resubscribe_after: Optional[float] = None,
+                 reconnect_after: Optional[float] = None):
         self.url = url
         self.sub_payload = sub_payload
         self.ping_every = ping_every
         self.ping_timeout = ping_timeout
+        # Umbrales de watchdog (segundos). Si son None, se tomarán _defaults() por tipo de worker.
+        self.resubscribe_after = resubscribe_after
+        self.reconnect_after = reconnect_after
 
         self._stop = asyncio.Event()
         self._connected = asyncio.Event()
@@ -42,12 +47,88 @@ class WSWorker:
         self.last_ping_sent_at: Optional[float] = None
         self.last_pong_at: Optional[float] = None
 
+    # Permite que cada worker provea defaults distintos
+    def _defaults(self) -> Tuple[float, float]:
+        # Valores por defecto genéricos: re-subscribe a los 20s, reconectar a los 40s
+        rs = 20.0 if self.resubscribe_after is None else self.resubscribe_after
+        rc = 40.0 if self.reconnect_after is None else self.reconnect_after
+        return rs, rc
+
+    async def on_connected(self):
+        pass
+
+    async def on_disconnected(self):
+        pass
+
+    async def _watchdog(self, ws: websockets.WebSocketClientProtocol):
+        # Observa staleness y ejecuta acciones (re-subscribe o reconectar)
+        rs, rc = self._defaults()
+        # Intervalo fijo de chequeo del watchdog para reacción determinista
+        interval = 2.0
+        did_resubscribe = False
+        while not self._stop.is_set() and self._connected.is_set():
+            await asyncio.sleep(interval)
+            now = time.monotonic()
+            last_msg_ago = (now - self.last_message_at) if self.last_message_at else None
+            last_pong_ago = (now - self.last_pong_at) if self.last_pong_at else None
+
+            # 1) PONG staleness -> cerrar para forzar reconexión
+            pong_limit = max(self.ping_timeout + 2, 12)
+            if last_pong_ago is not None and last_pong_ago > pong_limit:
+                with contextlib.suppress(Exception):
+                    log.warning("[watchdog] PONG stale (%.1fs > %.1fs) — closing socket", last_pong_ago, pong_limit)
+                self.reconnects += 1
+                with contextlib.suppress(Exception):
+                    await ws.close(code=4000, reason="pong stale")
+                return
+
+            # 2) Mensajes staleness
+            if last_msg_ago is not None and last_msg_ago > rc:
+                with contextlib.suppress(Exception):
+                    log.warning("[watchdog] MSG stale (%.1fs > %.1fs) — reconnecting", last_msg_ago, rc)
+                self.reconnects += 1
+                with contextlib.suppress(Exception):
+                    await ws.close(code=4001, reason="message stale")
+                return
+
+            if last_msg_ago is not None and last_msg_ago > rs and not did_resubscribe:
+                with contextlib.suppress(Exception):
+                    log.warning("[watchdog] MSG stale (%.1fs > %.1fs) — re-subscribing", last_msg_ago, rs)
+                with contextlib.suppress(Exception):
+                    await self._re_subscribe(ws)
+                did_resubscribe = True
+
+    async def _re_subscribe(self, ws: websockets.WebSocketClientProtocol):
+        # Para Bybit v5: enviar unsubscribe y luego subscribe con el mismo payload
+        try:
+            topics = []
+            if isinstance(self.sub_payload, dict):
+                args = self.sub_payload.get("args")
+                if isinstance(args, list):
+                    topics = args
+            if topics:
+                await ws.send(json.dumps({"op": "unsubscribe", "args": topics}))
+            await ws.send(json.dumps(self.sub_payload))
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                log.error("re_subscribe error: %s", e)
+
     async def _heartbeat(self, ws: websockets.WebSocketClientProtocol):
         while not self._stop.is_set() and self._connected.is_set():
             try:
                 await asyncio.sleep(self.ping_every)
                 self.last_ping_sent_at = time.monotonic()
-                await ws.send(json.dumps({"op": "ping"}))
+                pong_waiter = ws.ping()
+                try:
+                    await asyncio.wait_for(pong_waiter, timeout=self.ping_timeout)
+                    self.last_pong_at = time.monotonic()
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(Exception):
+                        log.warning("[heartbeat] PONG timeout (> %ss) — closing socket", self.ping_timeout)
+                    self.reconnects += 1
+                    with contextlib.suppress(Exception):
+                        await ws.close(code=4002, reason="pong timeout")
+                    return
             except Exception:
                 # Salir del heartbeat; run() gestionará la reconexión
                 return
@@ -117,8 +198,8 @@ class WSWorker:
             try:
                 async with websockets.connect(
                     self.url,
-                    ping_interval=self.ping_every,
-                    ping_timeout=self.ping_timeout,
+                    ping_interval=None,
+                    ping_timeout=None,
                 ) as ws:
                     # Suscribirse
                     await ws.send(json.dumps(self.sub_payload))
@@ -128,6 +209,10 @@ class WSWorker:
                     self.last_connect_at = time.monotonic()
 
                     hb = asyncio.create_task(self._heartbeat(ws))
+                    wd = asyncio.create_task(self._watchdog(ws))
+                    # Hook de conexión
+                    with contextlib.suppress(Exception):
+                        await self.on_connected()
                     try:
                         async for raw in ws:
                             now = time.monotonic()
@@ -164,11 +249,15 @@ class WSWorker:
                             self._maybe_mark_pong(raw)
                             await self.on_message(raw)
                     finally:
-                        hb.cancel()
-                        with contextlib.suppress(Exception):
-                            await hb
+                        for t in (hb, wd):
+                            t.cancel()
+                            with contextlib.suppress(Exception):
+                                await t
                         # Marcar desconectado al salir del contexto del socket
                         self._connected.clear()
+                        # Hook de desconexión
+                        with contextlib.suppress(Exception):
+                            await self.on_disconnected()
                     backoff = 1
             except Exception as e:
                 # Marcar desconectado y planificar reconexión
