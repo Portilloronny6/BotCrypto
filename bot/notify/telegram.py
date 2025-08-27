@@ -75,6 +75,9 @@ class TelegramNotifier:
     _buf_task: Dict[int, asyncio.Task] = field(default_factory=dict)
     _buf_window: float = 1  # ventana de acumulación en segundos
 
+    # Historial de operaciones cerradas por chat
+    trade_history: Dict[int, List[Dict[str, Any]]] = field(default_factory=dict)
+
     async def start(self):
         """Inicializa bot/dispatcher, registra handlers y lanza el polling."""
         self.bot = Bot(self.token, default=DefaultBotProperties(parse_mode='HTML'))
@@ -132,50 +135,6 @@ class TelegramNotifier:
                     else:
                         lines.append("Bajas: Ninguna")
                     lines.append(f"Activos ahora: {len(self.chat_ids)}")
-                    # Adjuntar snapshot de indicadores si está disponible
-                    snap_lines = []
-                    if self.get_indicators:
-                        try:
-                            snap = self.get_indicators()
-                        except Exception:
-                            logging.exception("Error obteniendo snapshot de indicadores")
-                            snap = None
-                        if snap:
-                            snap_lines.append("Indicadores recientes:")
-                            # Soportar dos formas: {sym: {tf: {vals}}} o {"sym:tf": {vals}}
-                            try:
-                                for sym in sorted(snap.keys()):
-                                    v = snap.get(sym)
-                                    if isinstance(v, dict) and any(isinstance(x, dict) for x in v.values()):
-                                        # Anidado por TF
-                                        for tf in sorted(v.keys()):
-                                            vals = v.get(tf) or {}
-                                            emaf = vals.get("ema_fast")
-                                            emas = vals.get("ema_slow")
-                                            atr = vals.get("atr")
-                                            adx = vals.get("adx")
-                                            lb = vals.get("lazybear")
-                                            price = vals.get("price")
-                                            snap_lines.append(
-                                                f"  {sym} {tf}: ema10={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
-                                            )
-                                    else:
-                                        # Llave plana "SYM:TF"
-                                        vals = v or {}
-                                        emaf = vals.get("ema_fast")
-                                        emas = vals.get("ema_slow")
-                                        atr = vals.get("atr")
-                                        adx = vals.get("adx")
-                                        lb = vals.get("lazybear")
-                                        price = vals.get("price")
-                                        snap_lines.append(
-                                            f"  {sym}: ema10={emaf} ema55={emas} adx={adx} atr={atr} lb={lb} price={price}"
-                                        )
-                            except Exception:
-                                logging.exception("Error formateando snapshot de indicadores")
-                    if snap_lines:
-                        lines.append("")
-                        lines.extend(snap_lines)
                     logging.info("\n".join(lines))
                 except Exception:
                     logging.exception("Error registrando resumen de suscripciones")
@@ -184,9 +143,9 @@ class TelegramNotifier:
             keyboard=
             [
                 [KeyboardButton(text="🎯 Analizar"), KeyboardButton(text="🎛 Modo")],
-                [KeyboardButton(text="📊 Estadísticas"), KeyboardButton(text="📂 Posiciones abiertas"),
-                 KeyboardButton(text="🧾 Suscripciones activas")],
-                [KeyboardButton(text='📈 Condiciones'), KeyboardButton(text="🔔 Alertas")],
+                [KeyboardButton(text="📊 Estadísticas"), KeyboardButton(text="📂 Posiciones"),
+                 KeyboardButton(text="🧾 Suscripciones")],
+                [KeyboardButton(text='📈 Condiciones'), KeyboardButton(text="🔔 Alertas"), KeyboardButton(text="🕘 Historial")],
             ],
             resize_keyboard=True,
         )
@@ -240,7 +199,7 @@ class TelegramNotifier:
                     inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
                 return text, kb
             items = sorted(list(subs), key=lambda x: (x[0], x[1]))
-            lines = ["🧾 <b>Suscripciones activas</b>:"]
+            lines = ["🧾 <b>Suscripciones</b>:"]
             btn_rows: List[List[InlineKeyboardButton]] = []
             row: List[InlineKeyboardButton] = []
             for i, (sym, tf) in enumerate(items, start=1):
@@ -255,6 +214,119 @@ class TelegramNotifier:
             btn_rows.append([InlineKeyboardButton(text="❎ Cancelar todas", callback_data="unsuball")])
             btn_rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
             return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=btn_rows)
+
+        def _ts_to_str(ts: Optional[int]) -> Optional[str]:
+            if ts is None:
+                return None
+            try:
+                t = int(ts)
+                # Detectar milisegundos
+                if t > 10_000_000_000:
+                    t = t // 1000
+                return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+            except Exception:
+                return None
+
+        def _fmt_duration(sec: Optional[int]) -> Optional[str]:
+            try:
+                s = int(sec)
+                if s < 0:
+                    s = 0
+                m, s = divmod(s, 60)
+                h, m = divmod(m, 60)
+                d, h = divmod(h, 24)
+                if d > 0:
+                    return f"{d}d {h}h {m}m"
+                if h > 0:
+                    return f"{h}h {m}m"
+                return f"{m}m"
+            except Exception:
+                return None
+
+        def _render_history_page(chat_id: int, page: int, per_page: int = 5) -> Tuple[str, InlineKeyboardMarkup]:
+            items = list(self.trade_history.get(chat_id, []) or [])
+            total = len(items)
+            if total == 0:
+                text = "🕘 <b>Historial</b>\n\nNo hay operaciones cerradas aún."
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+                return text, kb
+            # Mostrar más recientes primero
+            items = list(reversed(items))
+            total_pages = (total + per_page - 1) // per_page
+            page = max(1, min(int(page or 1), total_pages))
+            start = (page - 1) * per_page
+            end = start + per_page
+            chunk = items[start:end]
+
+            lines: List[str] = [f"🕘 <b>Historial</b> — página {page}/{total_pages} (total {total})", ""]
+            for ev in chunk:
+                sym = ev.get('symbol')
+                side = ev.get('side')
+                meta = ev.get('meta') or {}
+                tf = meta.get('interval')
+                entry = ev.get('entry')
+                exitp = ev.get('exit')
+                pnl = ev.get('pnl')
+                outcome = str(ev.get('outcome', '')).upper()
+                icon = {"POS": "✅", "NEG": "❌", "EVEN": "➖"}.get(outcome, "ℹ️")
+                ent_t = meta.get('entry_at')
+                ext_t = meta.get('exit_at')
+                ent_s = _ts_to_str(ent_t)
+                ext_s = _ts_to_str(ext_t)
+                dur_s = None
+                if ent_t and ext_t:
+                    try:
+                        et = int(ent_t)
+                        xt = int(ext_t)
+                        if et > 10_000_000_000:
+                            et //= 1000
+                        if xt > 10_000_000_000:
+                            xt //= 1000
+                        dur_s = _fmt_duration(max(0, xt - et))
+                    except Exception:
+                        dur_s = None
+                # PnL %
+                pnl_pct = None
+                try:
+                    e = float(entry)
+                    x = float(exitp)
+                    if e > 0 and x > 0:
+                        if str(side).lower() in ("short", "sell"):
+                            pnl_pct = (e - x) / e * 100.0
+                        else:
+                            pnl_pct = (x - e) / e * 100.0
+                except Exception:
+                    pnl_pct = None
+                tf_s = f" · TF={tf}" if tf else ""
+                lines.append(f"{icon} <b>{sym}</b> ({side}){tf_s}")
+                if ent_s or ext_s or dur_s:
+                    parts = []
+                    if ent_s:
+                        parts.append(f"Abrió: {ent_s}")
+                    if ext_s:
+                        parts.append(f"\nCerró: {ext_s}")
+                    if dur_s:
+                        parts.append(f"\nDuración: {dur_s}")
+                    lines.append("  " + "   ".join(parts))
+                lines.append(f"  Entrada: {entry}  →  Salida: <b>{exitp}</b>")
+                if pnl_pct is not None:
+                    sign = "+" if float(pnl) > 0 else ("" if float(pnl) == 0 else "")
+                    lines.append(f"  PnL: <b>{pnl} USDT</b>  ({pnl_pct:.2f}%)\nResultado: <b>{outcome}</b>")
+                else:
+                    lines.append(f"  PnL: <b>{pnl} USDT</b>\nResultado: <b>{outcome}</b>")
+                lines.append("")
+
+            # Build pagination keyboard
+            btns: List[List[InlineKeyboardButton]] = []
+            nav: List[InlineKeyboardButton] = []
+            if page > 1:
+                nav.append(InlineKeyboardButton(text="⬅️ Anterior", callback_data=f"hist:{page-1}"))
+            if page < total_pages:
+                nav.append(InlineKeyboardButton(text="Siguiente ➡️", callback_data=f"hist:{page+1}"))
+            if nav:
+                btns.append(nav)
+            btns.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+            return "\n".join(lines).strip(), InlineKeyboardMarkup(inline_keyboard=btns)
 
         @self.dp.message(CommandStart())
         async def handle_start(msg: Message):
@@ -433,7 +505,7 @@ class TelegramNotifier:
                 pass
             await call.answer("Preferencia actualizada")
 
-        @self.dp.message(F.text == "📂 Posiciones abiertas")
+        @self.dp.message(F.text == "📂 Posiciones")
         async def handle_open_positions(msg: Message):
             """Responde con el listado de posiciones abiertas usando el proveedor configurado."""
             if not self.get_open_positions:
@@ -466,6 +538,28 @@ class TelegramNotifier:
                 await msg.answer(f"Error obteniendo estadísticas: {e}")
                 return
             await msg.answer(self.fmt_stats(stats))
+
+        @self.dp.message(F.text == "🕘 Historial")
+        async def handle_history(msg: Message):
+            chat_id = msg.chat.id
+            text, kb = _render_history_page(chat_id, page=1, per_page=5)
+            await msg.answer(text, reply_markup=kb)
+
+        @self.dp.callback_query(F.data.startswith("hist:"))
+        async def handle_history_page(call: CallbackQuery):
+            try:
+                _, page_str = call.data.split(":", 1)
+                page = int(page_str)
+            except Exception:
+                page = 1
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            text, kb = _render_history_page(chat_id, page=page, per_page=5)
+            try:
+                if call.message:
+                    await call.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                pass
+            await call.answer()
 
         @self.dp.message(F.text == "/stats")
         async def handle_stats_command(msg: Message):
@@ -502,7 +596,7 @@ class TelegramNotifier:
             except Exception:
                 await msg.answer("Error obteniendo estado WS.")
 
-        @self.dp.message(F.text == "🧾 Suscripciones activas")
+        @self.dp.message(F.text == "🧾 Suscripciones")
         async def handle_list_subscriptions(msg: Message):
             chat_id = msg.chat.id
             text, kb = _render_subs_view(chat_id)
@@ -1233,6 +1327,17 @@ class TelegramNotifier:
         """Envía un mensaje a un chat específico usando la cola y rate limiting."""
         await self._enqueue(chat_id, text)
 
+    def record_trade(self, chat_id: int, ev: Dict[str, Any], max_store: int = 200) -> None:
+        """Guarda un evento de cierre en el historial del chat."""
+        try:
+            lst = self.trade_history.setdefault(chat_id, [])
+            lst.append(ev)
+            if len(lst) > int(max_store):
+                # mantener sólo los más recientes
+                del lst[:-int(max_store)]
+        except Exception:
+            pass
+
     async def stop(self, broadcast_text: Optional[str] = None):
         """Detiene el bot de Telegram, cancelando polling y tareas internas.
 
@@ -1371,7 +1476,7 @@ class TelegramNotifier:
             except Exception:
                 return None
 
-        lines = ["📂 <b>Posiciones abiertas</b>:\n"]
+        lines = ["📂 <b>Posiciones</b>:\n"]
         for p in positions:
             if not _get(p, "open", True):
                 continue
@@ -1510,7 +1615,7 @@ class TelegramNotifier:
             ]
             table = "<pre>" + "\n".join([header] + body) + "</pre>"
 
-            lines.append(f"\n<b>{sym}</b> — Total={sym_tot}, WR={sym_wr:.1f}%")
+            lines.append(f"\n<b>{sym}</b> — Total = {sym_tot}, WR = {sym_wr:.1f}%")
             lines.append(table)
             # PnL por TF para este símbolo
             try:
@@ -1540,19 +1645,21 @@ class TelegramNotifier:
         overall_wr = (grand_pos / grand_total * 100.0) if grand_total > 0 else 0.0
         lines.append(
             f"\n— <b>Totales</b>:\n🟢 {grand_pos}\n🔴 {grand_neg}\n➖ {grand_even}\n"
-            f"Total operaciones={grand_total}\nWR={overall_wr:.1f}%\n💎 PnL total global: <b>{grand_pnl:.2f}</b>\n"
+            f"\nTotal operaciones = {grand_total}\nWR = {overall_wr:.1f}%\n💎 PnL total global: <b>{grand_pnl:.2f} USDT</b>\n"
         )
 
         # Mejores/peores combinaciones (símbolo+TF+lado)
-        if best_entry:
+        # Solo mostramos "Mejor" si hay al menos una victoria (WR > 0.0).
+        if best_entry and best_entry[4] > 0.0:
             lines.append(
-                f"🏆 Mejor: <b>{best_entry[0]}</b> ({best_entry[1]} · {best_entry[2]})\nTotal={best_entry[3]}\nWR={best_entry[4]:.1f}%"
+                f"🏆 Mejor: <b>{best_entry[0]}</b> ({best_entry[1]} · {best_entry[2]})\nTotal = {best_entry[3]}\nWR = {best_entry[4]:.1f}%"
             )
+        # Mostramos "Peor" siempre que exista; si no hay "Mejor" (p. ej., WR=0 en todas), también se mostrará aquí.
         if worst_entry and (
                 not best_entry or (worst_entry[0], worst_entry[1], worst_entry[2]) != (best_entry[0], best_entry[1],
                                                                                        best_entry[2])):
             lines.append(
-                f"⚠️ Peor: <b>{worst_entry[0]}</b> ({worst_entry[1]} · {worst_entry[2]})\nTotal={worst_entry[3]}\nWR={worst_entry[4]:.1f}%"
+                f"⚠️ Peor: <b>{worst_entry[0]}</b> ({worst_entry[1]} · {worst_entry[2]})\nTotal = {worst_entry[3]}\nWR = {worst_entry[4]:.1f}%"
             )
 
         # Disclaimer

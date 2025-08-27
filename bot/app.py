@@ -284,6 +284,9 @@ class App:
                                     msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
                                     if hasattr(self.notifier, 'send_to_chat'):
                                         await self.notifier.send_to_chat(cid, msg_close)
+                                        with contextlib.suppress(Exception):
+                                            if hasattr(self.notifier, 'record_trade'):
+                                                self.notifier.record_trade(cid, close_ev)
                                     else:
                                         await self.notifier.send_text(msg_close)
             # Enviar condición de mercado por vela cerrada a suscriptores activos
