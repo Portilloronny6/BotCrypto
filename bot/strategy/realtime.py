@@ -37,6 +37,9 @@ class StrategyRT:
         # Exponer condiciones de cierre por vela (para BUY/SELL)
         self.close_long: bool = False
         self.close_short: bool = False
+        # Exponer últimas condiciones de señal evaluadas
+        self.last_cond_long: bool = False
+        self.last_cond_short: bool = False
         # Última condición de mercado calculada en cierre de vela
         self.last_condition: Optional[dict] = None
         # Régimen (UP/DOWN/RANGE/TRANSITION)
@@ -191,18 +194,32 @@ class StrategyRT:
             },
         }
 
+    def _reset_signal_flags(self) -> None:
+        """Resetea flags y el snapshot cuando aún no se puede formar señal."""
+        self.close_long = False
+        self.close_short = False
+        self.last_cond_long = False
+        self.last_cond_short = False
+        self.last_condition = None
+
     def on_candle_close(self, ohlc: dict) -> Optional[dict]:
-        o, h, l, c, t = ohlc["open"], ohlc["high"], ohlc["low"], ohlc["close"], ohlc["closed_at"]
-        # indicadores incrementales
+        """Procesa el cierre de una vela y retorna señal BUY/SELL si corresponde.
+
+        Espera llaves: 'open', 'high', 'low', 'close', 'closed_at'.
+        Actualiza indicadores, historiales y régimen; expone flags de cierre y
+        `last_condition` para auditoría. La lógica de señales se mantiene intacta.
+        """
+        h, l, c, t = ohlc["high"], ohlc["low"], ohlc["close"], ohlc["closed_at"]
+
+        # 1) Actualizar indicadores incrementales
         ema_10 = self.ema_fast.update(c)
         ema_55 = self.ema_slow.update(c)
         atr_v = self.atr.update(h, l, self.prev_close)
         adx_v = self.adx.update(h, l, c)
-        self.adx_hist.append(adx_v)
-        lb_v = self.lb.update(h, l, c)  # aprox
+        lb_v = self.lb.update(h, l, c)
         self.prev_close = c
 
-        # Alimentar historiales de 200 velas para análisis de régimen
+        # 2) Alimentar historiales de 200 velas (numéricos donde aplique)
         self.hist_close.append(c)
         self.hist_high.append(h)
         self.hist_low.append(l)
@@ -211,23 +228,25 @@ class StrategyRT:
         if atr_v is not None:
             self.atr_hist.append(atr_v)
         if adx_v is not None:
+            self.adx_hist.append(adx_v)  # mantener `adx_hist` solo con valores válidos
             self.adx_hist_long.append(float(adx_v))
+
         # Recalcular régimen cuando exista suficiente data
         if len(self.hist_close) >= 100:
             self.regime = self._analyze_regime()
 
-        if len(self.adx_hist) < 3:
+        # 3) Si aún no hay datos suficientes/válidos, salir temprano
+        if (ema_10 is None) or (ema_55 is None) or (adx_v is None) or (lb_v is None) or (len(self.adx_hist) < 3):
             self._lb_prev = lb_v
-            # reiniciar flags de cierre
-            self.close_long = False
-            self.close_short = False
-            self.last_condition = None
+            self._reset_signal_flags()
             return None
 
-        adx_pos_slope = self.adx_hist[-1] > self.adx_hist[-2] > self.adx_hist[-3]
-        adx_neg_slope = self.adx_hist[-1] < self.adx_hist[-2] < self.adx_hist[-3]
+        # 4) Pendiente ADX basada en los últimos 3 valores válidos
+        a1, a2, a3 = self.adx_hist[-1], self.adx_hist[-2], self.adx_hist[-3]
+        adx_pos_slope = a1 > a2 > a3
+        adx_neg_slope = a1 < a2 < a3
 
-        # Colores LazyBear como en tu implementación original
+        # 5) Colores LazyBear (idéntica lógica)
         darkgreen = green = red = darkred = False
         if self._lb_prev is not None:
             if lb_v > 0 and (self._lb_prev > lb_v):
@@ -240,7 +259,7 @@ class StrategyRT:
                 darkred = True
         self._lb_prev = lb_v
 
-        # Calcular y guardar la condición de mercado para esta vela
+        # 6) Snapshot de condición de mercado (matriz)
         self.last_condition = self._build_market_condition(
             price=c,
             ema_10=ema_10,
@@ -258,15 +277,15 @@ class StrategyRT:
             closed_at=t,
         )
 
-        # Calcular condiciones de cierre según requerimiento (precio vs EMAs)
-        self.close_long = (c < ema_10) and (c <= ema_55)
-        self.close_short = (c > ema_10) and (c >= ema_55)
-
-        # Filtro adicional: precio por encima de ambas EMAs
+        # 7) Precio vs EMAs
         price_above_emas = (c > ema_10) and (c > ema_55)
         price_below_emas = (c < ema_10) and (c < ema_55)
 
-        # Condición BUY (precio > EMAs, EMA10 > EMA55, LazyBear segun regla)
+        # 8) Flags base de cierre (posición precio + relación EMAs)
+        self.close_long = price_below_emas and (ema_10 < ema_55)
+        self.close_short = price_above_emas and (ema_10 > ema_55)
+
+        # 9) Condiciones de entrada (misma lógica que antes)
         cond_long = (
                 price_above_emas and (ema_10 > ema_55) and (
                 (darkred and adx_neg_slope) or
@@ -274,7 +293,6 @@ class StrategyRT:
         )
         )
 
-        # Condición SELL (precio < EMAs, EMA10 < EMA55, LazyBear segun regla)
         cond_short = (
                 price_below_emas and (ema_10 < ema_55) and (
                 (darkgreen and adx_neg_slope) or
@@ -282,16 +300,18 @@ class StrategyRT:
         )
         )
 
-        # Usar la señal opuesta como condición adicional de cierre
-        # - En BUY-only, un SELL no abrirá short pero sí cerrará el long
-        # - En SELL-only, un BUY no abrirá long pero sí cerrará el short
+        # Guardar últimas condiciones de señal
+        self.last_cond_long = bool(cond_long)
+        self.last_cond_short = bool(cond_short)
+
+        # 10) Señal opuesta también cierra
         self.close_long = bool(self.close_long or cond_short)
         self.close_short = bool(self.close_short or cond_long)
 
         if not (cond_long or cond_short):
             return None
 
-        # Filtro por régimen para evitar ir contra tendencia dominante
+        # 11) Filtro por régimen para no ir contra tendencia dominante
         if self.regime:
             dir_reg = self.regime.get("direction")
             conf_reg = float(self.regime.get("confidence", 0.0))
@@ -305,12 +325,15 @@ class StrategyRT:
             "symbol": self.symbol,
             "interval": self.interval,
             "type": signal_type,
-            "price": round(c, 2),
+            "price": c,
             "ema_fast": round(ema_10, 2),
             "ema_slow": round(ema_55, 2),
             "atr": round(atr_v, 2) if atr_v is not None else None,
             "adx": round(float(adx_v), 2),
+            "adx_trend": "+" if adx_pos_slope else ("-" if adx_neg_slope else "≈"),
             "lazybear": round(lb_v, 4),
+            "regime_direction": (self.regime or {}).get("direction", "UNKNOWN"),
+            "regime_confidence": (self.regime or {}).get("confidence", 0.0),
             "closed_at": t,
         }
 

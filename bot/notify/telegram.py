@@ -32,6 +32,13 @@ class TelegramNotifier:
     get_indicators: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None
     # Callback opcional para obtener un texto de estado de WS (inyectado desde App)
     get_ws_statuses_text: Optional[Callable[[], str]] = None
+    # Callbacks para configuración avanzada (inyectados desde App)
+    get_wallet_overview: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None
+    set_market_and_leverage: Optional[Callable[[str, Optional[int]], Awaitable[Tuple[str, int]]]] = None
+    set_order_pct: Optional[Callable[[float], Awaitable[float]]] = None
+    get_current_settings: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None
+    set_execute_orders: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_margin_mode: Optional[Callable[[str], Awaitable[str]]] = None
     chat_ids: Set[int] = field(default_factory=set)
     bot: Optional[Bot] = None
     dp: Optional[Dispatcher] = None
@@ -52,7 +59,7 @@ class TelegramNotifier:
     user_market_updates_enabled: Dict[int, bool] = field(default_factory=dict)
     # Símbolos y TF disponibles en el flujo de configuración (se sobreescriben desde App)
     allowed_symbols: List[str] = field(
-        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "THETAUSDT", "SOLUSDT", "XRPUSDT"])
+        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "ADAUSDT", "SOLUSDT", "XRPUSDT"])
     tf_choices: List[Tuple[str, str]] = field(
         default_factory=lambda: [("1m", "1m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"), ("1w", "1w"),
                                  ("1M", "1M")])
@@ -115,6 +122,9 @@ class TelegramNotifier:
                     await asyncio.sleep(self.log_interval_seconds)
                     subs = list(self._recent_subscribed)
                     unsubs = list(self._recent_unsubscribed)
+                    # Solo reportar si hay cambios nuevos en este periodo
+                    if not subs and not unsubs:
+                        continue
                     # Limpiar buffers para el próximo ciclo
                     self._recent_subscribed.clear()
                     self._recent_unsubscribed.clear()
@@ -142,10 +152,22 @@ class TelegramNotifier:
         keyboard = ReplyKeyboardMarkup(
             keyboard=
             [
-                [KeyboardButton(text="🎯 Analizar"), KeyboardButton(text="🎛 Modo")],
-                [KeyboardButton(text="📊 Estadísticas"), KeyboardButton(text="📂 Posiciones"),
-                 KeyboardButton(text="🧾 Suscripciones")],
-                [KeyboardButton(text='📈 Condiciones'), KeyboardButton(text="🔔 Alertas"), KeyboardButton(text="🕘 Historial")],
+                [
+                    KeyboardButton(text="🎯 Analizar"),
+                    KeyboardButton(text="🎛 Modo"),
+                    KeyboardButton(text="⚙️ Config")
+                ],
+                [
+                    KeyboardButton(text="📊 Estadísticas"),
+                    KeyboardButton(text="🧾 Suscripciones"),
+                    KeyboardButton(text="📂 Posiciones")
+                ],
+                [
+                    KeyboardButton(text='📈 Condiciones'),
+                    KeyboardButton(text="🔔 Alertas"),
+                    KeyboardButton(text="🕘 Historial")
+                ],
+
             ],
             resize_keyboard=True,
         )
@@ -180,16 +202,60 @@ class TelegramNotifier:
             ])
             return InlineKeyboardMarkup(inline_keyboard=rows)
 
-        def _build_mode_kb(current: str) -> InlineKeyboardMarkup:
-            cur = (current or "BUY").upper()
+        def _build_mode_kb(current_mode: str, current_market: str) -> InlineKeyboardMarkup:
+            cur = (current_mode or "BUY").upper()
+            mkt_in = (current_market or "SPOT").upper()
+            # Normalizar: "linear" -> "FUTUROS"; cualquier otro -> "SPOT"
+            mkt = "FUTUROS" if mkt_in in ("LINEAR", "FUTUROS") else "SPOT"
             options = ["BOTH", "BUY", "SELL"]
-            row: List[InlineKeyboardButton] = []
+            row1: List[InlineKeyboardButton] = []
             for opt in options:
-                # Mostrar un check en la opción actual
                 label = f"{opt} ✅" if opt == cur else opt
-                row.append(InlineKeyboardButton(text=label, callback_data=f"MODE:{opt}"))
+                row1.append(InlineKeyboardButton(text=label, callback_data=f"MODE:{opt}"))
+            # Mercado row
+            mkts = ["SPOT", "FUTUROS"]
+            row2: List[InlineKeyboardButton] = []
+            for opt in mkts:
+                label = f"{opt} ✅" if opt == mkt else opt
+                row2.append(InlineKeyboardButton(text=label,
+                                                 callback_data=f"MARKET:{'linear' if opt == 'FUTUROS' else 'spot'}"))
+            return InlineKeyboardMarkup(
+                inline_keyboard=[row1, row2, [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+
+        def _build_leverage_kb(current_lev: int) -> InlineKeyboardMarkup:
+            options = [5, 10, 20]
+            row: List[InlineKeyboardButton] = []
+            for x in options:
+                label = f"{x}x ✅" if int(current_lev or 10) == x else f"{x}x"
+                row.append(InlineKeyboardButton(text=label, callback_data=f"LEV:{x}"))
             return InlineKeyboardMarkup(
                 inline_keyboard=[row, [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+
+        def _build_config_pct_kb(current_pct: float, exec_enabled: bool, market: str,
+                                 margin_mode: Optional[str]) -> InlineKeyboardMarkup:
+            choices = [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.50]
+            rows: List[List[InlineKeyboardButton]] = []
+            row: List[InlineKeyboardButton] = []
+            for i, p in enumerate(choices, start=1):
+                label = f"{int(p * 100)}%" + (" ✅" if abs((current_pct or 0) - p) < 1e-6 else "")
+                row.append(InlineKeyboardButton(text=label, callback_data=f"PCT:{p}"))
+                if i % 3 == 0:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            # Botón de alternar ejecución real en Bybit
+            exec_label = "🟢 Ejecutar en Bybit: ON" if exec_enabled else "⚪️ Ejecutar en Bybit: OFF"
+            exec_row = [InlineKeyboardButton(text=exec_label, callback_data="EXEC:TOGGLE")]
+            rows.append(exec_row)
+            # Botón de modo de margen cuando es futuros
+            if str(market) == "linear":
+                mode = str(margin_mode or "isolated").upper()
+                next_label = "AISLADO" if mode != "ISOLATED" else "CROSS"
+                margin_text = f"🔀 {mode} (cambiar a {next_label})"
+                rows.append([InlineKeyboardButton(text=margin_text, callback_data="MARGIN:TOGGLE")])
+            rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+            return InlineKeyboardMarkup(inline_keyboard=rows)
 
         def _render_subs_view(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
             subs = self.subscriptions.get(chat_id, set())
@@ -248,7 +314,8 @@ class TelegramNotifier:
             total = len(items)
             if total == 0:
                 text = "🕘 <b>Historial</b>\n\nNo hay operaciones cerradas aún."
-                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
                 return text, kb
             # Mostrar más recientes primero
             items = list(reversed(items))
@@ -304,25 +371,25 @@ class TelegramNotifier:
                     if ent_s:
                         parts.append(f"Abrió: {ent_s}")
                     if ext_s:
-                        parts.append(f"\nCerró: {ext_s}")
+                        parts.append(f"Cerró: {ext_s}")
                     if dur_s:
-                        parts.append(f"\nDuración: {dur_s}")
-                    lines.append("  " + "   ".join(parts))
-                lines.append(f"  Entrada: {entry}  →  Salida: <b>{exitp}</b>")
+                        parts.append(f"Duración: {dur_s}")
+                    lines.append("\n".join(parts))
+                lines.append(f"Entrada: {entry}  →  Salida: <b>{exitp}</b>")
                 if pnl_pct is not None:
                     sign = "+" if float(pnl) > 0 else ("" if float(pnl) == 0 else "")
-                    lines.append(f"  PnL: <b>{pnl} USDT</b>  ({pnl_pct:.2f}%)\nResultado: <b>{outcome}</b>")
+                    lines.append(f"PnL: <b>{pnl} USDT</b>  ({pnl_pct:.2f}%)\nResultado: <b>{outcome}</b>")
                 else:
-                    lines.append(f"  PnL: <b>{pnl} USDT</b>\nResultado: <b>{outcome}</b>")
+                    lines.append(f"PnL: <b>{pnl} USDT</b>\nResultado: <b>{outcome}</b>")
                 lines.append("")
 
             # Build pagination keyboard
             btns: List[List[InlineKeyboardButton]] = []
             nav: List[InlineKeyboardButton] = []
             if page > 1:
-                nav.append(InlineKeyboardButton(text="⬅️ Anterior", callback_data=f"hist:{page-1}"))
+                nav.append(InlineKeyboardButton(text="⬅️ Anterior", callback_data=f"hist:{page - 1}"))
             if page < total_pages:
-                nav.append(InlineKeyboardButton(text="Siguiente ➡️", callback_data=f"hist:{page+1}"))
+                nav.append(InlineKeyboardButton(text="Siguiente ➡️", callback_data=f"hist:{page + 1}"))
             if nav:
                 btns.append(nav)
             btns.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
@@ -333,9 +400,9 @@ class TelegramNotifier:
             """Suscribe el chat que envía /start y confirma por mensaje."""
             prev = msg.chat.id in self.chat_ids
             self.chat_ids.add(msg.chat.id)
-            # Inicializar preferencia de condiciones de mercado por defecto en True
+            # Inicializar preferencia de condiciones de mercado por defecto en False
             if msg.chat.id not in self.user_market_updates_enabled:
-                self.user_market_updates_enabled[msg.chat.id] = True
+                self.user_market_updates_enabled[msg.chat.id] = False
             if not prev:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
             await msg.answer(
@@ -428,21 +495,35 @@ class TelegramNotifier:
         # ==============================
         @self.dp.message(F.text == "🎛 Modo")
         async def handle_mode_btn(msg: Message):
-            # Mostrar el modo por USUARIO (consistente con /mode y con la selección previa)
+            # Mostrar el modo por USUARIO y el mercado actual
             chat_id = msg.chat.id
             cur = str(self.user_modes.get(chat_id, "BUY")).upper()
+            mkt = "spot"
+            if self.get_current_settings:
+                try:
+                    s = await self.get_current_settings()
+                    mkt = str((s or {}).get("market", "spot"))
+                except Exception:
+                    mkt = "spot"
             await msg.answer(
                 f"Selecciona el modo de operación (actual: {cur}).\nEste ajuste aplica SOLO para tu cuenta.",
-                reply_markup=_build_mode_kb(cur),
+                reply_markup=_build_mode_kb(cur, mkt),
             )
 
         @self.dp.message(Command("mode"))
         async def handle_mode_cmd(msg: Message):
             chat_id = msg.chat.id
             cur = str(self.user_modes.get(chat_id, "BUY")).upper()
+            mkt = "spot"
+            if self.get_current_settings:
+                try:
+                    s = await self.get_current_settings()
+                    mkt = str((s or {}).get("market", "spot"))
+                except Exception:
+                    mkt = "spot"
             await msg.answer(
                 f"Selecciona el modo de operación (actual: {cur}).\nEste ajuste aplica SOLO para tu cuenta.",
-                reply_markup=_build_mode_kb(cur),
+                reply_markup=_build_mode_kb(cur, mkt),
             )
 
         @self.dp.callback_query(F.data.startswith("MODE:"))
@@ -453,23 +534,278 @@ class TelegramNotifier:
                 return await call.answer("Formato inválido", show_alert=True)
             if mode not in ("BUY", "SELL", "BOTH"):
                 return await call.answer("Modo inválido", show_alert=True)
+            # Obtener mercado actual antes de aplicar el cambio
+            mkt = "spot"
+            if self.get_current_settings:
+                try:
+                    s = await self.get_current_settings()
+                    mkt = str((s or {}).get("market", "spot"))
+                except Exception:
+                    mkt = "spot"
+            # Restringir BOTH a FUTUROS (linear)
+            if mode == "BOTH" and mkt != "linear":
+                return await call.answer(
+                    "El modo BOTH solo está disponible en FUTUROS. Cambia el mercado a FUTUROS para usar BOTH.",
+                    show_alert=True)
             # Guardar modo por usuario
             chat_id = call.message.chat.id if call.message else call.from_user.id
             self.user_modes[chat_id] = mode
+            # Propagar al modo global de ejecución si hay callback
+            if self.on_set_trade_direction:
+                with contextlib.suppress(Exception):
+                    await self.on_set_trade_direction(mode)
             # Re-render keyboard with new selection
             try:
                 txt = f"Modo actualizado: {mode}. Selecciona para cambiar:"
                 if call.message:
-                    await call.message.edit_text(txt, reply_markup=_build_mode_kb(str(mode).upper()))
+                    await call.message.edit_text(txt, reply_markup=_build_mode_kb(str(mode).upper(), mkt))
             except Exception:
                 pass
             await call.answer(f"Modo: {mode}")
+
+        @self.dp.callback_query(F.data.startswith("MARKET:"))
+        async def handle_market_select(call: CallbackQuery):
+            try:
+                cat = call.data.split(":", 1)[1]
+            except Exception:
+                return await call.answer("Formato inválido", show_alert=True)
+            if cat not in ("spot", "linear"):
+                return await call.answer("Mercado inválido", show_alert=True)
+            # Aplicar cambio de mercado
+            if self.set_market_and_leverage:
+                try:
+                    await self.set_market_and_leverage(cat, None)
+                except Exception:
+                    pass
+            # Si es futuros, abrir submenu de apalancamiento
+            if cat == "linear":
+                lev = 10
+                if self.get_current_settings:
+                    with contextlib.suppress(Exception):
+                        s = await self.get_current_settings()
+                        lev = int((s or {}).get("futures_leverage", 10))
+                try:
+                    if call.message:
+                        await call.message.edit_text(
+                            f"Mercado: FUTUROS. Elige apalancamiento:", reply_markup=_build_leverage_kb(lev))
+                except Exception:
+                    pass
+                return await call.answer("Mercado: Futuros")
+            # Si es spot, volver a teclado de modo
+            cur = str(self.user_modes.get(call.message.chat.id if call.message else call.from_user.id, "BUY")).upper()
+            try:
+                if call.message:
+                    await call.message.edit_text(
+                        f"Mercado: SPOT. Selecciona el modo de operación (actual: {cur}).",
+                        reply_markup=_build_mode_kb(cur, "spot"))
+            except Exception:
+                pass
+            await call.answer("Mercado: Spot")
+
+        @self.dp.callback_query(F.data.startswith("LEV:"))
+        async def handle_lev_select(call: CallbackQuery):
+            try:
+                lev = int(call.data.split(":", 1)[1])
+            except Exception:
+                return await call.answer("Formato inválido", show_alert=True)
+            if self.set_market_and_leverage:
+                with contextlib.suppress(Exception):
+                    await self.set_market_and_leverage("linear", lev)
+            # Volver a teclado de modo con mercado FUTUROS
+            cur = str(self.user_modes.get(call.message.chat.id if call.message else call.from_user.id, "BUY")).upper()
+            try:
+                if call.message:
+                    await call.message.edit_text(
+                        f"Apalancamiento establecido: {lev}x. Selecciona el modo de operación (actual: {cur}).",
+                        reply_markup=_build_mode_kb(cur, "linear"))
+            except Exception:
+                pass
+            await call.answer(f"Apalancamiento: {lev}x")
+
+        @self.dp.message(F.text == "⚙️ Config")
+        async def handle_settings(msg: Message):
+            # Mostrar resumen de billetera y selector de porcentaje y ejecución real
+            wb = {"total": 0.0, "available": 0.0}
+            if self.get_wallet_overview:
+                with contextlib.suppress(Exception):
+                    wb = await self.get_wallet_overview()
+            s = {"order_pct": 0.01, "market": "spot", "futures_leverage": 10, "execute_orders": False,
+                 "futures_margin_mode": "isolated"}
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+            pct = float(s.get("order_pct", 0.01))
+            mkt = str(s.get("market", "spot"))
+            lev = int(s.get("futures_leverage", 10))
+            exec_on = bool(s.get("execute_orders", False))
+            mmode = str(s.get("futures_margin_mode", "isolated"))
+            lines = [
+                "⚙️ Configuración",
+                f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
+                f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
+                f"• Por operación: <b>{int(pct * 100)}%</b>",
+                f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
+                f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
+                f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
+            ]
+            if mkt == "linear":
+                lines.append(f"• Apalancamiento: <b>{lev}x</b>")
+                lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
+            text = "\n".join(lines)
+            await msg.answer(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
+
+        @self.dp.callback_query(F.data.startswith("PCT:"))
+        async def handle_pct_select(call: CallbackQuery):
+            try:
+                pct = float(call.data.split(":", 1)[1])
+            except Exception:
+                return await call.answer("Formato inválido", show_alert=True)
+            if self.set_order_pct:
+                with contextlib.suppress(Exception):
+                    pct = await self.set_order_pct(pct)
+            # Refrescar vista de configuración
+            wb = {"total": 0.0, "available": 0.0}
+            if self.get_wallet_overview:
+                with contextlib.suppress(Exception):
+                    wb = await self.get_wallet_overview()
+            s = {"order_pct": pct, "market": "spot", "futures_leverage": 10, "execute_orders": False,
+                 "futures_margin_mode": "isolated"}
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+            pct = float(s.get("order_pct", pct))
+            mkt = str(s.get("market", "spot"))
+            lev = int(s.get("futures_leverage", 10))
+            exec_on = bool(s.get("execute_orders", False))
+            mmode = str(s.get("futures_margin_mode", "isolated"))
+            lines = [
+                "⚙️ Configuración",
+                f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
+                f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
+                f"• Por operación: <b>{int(pct * 100)}%</b>",
+                f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
+                f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
+                f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
+            ]
+            if mkt == "linear":
+                lines.append(f"• Apalancamiento: <b>{lev}x</b>")
+                lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
+            text = "\n".join(lines)
+            try:
+                if call.message:
+                    await call.message.edit_text(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
+            except Exception:
+                pass
+            await call.answer(f"Porcentaje por operación: {int(pct * 100)}%")
+
+        @self.dp.callback_query(F.data == "EXEC:TOGGLE")
+        async def handle_exec_toggle(call: CallbackQuery):
+            # Leer estado actual y alternar
+            cur_exec = False
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+                    cur_exec = bool((s or {}).get("execute_orders", False))
+            new_exec = not cur_exec
+            # Aplicar si existe callback
+            ok = new_exec
+            if self.set_execute_orders:
+                try:
+                    ok = await self.set_execute_orders(new_exec)
+                except Exception:
+                    ok = cur_exec
+            # Refrescar vista de configuración
+            wb = {"total": 0.0, "available": 0.0}
+            if self.get_wallet_overview:
+                with contextlib.suppress(Exception):
+                    wb = await self.get_wallet_overview()
+            s = {"order_pct": 0.01, "market": "spot", "futures_leverage": 10, "execute_orders": ok,
+                 "futures_margin_mode": "isolated"}
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+            pct = float(s.get("order_pct", 0.01))
+            mkt = str(s.get("market", "spot"))
+            lev = int(s.get("futures_leverage", 10))
+            exec_on = bool(s.get("execute_orders", ok))
+            mmode = str(s.get("futures_margin_mode", "isolated"))
+            lines = [
+                "⚙️ Configuración",
+                f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
+                f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
+                f"• Por operación: <b>{int(pct * 100)}%</b>",
+                f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
+                f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
+                f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
+            ]
+            if mkt == "linear":
+                lines.append(f"• Apalancamiento: <b>{lev}x</b>")
+                lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
+            text = "\n".join(lines)
+            try:
+                if call.message:
+                    await call.message.edit_text(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
+            except Exception:
+                pass
+            await call.answer("Ejecución real " + ("ACTIVADA" if exec_on else "DESACTIVADA"))
+
+        @self.dp.callback_query(F.data == "MARGIN:TOGGLE")
+        async def handle_margin_toggle(call: CallbackQuery):
+            # Leer estado y alternar entre isolated/cross
+            cur_mode = "isolated"
+            mkt = "spot"
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+                    cur_mode = str((s or {}).get("futures_margin_mode", "isolated"))
+                    mkt = str((s or {}).get("market", "spot"))
+            if mkt != "linear":
+                return await call.answer("Disponible solo en Futuros", show_alert=True)
+            new_mode = "cross" if cur_mode == "isolated" else "isolated"
+            ok_mode = new_mode
+            if self.set_margin_mode:
+                with contextlib.suppress(Exception):
+                    ok_mode = await self.set_margin_mode(new_mode)
+            # Refrescar vista de configuración
+            wb = {"total": 0.0, "available": 0.0}
+            if self.get_wallet_overview:
+                with contextlib.suppress(Exception):
+                    wb = await self.get_wallet_overview()
+            s = {"order_pct": 0.01, "market": mkt, "futures_leverage": 10, "execute_orders": False,
+                 "futures_margin_mode": ok_mode}
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+            pct = float(s.get("order_pct", 0.01))
+            mkt = str(s.get("market", mkt))
+            lev = int(s.get("futures_leverage", 10))
+            exec_on = bool(s.get("execute_orders", False))
+            mmode = str(s.get("futures_margin_mode", ok_mode))
+            lines = [
+                "⚙️ Configuración",
+                f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
+                f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
+                f"• Por operación: <b>{int(pct * 100)}%</b>",
+                f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
+                f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
+                f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
+            ]
+            if mkt == "linear":
+                lines.append(f"• Apalancamiento: <b>{lev}x</b>")
+                lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
+            text = "\n".join(lines)
+            try:
+                if call.message:
+                    await call.message.edit_text(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
+            except Exception:
+                pass
+            await call.answer(f"Margen: {mmode.upper()}")
 
         # ==============================
         # Preferencia: Condiciones de mercado ON/OFF
         # ==============================
         def _build_mc_toggle_kb(cid: int) -> InlineKeyboardMarkup:
-            enabled = bool(self.user_market_updates_enabled.get(cid, True))
+            enabled = bool(self.user_market_updates_enabled.get(cid, False))
             label = "🔕 Desactivar" if enabled else "🔔 Activar"
             return InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=label, callback_data="MC:TOGGLE")],
@@ -479,7 +815,7 @@ class TelegramNotifier:
         @self.dp.message(F.text == "📈 Condiciones")
         async def handle_mc_pref(msg: Message):
             chat_id = msg.chat.id
-            enabled = bool(self.user_market_updates_enabled.get(chat_id, True))
+            enabled = bool(self.user_market_updates_enabled.get(chat_id, False))
             status = "ACTIVADAS ✅" if enabled else "DESACTIVADAS ⛔️"
             await msg.answer(
                 f"Notificaciones de condiciones de mercado: {status}\n"
@@ -718,7 +1054,7 @@ class TelegramNotifier:
             except Exception:
                 logging.exception("Error registrando mensaje entrante")
 
-        @self.dp.callback_query(~F.data.startswith("ALP_"))
+        @self.dp.callback_query(~F.data.startswith("ALP_") & ~F.data.startswith("LQ_"))
         async def handle_any_callback_log(call: CallbackQuery):
             """Registra en logs cualquier callback (botón) y quién lo pulsó."""
             try:
@@ -741,7 +1077,8 @@ class TelegramNotifier:
         # ==============================
         # UI de Alertas (mínimo viable)
         # ==============================
-        syms_alerts = [s for s in self.allowed_symbols if s in {"BTCUSDT", "ETHUSDT", "BNBUSDT", "THETAUSDT"}]
+        syms_alerts = [s for s in self.allowed_symbols if
+                       s in {"BTCUSDT", "ETHUSDT", "BNBUSDT", "ADAUSDT", "SOLUSDT", "XRPUSDT"}]
         _pending_alert: Dict[int, Dict[str, str]] = {}
 
         def _build_alerts_symbols_kb() -> InlineKeyboardMarkup:
@@ -754,9 +1091,14 @@ class TelegramNotifier:
                     row = []
             if row:
                 rows.append(row)
+            # Fila de acciones
             rows.append([
                 InlineKeyboardButton(text="📋 Mis alertas", callback_data="ALP_LIST"),
                 InlineKeyboardButton(text="❓ Cómo funciona", callback_data="ALP_HELP"),
+            ])
+            # Entrada a liquidaciones por símbolo
+            rows.append([
+                InlineKeyboardButton(text="💥 Liquidaciones", callback_data="LQ_MENU"),
                 InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
             ])
             return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -803,6 +1145,133 @@ class TelegramNotifier:
                 pass
             await call.answer()
 
+        # ==============================
+        # Liquidaciones por símbolo
+        # ==============================
+        def _build_liq_kb(cid: int) -> InlineKeyboardMarkup:
+            # Obtener suscripciones actuales del chat
+            liq_list = []
+            getter = getattr(self, "_liq_list", None)
+            try:
+                if callable(getter):
+                    # En callbacks no podemos esperar, pero aquí construiremos el teclado en handlers async
+                    pass
+            except Exception:
+                pass
+            rows: List[List[InlineKeyboardButton]] = []
+            row: List[InlineKeyboardButton] = []
+            # Mostramos los mismos símbolos soportados en alertas simples
+            for i, s in enumerate(syms_alerts, start=1):
+                # Sin estado aquí; se actualizará en el handler con el set real
+                row.append(InlineKeyboardButton(text=s, callback_data=f"LQ_TOGGLE:{s}"))
+                if i % 2 == 0:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([
+                InlineKeyboardButton(text="📋 Mis liquidaciones", callback_data="LQ_LIST"),
+                InlineKeyboardButton(text="⬅️ Volver", callback_data="ALP_MENU"),
+                InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+            ])
+            return InlineKeyboardMarkup(inline_keyboard=rows)
+
+        @self.dp.callback_query(F.data == "LQ_MENU")
+        async def _liq_menu(call: CallbackQuery):
+            cid = call.message.chat.id if call.message else call.from_user.id
+            # Construir teclado con indicadores de estado
+            getter = getattr(self, "_liq_list", None)
+            subs: List[str] = []
+            try:
+                if callable(getter):
+                    subs = await getter(cid) or []
+            except Exception:
+                subs = []
+            subs_set = set(map(str.upper, subs))
+            # Construir botones con estado
+            rows: List[List[InlineKeyboardButton]] = []
+            row: List[InlineKeyboardButton] = []
+            for i, s in enumerate(syms_alerts, start=1):
+                mark = "✅" if s.upper() in subs_set else ""  # pequeño indicador
+                row.append(
+                    InlineKeyboardButton(text=(s + (" " + mark if mark else "")), callback_data=f"LQ_TOGGLE:{s}"))
+                if i % 2 == 0:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([
+                InlineKeyboardButton(text="📋 Mis liquidaciones", callback_data="LQ_LIST"),
+                InlineKeyboardButton(text="⬅️ Volver", callback_data="ALP_MENU"),
+                InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+            ])
+            kb = InlineKeyboardMarkup(inline_keyboard=rows)
+            try:
+                if call.message:
+                    await call.message.edit_text("Liquidaciones por símbolo — selecciona para activar/desactivar:",
+                                                 reply_markup=kb)
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data.startswith("LQ_TOGGLE:"))
+        async def _liq_toggle(call: CallbackQuery):
+            try:
+                sym = call.data.split(":", 1)[1]
+            except Exception:
+                return await call.answer("Error.")
+            cid = call.message.chat.id if call.message else call.from_user.id
+            # Consultar estado actual
+            getter = getattr(self, "_liq_list", None)
+            subs: List[str] = []
+            try:
+                if callable(getter):
+                    subs = await getter(cid) or []
+            except Exception:
+                subs = []
+            subs_set = set(map(str.upper, subs))
+            if sym.upper() in subs_set:
+                remover = getattr(self, "_liq_unsubscribe", None)
+                if not remover:
+                    return await call.answer("No disponible.", show_alert=True)
+                try:
+                    await remover(cid, sym)
+                    await call.answer(f"❎ Liquidaciones desactivadas: {sym}")
+                except Exception as e:
+                    return await call.answer(f"Error: {e}", show_alert=True)
+            else:
+                adder = getattr(self, "_liq_subscribe", None)
+                if not adder:
+                    return await call.answer("No disponible.", show_alert=True)
+                try:
+                    await adder(cid, sym)
+                    await call.answer(f"✅ Liquidaciones activadas: {sym}")
+                except Exception as e:
+                    return await call.answer(f"Error: {e}", show_alert=True)
+            # Refrescar menú
+            with contextlib.suppress(Exception):
+                await _liq_menu(call)
+
+        @self.dp.callback_query(F.data == "LQ_LIST")
+        async def _liq_list(call: CallbackQuery):
+            cid = call.message.chat.id if call.message else call.from_user.id
+            getter = getattr(self, "_liq_list", None)
+            if not getter:
+                return await call.answer("No disponible.", show_alert=True)
+            try:
+                subs = await getter(cid)
+                if not subs:
+                    txt = "No tienes liquidaciones activas."
+                else:
+                    txt = "\n".join(["<b>Liquidaciones activas</b>:", ""] + [f"• {s}" for s in subs])
+                if call.message:
+                    await call.message.edit_text(txt, reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Atrás", callback_data="LQ_MENU")],
+                                         [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]))
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    await call.answer(f"Error: {e}", show_alert=True)
+
         @self.dp.callback_query(F.data == "ALP_HELP")
         async def _alerts_help(call: CallbackQuery):
             help_text = "\n".join([
@@ -816,10 +1285,10 @@ class TelegramNotifier:
                 "<b>Ejemplo (%):</b>\n",
                 "Creas una alerta de 0.8% en BTCUSDT cuando BTC está en 60,000:",
                 "• Primer aviso si sube a ≈ 60,480 (+0.8%) o baja a ≈ 59,520 (−0.8%).",
-                "• Tras avisarte a 60,480, el ancla pasa a 60,480 y el siguiente aviso será alrededor de 60,964 o 59,996, etc."
+                "• Tras avisarte a 60,480, el ancla pasa a 60,480 y el siguiente aviso será alrededor de 60,964 o 59,996, etc.",
                 "• Cada nuevo 0.8% desde el último aviso.",
                 "",
-                "<b>Alerta por precio (umbral absoluto)</b>",
+                "<b>Alerta por precio (precio)</b>",
                 "• Te avisará cuando el último precio cruce el nivel configurado (⬆️ o ⬇️).",
                 "• Cooldown = 5 minutos entre avisos.",
                 "• Re-avisará si luego vuelve a cruzar en el sentido contrario (respetando el cooldown).",
@@ -1209,7 +1678,34 @@ class TelegramNotifier:
                 logging.warning(f"[Telegram] Network error dando por fallido chat {chat_id}: {e}")
                 return
             except TelegramBadRequest as e:
-                logging.warning(f"[Telegram] BadRequest enviando a {chat_id}: {e}")
+                # Mejor diagnóstico y reintento sin formato HTML si es error de entidades
+                err = str(e)
+                # Log con vista previa del texto (truncado) y modo de parseo
+                try:
+                    pmode = kwargs.get("parse_mode") if isinstance(kwargs, dict) else None
+                except Exception:
+                    pmode = None
+                preview = (text or "")
+                preview = preview.replace("\n", "\\n")
+                if len(preview) > 240:
+                    preview = preview[:240] + "…"
+                logging.warning(
+                    f"[Telegram] BadRequest enviando a {chat_id} (parse_mode={pmode or 'HTML(default)'}): {err}. Preview='{preview}'")
+                low = err.lower()
+                if "can't parse entities" in low or "can\'t parse entities" in low or "parse entities" in low:
+                    # Reintentar una vez sin parse_mode (texto plano)
+                    try:
+                        retry_kwargs = dict(kwargs or {})
+                        retry_kwargs["parse_mode"] = None
+                        retry_kwargs.setdefault("disable_web_page_preview", True)
+                        await self._safe_send_once(chat_id, text, retry_kwargs)
+                        self._per_chat_last_send[chat_id] = time.monotonic()
+                        logging.warning(
+                            f"[Telegram] Reenvío sin formato exitoso a {chat_id} tras BadRequest de entidades")
+                        return
+                    except Exception as e2:
+                        logging.warning(f"[Telegram] Fallback sin formato falló para {chat_id}: {e2}")
+                        return
                 return
             except Exception:
                 logging.exception(f"[Telegram] Error inesperado enviando a {chat_id}")
@@ -1226,7 +1722,23 @@ class TelegramNotifier:
     async def _enqueue(self, chat_id: int, text: str, kwargs: Optional[Dict[str, Any]] = None):
         # Evitar bloqueo total si la cola está llena; hacer put con espera corta
         try:
-            await self._out_q.put((chat_id, text, kwargs or {"disable_web_page_preview": True}))
+            kw = dict(kwargs or {})
+            # Asegurar comportamiento consistente
+            if "disable_web_page_preview" not in kw:
+                kw["disable_web_page_preview"] = True
+            # Autodetección simple: si el texto parece contener operadores con '<' o '>' que no son HTML,
+            # forzar modo texto plano para evitar errores de parseo de entidades de Telegram.
+            if "parse_mode" not in kw:
+                t = str(text or "")
+                risky = False
+                if ("<" in t) or (">" in t):
+                    # Patrones típicos de comparaciones/operadores que rompen HTML
+                    if (" < " in t) or (" > " in t) or ("<=" in t) or (">=" in t) or t.strip().endswith(
+                            "<") or t.strip().startswith(">"):
+                        risky = True
+                if risky:
+                    kw["parse_mode"] = None
+            await self._out_q.put((chat_id, text, kw))
         except Exception:
             # fallback
             await self._out_q.put((chat_id, text, kwargs or {"disable_web_page_preview": True}))
@@ -1315,8 +1827,8 @@ class TelegramNotifier:
             return
         coalesce = self._is_coalescable(text)
         if coalesce:
-            # Filtrar por preferencia del usuario para mercado ON/OFF (default=True)
-            target_ids = [cid for cid in target_ids if bool(self.user_market_updates_enabled.get(cid, True))]
+            # Filtrar por preferencia del usuario para mercado ON/OFF (default=False)
+            target_ids = [cid for cid in target_ids if bool(self.user_market_updates_enabled.get(cid, False))]
         for cid in target_ids:
             if coalesce:
                 await self._send_coalesced(cid, text)
@@ -1367,14 +1879,74 @@ class TelegramNotifier:
 
     @staticmethod
     def fmt_signal(sig: dict) -> str:
-        """Formatea una señal de trading para Telegram (HTML)."""
-        return (
-            f"📣 <b>{sig.get('type', 'SIGNAL')}</b>\n"
+        """Formatea una señal de trading para Telegram (HTML).
+
+        Si sig incluye clave 'order', se agrega un bloque con detalles de la orden
+        (qty, price, leverage, margen) para evitar múltiples mensajes.
+        """
+        adx_trend = sig.get('adx_trend')
+        if adx_trend == '+':
+            adx_paren = ' ↗'
+        elif adx_trend == '-':
+            adx_paren = ' ↘'
+        elif adx_trend == '≈':
+            adx_paren = ' ➖'
+        else:
+            adx_paren = ''
+
+        lb_color = sig.get('lb_color')
+        lb_line = f"LB = {sig.get('lazybear')}" + (f" ({lb_color})" if lb_color else "")
+        # Régimen (dirección y confianza) si disponible
+        reg_dir = sig.get('regime_direction', 'UNKNOWN')
+        try:
+            rc_val = sig.get('regime_confidence')
+            reg_conf = f"{float(rc_val):.3f}" if rc_val is not None else "?"
+        except Exception:
+            reg_conf = "?"
+        signal = sig.get('type', 'SIGNAL')
+        base = (
+            f"📣 <b>{"BUY 🟢" if signal == "BUY" else "SELL 🔴"}</b>\n"
             f"• {sig.get('symbol')}  TF={sig.get('interval')}\n"
             f"• Precio: <b>{sig.get('price')}</b>\n\n"
-            f"ADX={sig.get('adx')}\nLB={sig.get('lazybear')}\n"
-            f"EMAf/EMAs: {sig.get('ema_fast')}/{sig.get('ema_slow')}"
+            f"🔍 <b>Auditoría</b>\n"
+            f"ADX = {sig.get('adx')}{adx_paren}\n{lb_line}\n"
+            f"EMAf = {sig.get('ema_fast')}\n"
+            f"EMAs = {sig.get('ema_slow')}\n"
+            f"Régimen = {reg_dir}\n(conf={reg_conf})"
         )
+        od = sig.get('order')
+        if isinstance(od, dict):
+            # Construir sección de ejecución
+            lines = [base, "\n⚙️ <b>Ejecución</b>"]
+            executed = od.get('executed')
+            action = od.get('action') or 'N/A'
+            side = od.get('side') or sig.get('type')
+            qty = od.get('qty')
+            price = od.get('price')
+            lev = od.get('leverage')
+            margin = od.get('margin')
+            reason = od.get('reason')
+            lines.append(f"• Estado: {'ENVIADA' if executed else 'NO ENVIADA'} ({action})")
+            if side:
+                lines.append(f"• Lado: {side}")
+            if qty is not None:
+                try:
+                    lines.append(f"• Cantidad: {float(qty):.8f}")
+                except Exception:
+                    lines.append(f"• Cantidad: {qty}")
+            if price is not None:
+                try:
+                    lines.append(f"• Precio orden: {float(price)}")
+                except Exception:
+                    lines.append(f"• Precio orden: {price}")
+            if lev is not None:
+                lines.append(f"• Leverage: x{lev}")
+            if margin is not None:
+                lines.append(f"• Margen: {str(margin).upper()}")
+            if (not executed) and reason:
+                lines.append(f"• Motivo: {reason}")
+            return "\n".join(lines)
+        return base
 
     @staticmethod
     def fmt_market_condition(cond: dict) -> str:
@@ -1399,10 +1971,62 @@ class TelegramNotifier:
             f"• Estado: <b>{state_line}</b>\n\n"
             f"• LazyBear: {lb_color}\n"
             f"• ADX: {cond.get('adx')} ({adx_trend})\n"
-            f"• EMAf/EMAs: {cond.get('ema_fast')}/{cond.get('ema_slow')}\n\n"
+            f"• EMAf: {cond.get('ema_fast')}\n"
+            f"• EMAs: {cond.get('ema_slow')}\n"
             f"• Diagnóstico: {desc}"
         )
         return base + f"\n\n{MARKET_CONDITION_DISCLAIMER_HTML}"
+
+    @staticmethod
+    def fmt_liquidation(ev: Dict[str, Any]) -> str:
+        """Formatea un evento de liquidación (Bybit v5 allLiquidation) a HTML profesional.
+
+        Soporta distintos alias de campos para resiliencia.
+        """
+
+        def _num(x):
+            try:
+                xf = float(x)
+                if xf >= 1:
+                    return f"{xf:,.2f}"
+                return (f"{xf:.6f}").rstrip("0").rstrip(".")
+            except Exception:
+                return str(x)
+
+        sym = ev.get("s") or "?"
+        side_raw = str(ev.get("S") or "").upper()
+        side_h = "LONGs 🟢" if side_raw == "BUY" else (
+            "SHORTs 🔴" if side_raw == "SELL" else (side_raw or ""))
+        try:
+            price = float(ev.get("p"))
+        except Exception:
+            price = None
+        try:
+            value = float(ev.get("v"))
+        except Exception:
+            value = None
+        usdt_value = (value * price) if (value is not None and price is not None) else None
+
+        # Solo notificar si el notional en USDT supera 1,000,000
+        try:
+            if usdt_value is None or float(usdt_value) <= 1_000_000:
+                return ""
+        except Exception:
+            # Si no podemos evaluar, ser conservadores y no enviar
+            return ""
+
+        lines = [
+            "💀<b>¡LIQUIDACIÓN!</b>💀\n",
+            f"• <b>{sym}</b>\n",
+            f"🩸 Víctimas: <b>{side_h}</b>",
+        ]
+        if value is not None:
+            lines.append(f"• Cantidad: <b>{_num(value)}</b> {sym.replace('USDT', '')}")
+        if price is not None:
+            lines.append(f"• Precio: <b>{_num(price)}</b>")
+        if usdt_value is not None:
+            lines.append(f"\n💸 Sangría total: <b>{_num(usdt_value)} USDT</b>")
+        return "\n".join(lines)
 
     @staticmethod
     def fmt_tp_sl(ev: dict) -> str:
@@ -1420,10 +2044,56 @@ class TelegramNotifier:
         meta = ev.get('meta') or {}
         interval = meta.get('interval') if isinstance(meta, dict) else None
         iv_s = f" TF={interval}" if interval else ""
-        return (
-            f"✅ <b>OPEN</b> — <b>{ev.get('symbol')}</b> ({ev.get('side')}){iv_s}\n"
-            f"• Entrada: <b>{ev.get('price')}</b>\n"
-        )
+        lines = [
+            f"✅ <b>OPEN</b> — <b>{ev.get('symbol')}</b> ({ev.get('side')}){iv_s}",
+            f"• Entrada: <b>{ev.get('price')}</b>",
+        ]
+        # Auditoría de indicadores en apertura (si están disponibles)
+        try:
+            lines.append("\n🔍 <b>Auditoría</b>")
+            # ADX con tendencia
+            adx = ev.get('adx')
+            if adx is not None:
+                trend = ev.get('adx_trend')
+                if trend == '+':
+                    paren = ' ↗'
+                elif trend == '-':
+                    paren = ' ↘'
+                elif trend == '≈':
+                    paren = ' ➖'
+                else:
+                    paren = ''
+                try:
+                    adx_s = f"{float(adx):.2f}"
+                except Exception:
+                    adx_s = str(adx)
+                lines.append(f"• ADX={adx_s}{paren}")
+            # LazyBear + color
+            lb = ev.get('lazybear')
+            if lb is not None:
+                try:
+                    lb_s = f"{float(lb):.4f}"
+                except Exception:
+                    lb_s = str(lb)
+                lb_color = ev.get('lb_color')
+                if lb_color:
+                    lines.append(f"• LB={lb_s} ({lb_color})")
+                else:
+                    lines.append(f"• LB={lb_s}")
+            # EMAs
+            emaf = ev.get('ema_fast')
+            emas = ev.get('ema_slow')
+            if (emaf is not None) or (emas is not None):
+                try:
+                    ef = f"{float(emaf):.2f}" if emaf is not None else '?'
+                    es = f"{float(emas):.2f}" if emas is not None else '?'
+                except Exception:
+                    ef = str(emaf)
+                    es = str(emas)
+                lines.append(f"• EMAf/EMAs: {ef}/{es}")
+        except Exception:
+            pass
+        return "\n".join(lines)
 
     @staticmethod
     def fmt_positions(positions: List[Any], indicators: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
@@ -1669,7 +2339,11 @@ class TelegramNotifier:
 
     @staticmethod
     def fmt_close(ev: dict) -> str:
-        """Formatea el cierre de una posición (HTML)."""
+        """Formatea el cierre de una posición (HTML).
+
+        Añade, si está disponible, un bloque de "Ejecución" similar al de apertura,
+        mostrando estado, lado, cantidad, precio de cierre/orden, apalancamiento y margen.
+        """
         meta = ev.get('meta') or {}
         interval = meta.get('interval') if isinstance(meta, dict) else None
         iv_s = f"\nTF={interval}" if interval else ""
@@ -1679,11 +2353,175 @@ class TelegramNotifier:
             "NEG": "❌",
             "EVEN": "➖",
         }.get(str(outcome).upper(), "ℹ️")
-        return (
-            f"{icon} <b>CLOSE</b> — <b>{ev.get('symbol')}</b> ({ev.get('side')}){iv_s}\n"
-            f"• Entrada: {ev.get('entry')}  →  Salida: <b>{ev.get('exit')}</b>\n"
-            f"• PnL: <b>{ev.get('pnl')}</b>  Resultado: <b>{outcome}</b>\n"
-        )
+
+        # Encabezado base con info principal
+        # Incluimos PnL bruto y, si está disponible, PnL neto y tarifas
+        fees_total = None
+        pnl_net = None
+        try:
+            v = ev.get('fees')
+            if v is None and isinstance(meta, dict):
+                v = meta.get('fees_total')
+            if v is not None:
+                fees_total = float(v)
+        except Exception:
+            fees_total = None
+        try:
+            pn = ev.get('pnl_net')
+            if pn is not None:
+                pnl_net = float(pn)
+        except Exception:
+            pnl_net = None
+
+        lines = [
+            f"{icon} <b>CLOSE</b> — <b>{ev.get('symbol')}</b> ({ev.get('side')}){iv_s}",
+            f"• Entrada: {ev.get('entry')}  →  Salida: <b>{ev.get('exit')}</b>",
+            f"• PnL (bruto): <b>{ev.get('pnl')}</b>  Resultado: <b>{outcome}</b>",
+        ]
+        if fees_total is not None:
+            lines.append(f"• Tarifas totales: <b>{fees_total:.6f} USDT</b>")
+        if pnl_net is not None:
+            lines.append(f"• PnL neto (después de tarifas): <b>{pnl_net:.6f} USDT</b>")
+
+        # Bloque de auditoría: flags de cierre y snapshot de indicadores
+        try:
+            side_ev = str(ev.get('side') or '').lower()
+            # Flags de cierre/condición según el lado de la posición
+            if side_ev == 'long':
+                cl = ev.get('close_long')
+                cs = ev.get('cond_short')
+                lines.append("\n🔍 <b>Auditoría</b>")
+                lines.append(f"• Flags: close_long={bool(cl)} · cond_short={bool(cs)}")
+            elif side_ev == 'short':
+                cs = ev.get('close_short')
+                cl = ev.get('cond_long')
+                lines.append("\n🔍 <b>Auditoría</b>")
+                lines.append(f"• Flags: close_short={bool(cs)} · cond_long={bool(cl)}")
+            # Indicadores si están disponibles
+            adx = ev.get('adx')
+            if adx is not None:
+                trend = ev.get('adx_trend')
+                if trend == '+':
+                    paren = ' ↗'
+                elif trend == '-':
+                    paren = ' ↘'
+                elif trend == '≈':
+                    paren = ' ➖'
+                else:
+                    paren = ''
+                try:
+                    adx_s = f"{float(adx):.2f}"
+                except Exception:
+                    adx_s = str(adx)
+                lines.append(f"• ADX={adx_s}{paren}")
+            lb = ev.get('lazybear')
+            if lb is not None:
+                try:
+                    lb_s = f"{float(lb):.4f}"
+                except Exception:
+                    lb_s = str(lb)
+                lb_color = ev.get('lb_color')
+                if lb_color:
+                    lines.append(f"• LB={lb_s} ({lb_color})")
+                else:
+                    lines.append(f"• LB={lb_s}")
+            emaf = ev.get('ema_fast')
+            emas = ev.get('ema_slow')
+            if (emaf is not None) or (emas is not None):
+                try:
+                    ef = f"{float(emaf):.2f}" if emaf is not None else '?'
+                    es = f"{float(emas):.2f}" if emas is not None else '?'
+                except Exception:
+                    ef = str(emaf)
+                    es = str(emas)
+                lines.append(f"• EMAf/EMAs: {ef}/{es}")
+            # Régimen (dirección y confianza) si disponible
+            try:
+                rdir = ev.get('regime_direction', 'UNKNOWN')
+                rconf_val = ev.get('regime_confidence')
+                rconf = f"{float(rconf_val):.3f}" if rconf_val is not None else "?"
+                lines.append(f"• Régimen: {rdir} (conf={rconf})")
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+        # Intentar obtener detalles de ejecución desde ev['order'] o equivalentes
+        od = None
+        try:
+            if isinstance(ev.get('order'), dict):
+                od = ev.get('order')
+            elif isinstance(ev.get('order_close'), dict):
+                od = ev.get('order_close')
+            elif isinstance(meta, dict) and isinstance(meta.get('order_close'), dict):
+                od = meta.get('order_close')
+        except Exception:
+            od = None
+
+        # Construir bloque de ejecución
+        exec_lines = ["\n⚙️ <b>Ejecución</b>"]
+        executed = None
+        action = 'CLOSE'
+        side = ev.get('side')
+        qty = None
+        price = None
+        lev = None
+        margin = None
+        reason = None
+
+        if isinstance(od, dict):
+            executed = od.get('executed')
+            action = od.get('action') or action
+            side = od.get('side') or side
+            qty = od.get('qty')
+            price = od.get('price')
+            lev = od.get('leverage')
+            margin = od.get('margin')
+            reason = od.get('reason')
+        else:
+            # Fallbacks desde el propio evento/meta
+            # No asumir ejecución real si no hay detalles de orden
+            executed = None
+            qty = (meta or {}).get('qty')
+            price = ev.get('exit')
+            lev = (meta or {}).get('leverage') or (meta or {}).get('lev')
+            margin = (meta or {}).get('margin') or (meta or {}).get('tradeMode')
+
+        # Estado
+        try:
+            exec_lines.append(f"• Estado: {'EJECUTADA' if executed else 'ENVIADA'} ({action})")
+        except Exception:
+            exec_lines.append(f"• Estado: ({action})")
+        # Lado
+        if side:
+            exec_lines.append(f"• Lado: {side}")
+        # Cantidad
+        if qty is not None:
+            try:
+                exec_lines.append(f"• Cantidad: {float(qty):.8f}")
+            except Exception:
+                exec_lines.append(f"• Cantidad: {qty}")
+        # Precio de cierre/orden
+        if price is not None:
+            try:
+                exec_lines.append(f"• Precio cierre: {float(price)}")
+            except Exception:
+                exec_lines.append(f"• Precio cierre: {price}")
+        # Leverage y margen
+        if lev is not None:
+            exec_lines.append(f"• Leverage: x{lev}")
+        if margin is not None:
+            try:
+                exec_lines.append(f"• Margen: {str(margin).upper()}")
+            except Exception:
+                exec_lines.append(f"• Margen: {margin}")
+        # Motivo si no se ejecutó
+        if (executed is False) and reason:
+            exec_lines.append(f"• Motivo: {reason}")
+
+        # Unir todo
+        lines.extend(exec_lines)
+        return "\n".join(lines)
 
 
 if __name__ == "__main__":

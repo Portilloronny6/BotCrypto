@@ -1,0 +1,776 @@
+import logging
+import contextlib
+from decimal import Decimal, ROUND_DOWN, ROUND_UP, getcontext
+
+from pybit.unified_trading import HTTP
+
+
+class BybitTrader:
+    """Wrapper mínimo sobre pybit HTTP (Unified Trading v5) para órdenes y utilidades.
+
+    - Permite category genérico ("spot" | "linear").
+    - place_limit_order para BUY/SELL (siempre LIMIT).
+    - get_wallet_overview para mostrar balance disponible/total en USDT.
+    - set_leverage (solo futuros lineales).
+    - set_isolated (solo futuros lineales, mejor esfuerzo).
+    - get_position (solo lineal): obtiene lado/tamaño/margen de la posición.
+    - place_reduce_only_order (solo lineal): para cerrar/reducir posiciones.
+    - switch_margin_mode (isolated|cross) y set_cross helper.
+    - cancel_all_orders(symbol): cancela todas las órdenes abiertas del símbolo.
+    - place_reduce_only_market: cierre inmediato de posición con orden de mercado.
+    """
+
+    def __init__(self, api_key: str, api_secret: str, testnet: bool = False, category: str = "linear"):
+        self.category = category
+        # El cliente HTTP de pybit es síncrono
+        self._http = HTTP(api_key=api_key, api_secret=api_secret, testnet=testnet)
+        self._log = logging.getLogger("BybitTrader")
+        # Configurar precisión decimal razonable
+        getcontext().prec = 28
+        # Cache de instrumentos por (category, symbol)
+        self._instrument_cache: dict[tuple[str, str], dict] = {}
+        # Registro simple de última orden activa por símbolo
+        self._active_orders: dict[str, dict] = {}
+        # Cache local de apalancamiento por símbolo (por instancia/usuario)
+        self._lev_cache: dict[str, int] = {}
+        # Flag para evitar reintentos de cambio de margen si la cuenta es UNIFIED (ErrCode 100028)
+        self._margin_switch_supported: bool = True
+        self._margin_switch_forbidden_logged: bool = False
+
+    def set_category(self, category: str):
+        category = str(category or "spot").lower()
+        if category not in ("spot", "linear"):
+            raise ValueError("category inválida: use 'spot' o 'linear'")
+        self.category = category
+
+    def _normalize_tif(self, time_in_force: str | None) -> str:
+        allowed = {
+            "GTC": "GTC",
+            "IOC": "IOC",
+            "FOK": "FOK",
+            "POSTONLY": "PostOnly",
+        }
+        key = str(time_in_force or "GTC").upper()
+        return allowed.get(key, "GTC")
+
+    def _get_instrument_info(self, symbol: str) -> dict:
+        sym = str(symbol or "").upper()
+        key = (str(self.category).lower(), sym)
+        if key in self._instrument_cache:
+            return self._instrument_cache[key]
+        resp = self._http.get_instruments_info(category=self.category, symbol=sym)
+        result = (resp or {}).get("result") or {}
+        items = result.get("list") or []
+        if not items:
+            raise ValueError(f"No instruments-info for {sym} ({self.category})")
+        inst = items[0] or {}
+        self._instrument_cache[key] = inst
+        return inst
+
+    @staticmethod
+    def _floor_to_step(value: float | str | Decimal, step: float | str | Decimal) -> Decimal:
+        try:
+            d = Decimal(str(value))
+            s = Decimal(str(step))
+            if s == 0:
+                return d
+            return (d / s).to_integral_value(rounding=ROUND_DOWN) * s
+        except Exception:
+            # fallback sin ajuste
+            return Decimal(str(value))
+
+    @staticmethod
+    def _ceil_to_step(value: float | str | Decimal, step: float | str | Decimal) -> Decimal:
+        try:
+            d = Decimal(str(value))
+            s = Decimal(str(step))
+            if s == 0:
+                return d
+            return (d / s).to_integral_value(rounding=ROUND_UP) * s
+        except Exception:
+            # fallback sin ajuste
+            return Decimal(str(value))
+
+    @staticmethod
+    def _quantize_to_step(value: Decimal | float | str, step: float | str | Decimal, rounding=ROUND_DOWN) -> Decimal:
+        """Fija el número al mismo número de decimales que `step` (por ejemplo, tickSize),
+        manteniendo un múltiplo válido. Devuelve Decimal (con ceros de relleno si aplica)."""
+        try:
+            d = value if isinstance(value, Decimal) else Decimal(str(value))
+            s = Decimal(str(step))
+            if s == 0:
+                return d
+            return d.quantize(s, rounding=rounding)
+        except Exception:
+            return Decimal(str(value))
+
+    def _adjust_qty_price(self, symbol: str, qty: float, price: float) -> tuple[str, str]:
+        inst = self._get_instrument_info(symbol)
+        lot = inst.get("lotSizeFilter", {}) or {}
+        pricef = inst.get("priceFilter", {}) or {}
+        # Leer pasos y mínimos (con fallbacks correctos para SPOT)
+        qty_step = (
+                lot.get("qtyStep")
+                or lot.get("stepSize")
+                or lot.get("basePrecision")  # SPOT
+                or "0"
+        )
+        min_qty = lot.get("minOrderQty") or lot.get("minQty") or "0"
+        max_qty = lot.get("maxOrderQty") or lot.get("maxQty")
+        tick = pricef.get("tickSize") or "0"
+        min_price = pricef.get("minPrice") or "0"
+        max_price = pricef.get("maxPrice")
+
+        adj_qty = self._floor_to_step(qty, qty_step if qty_step not in (None, "", "0") else 0)
+        adj_price = self._floor_to_step(price, tick if tick not in (None, "", "0") else 0)
+
+        # Enforzar mínimos de qty
+        try:
+            min_qty_d = Decimal(str(min_qty or 0))
+        except Exception:
+            min_qty_d = Decimal("0")
+        if min_qty_d > 0 and adj_qty < min_qty_d:
+            raise ValueError(f"qty {format(adj_qty, 'f')} < minOrderQty {min_qty}")
+
+        # price: si está por debajo del mínimo, ajustar al mínimo permitido
+        try:
+            min_price_d = Decimal(str(min_price or 0))
+            if min_price_d > 0 and adj_price < min_price_d:
+                adj_price = min_price_d
+        except Exception:
+            pass
+
+        # Enforzar máximos (si existen)
+        try:
+            if max_qty is not None:
+                max_qty_d = Decimal(str(max_qty))
+                if adj_qty > max_qty_d:
+                    adj_qty = self._floor_to_step(max_qty_d, qty_step or 0)
+        except Exception:
+            pass
+        try:
+            if max_price is not None:
+                max_price_d = Decimal(str(max_price))
+                if adj_price > max_price_d:
+                    adj_price = self._floor_to_step(max_price_d, tick or 0)
+        except Exception:
+            pass
+
+        # Mínimo nocional (SPOT: minOrderAmt; LINEAR: minNotionalValue)
+        min_amt = lot.get("minOrderAmt") or lot.get("minNotionalValue")
+        if min_amt:
+            try:
+                min_amt_d = Decimal(str(min_amt))
+                notional = adj_qty * adj_price
+                if notional < min_amt_d:
+                    # Comportamiento consistente con qty mínima: lanzamos error
+                    raise ValueError(
+                        f"notional {format(notional, 'f')} < mínimo {min_amt}. "
+                        f"qty_step={qty_step}, tick={tick}"
+                    )
+            except Exception:
+                pass
+
+        # Forzar representación con la máxima cantidad de decimales permitida
+        q_out = adj_qty
+        p_out = adj_price
+        if qty_step not in (None, "", "0"):
+            q_out = self._quantize_to_step(adj_qty, qty_step, ROUND_DOWN)
+        if tick not in (None, "", "0"):
+            p_out = self._quantize_to_step(adj_price, tick, ROUND_DOWN)
+
+        return (format(q_out, 'f'), format(p_out, 'f'))
+
+    @staticmethod
+    def _count_decimals(value: str | float | Decimal) -> int:
+        try:
+            d = Decimal(str(value))
+            exp = d.as_tuple().exponent
+            return int(-exp) if exp < 0 else 0
+        except Exception:
+            return 0
+
+    def get_symbol_filters(self, symbol: str) -> dict:
+        """Devuelve filtros crudos del símbolo (lotSizeFilter y priceFilter)."""
+        inst = self._get_instrument_info(symbol)
+        return {
+            "symbol": str(symbol or "").upper(),
+            "category": self.category,
+            "lotSizeFilter": inst.get("lotSizeFilter", {}) or {},
+            "priceFilter": inst.get("priceFilter", {}) or {},
+        }
+
+    def get_symbol_precisions(self, symbol: str) -> dict:
+        """Calcula decimales máximos permitidos a partir de qtyStep/basePrecision y tickSize/priceScale.
+
+        Retorna: {qtyStep, qty_decimals, tickSize, price_decimals}
+        """
+        inst = self._get_instrument_info(symbol)
+        lot = (inst.get("lotSizeFilter") or {})
+        pricef = (inst.get("priceFilter") or {})
+        qty_step = lot.get("qtyStep") or lot.get("stepSize") or lot.get("basePrecision") or "0"
+        tick = pricef.get("tickSize") or "0"
+        if tick in (None, "", "0"):
+            # Fallback a priceScale si está disponible (frecuente en LINEAR)
+            ps = inst.get("priceScale")
+            try:
+                ps_i = int(str(ps))
+                if ps_i > 0:
+                    tick = format(Decimal(1).scaleb(-ps_i), 'f')
+            except Exception:
+                pass
+        return {
+            "symbol": str(symbol or "").upper(),
+            "category": self.category,
+            "qtyStep": qty_step,
+            "qty_decimals": self._count_decimals(qty_step),
+            "tickSize": tick,
+            "price_decimals": self._count_decimals(tick),
+        }
+
+    def place_limit_order(self, symbol: str, side: str, qty: float, price: float, time_in_force: str = "GTC") -> dict:
+        """Crea una orden LIMIT con validación previa de stepSize/tickSize.
+
+        Args:
+            symbol: p.ej. "BTCUSDT"
+            side: "BUY" o "SELL"
+            qty: cantidad (contratos/coin) acorde al símbolo
+            price: precio límite
+            time_in_force: política de tiempo (GTC/IOC/FOK/PostOnly). Por defecto GTC.
+        Returns:
+            Respuesta cruda del API de Bybit (dict)
+        Raises:
+            ValueError si qty/price inválidos o por debajo de mínimos.
+        """
+        side = side.upper()
+        if side not in ("BUY", "SELL"):
+            raise ValueError("side debe ser BUY o SELL")
+        if qty is None or qty <= 0:
+            raise ValueError("qty debe ser > 0")
+        if price is None or price <= 0:
+            raise ValueError("price debe ser > 0")
+
+        tif = self._normalize_tif(time_in_force)
+        q_adj, p_adj = self._adjust_qty_price(symbol, qty, price)
+        if str(q_adj) != str(qty) or str(p_adj) != str(price):
+            self._log.info(
+                "Ajuste por filtros de instrumento %s: qty %s->%s, price %s->%s",
+                symbol, qty, q_adj, price, p_adj,
+            )
+
+        self._log.info("Placing LIMIT order %s %s qty=%s @ %s (cat=%s)", symbol, side, q_adj, p_adj, self.category)
+        req = {
+            "category": self.category,
+            "symbol": symbol.upper(),
+            "side": "Buy" if side == "BUY" else "Sell",
+            "orderType": "Limit",
+            "qty": str(q_adj),
+            "price": str(p_adj),
+            "timeInForce": tif,
+        }
+        resp = self._http.place_order(**req)
+        self._log.debug("Bybit place_order resp: %s", resp)
+        # Validación básica de retCode y registro de orden activa
+        try:
+            rc = resp.get("retCode")
+            if rc in (0, "0"):
+                result = (resp or {}).get("result") or {}
+                order_id = result.get("orderId") or result.get("order_id")
+                link_id = result.get("orderLinkId") or result.get("order_link_id")
+                if order_id or link_id:
+                    self._active_orders[symbol.upper()] = {
+                        "symbol": symbol.upper(),
+                        "category": self.category,
+                        "side": side,
+                        "qty": str(q_adj),
+                        "price": str(p_adj),
+                        "orderId": order_id,
+                        "orderLinkId": link_id,
+                    }
+            else:
+                self._log.warning("Bybit retCode=%s retMsg=%s", rc, resp.get("retMsg"))
+        except Exception:
+            pass
+        return resp
+
+    def get_active_order(self, symbol: str) -> dict | None:
+        """Devuelve la última orden activa registrada para el símbolo (si existe)."""
+        try:
+            return self._active_orders.get(str(symbol or "").upper())
+        except Exception:
+            return None
+
+    def cancel_active_order(self, symbol: str) -> dict:
+        """Cancela la última orden activa registrada para el símbolo (best-effort).
+
+        Usa orderId u orderLinkId guardados. Si cancela con éxito, limpia el registro.
+        """
+        sym = str(symbol or "").upper()
+        current = self._active_orders.get(sym)
+        if not current:
+            return {"skipped": True, "reason": "no_active_order"}
+        req = {
+            "category": current.get("category") or self.category,
+            "symbol": sym,
+        }
+        if current.get("orderId"):
+            req["orderId"] = current["orderId"]
+        elif current.get("orderLinkId"):
+            req["orderLinkId"] = current["orderLinkId"]
+        else:
+            return {"skipped": True, "reason": "missing_ids"}
+        try:
+            resp = self._http.cancel_order(**req)
+            rc = (resp or {}).get("retCode")
+            if rc in (0, "0"):
+                # Limpia registro local
+                self._active_orders.pop(sym, None)
+            else:
+                self._log.warning("cancel_active_order retCode=%s retMsg=%s", rc, (resp or {}).get("retMsg"))
+            return resp
+        except Exception as e:
+            self._log.warning("cancel_active_order error: %s", e)
+            return {"error": str(e)}
+
+    def has_open_position(self, symbol: str) -> bool:
+        """Devuelve True si existe posición abierta para el símbolo (solo linear)."""
+        try:
+            if str(self.category).lower() != "linear":
+                return False
+            sym = str(symbol or "").upper()
+            resp = self._http.get_positions(category="linear", symbol=sym)
+            result = (resp or {}).get("result") or {}
+            items = result.get("list") or []
+            for it in items or []:
+                size_str = it.get("size") or it.get("positionQty") or it.get("qty")
+                try:
+                    if size_str is None:
+                        continue
+                    if float(size_str) > 0:
+                        return True
+                except Exception:
+                    continue
+            return False
+        except Exception as e:
+            self._log.warning("has_open_position error: %s", e)
+            return False
+
+    def get_position(self, symbol: str) -> dict | None:
+        """Devuelve información básica de la posición lineal actual para el símbolo.
+
+        Retorna dict con claves: {side: "BUY"|"SELL", size: float, avgPrice: float,
+        leverage: int|None, tradeMode: int|None} o None si no hay posición.
+        """
+        try:
+            if str(self.category).lower() != "linear":
+                return None
+            sym = str(symbol or "").upper()
+            resp = self._http.get_positions(category="linear", symbol=sym)
+            result = (resp or {}).get("result") or {}
+            items = result.get("list") or []
+            for it in items or []:
+                size_str = it.get("size") or it.get("positionQty") or it.get("qty")
+                try:
+                    sz = float(size_str or 0)
+                except Exception:
+                    sz = 0.0
+                if sz and sz > 0:
+                    side_raw = (it.get("side") or it.get("positionSide") or "").strip()
+                    side = "BUY" if str(side_raw).lower().startswith("buy") or str(side_raw).lower().startswith(
+                        "long") else "SELL"
+                    avg = 0.0
+                    with contextlib.suppress(Exception):
+                        avg = float(it.get("avgPrice") or it.get("entryPrice") or it.get("avgEntryPrice") or 0)
+                    lev = None
+                    with contextlib.suppress(Exception):
+                        lev = int(float(it.get("leverage") or 0)) or None
+                    tmode = None
+                    with contextlib.suppress(Exception):
+                        tmode = int(it.get("tradeMode")) if it.get("tradeMode") is not None else None
+                    return {"symbol": sym, "side": side, "size": sz, "avgPrice": avg, "leverage": lev,
+                            "tradeMode": tmode}
+            return None
+        except Exception as e:
+            self._log.warning("get_position error: %s", e)
+            return None
+
+    def place_reduce_only_order(self, symbol: str, side: str, qty: float, price: float,
+                                time_in_force: str = "GTC") -> dict:
+        """Crea una orden LIMIT reduce-only para cerrar/reducir posición (solo linear)."""
+        if str(self.category).lower() != "linear":
+            raise ValueError("reduceOnly solo aplica a category=linear")
+        side = side.upper()
+        if side not in ("BUY", "SELL"):
+            raise ValueError("side debe ser BUY o SELL")
+        if qty is None or qty <= 0:
+            raise ValueError("qty debe ser > 0")
+        if price is None or price <= 0:
+            raise ValueError("price debe ser > 0")
+        tif = self._normalize_tif(time_in_force)
+        q_adj, p_adj = self._adjust_qty_price(symbol, qty, price)
+        self._log.info("Placing REDUCE-ONLY %s %s qty=%s @ %s", symbol, side, q_adj, p_adj)
+        req = {
+            "category": "linear",
+            "symbol": symbol.upper(),
+            "side": "Buy" if side == "BUY" else "Sell",
+            "orderType": "Limit",
+            "qty": str(q_adj),
+            "price": str(p_adj),
+            "timeInForce": tif,
+            "reduceOnly": True,
+        }
+        resp = self._http.place_order(**req)
+        self._log.debug("Bybit reduceOnly place_order resp: %s", resp)
+        return resp
+
+    def has_pending_order(self, symbol: str) -> bool:
+        """Devuelve True si hay órdenes abiertas/pendientes para el símbolo.
+
+        Consulta el API (v5 get_open_orders). Si no hay órdenes, limpia la caché local.
+        """
+        try:
+            sym = str(symbol or "").upper()
+            # Consulta remota autoritativa
+            resp = self._http.get_open_orders(category=self.category, symbol=sym)
+            result = (resp or {}).get("result") or {}
+            items = result.get("list") or []
+            has_any = bool(items)
+            if not has_any:
+                # Si no hay órdenes abiertas, limpiar caché local si quedara rastro
+                self._active_orders.pop(sym, None)
+            return has_any
+        except Exception as e:
+            self._log.warning("has_pending_order error: %s", e)
+            # En caso de error, usar caché como última referencia (best-effort)
+            return str(symbol or "").upper() in self._active_orders
+
+    def set_leverage(self, symbol: str, leverage: int) -> dict:
+        """Configura apalancamiento para futuros lineales. Ignorado si category!=linear."""
+        if str(self.category).lower() != "linear":
+            return {"skipped": True, "reason": "not linear"}
+        sym = str(symbol or "").upper()
+        lev = int(leverage)
+        lev = max(1, min(125, lev))
+        # Cache local: si ya tenemos el mismo valor, evitar llamada remota
+        try:
+            if self._lev_cache.get(sym) == lev:
+                return {"skipped": True, "reason": "leverage_cached"}
+        except Exception:
+            pass
+        req = {
+            "category": "linear",
+            "symbol": sym,
+            "buyLeverage": str(lev),
+            "sellLeverage": str(lev),
+        }
+        try:
+            resp = self._http.set_leverage(**req)
+            self._log.debug("set_leverage resp: %s", resp)
+            # Actualizar cache si éxito
+            try:
+                rc = (resp or {}).get("retCode")
+                if rc in (0, "0"):
+                    self._lev_cache[sym] = lev
+            except Exception:
+                pass
+            return resp
+        except Exception as e:
+            msg = str(e)
+            low = msg.lower()
+            if "110043" in msg or "not modified" in low or "leverage not modified" in low:
+                # Bybit 110043: leverage not modified -> tratar como no-op y actualizar caché
+                try:
+                    self._lev_cache[sym] = lev
+                except Exception:
+                    pass
+                self._log.info("set_leverage: ya estaba establecido (no-op): %s", msg)
+                return {"ok": True, "note": "leverage_not_modified", "message": msg}
+            self._log.warning("set_leverage error: %s", msg)
+            return {"error": msg}
+
+    def set_isolated(self, symbol: str, leverage: int | None = None) -> dict:
+        """Intenta forzar modo AISLADO en futuros lineales (mejor esfuerzo)."""
+        if str(self.category).lower() != "linear":
+            return {"skipped": True, "reason": "not linear"}
+        # Si ya sabemos que el cambio está prohibido en cuenta unificada, evitar llamadas
+        if not getattr(self, "_margin_switch_supported", True):
+            return {"skipped": True, "reason": "margin_switch_forbidden_unified"}
+        lev = None
+        if leverage is not None:
+            try:
+                lev = max(1, min(125, int(leverage)))
+            except Exception:
+                lev = None
+        # Algunos clientes pybit llaman distinto este endpoint, probamos varias opciones.
+        req = {
+            "category": "linear",
+            "symbol": symbol.upper(),
+            "tradeMode": 1,  # 1 = Isolated (Bybit v5)
+        }
+        if lev is not None:
+            req["buyLeverage"] = str(lev)
+            req["sellLeverage"] = str(lev)
+        # Intento 1
+        try:
+            resp = self._http.switch_margin_mode(**req)
+            self._log.debug("switch_margin_mode resp: %s", resp)
+            # Si la API devuelve retCode distinto de 0, evaluar si es un no-op benigno
+            try:
+                rc = (resp or {}).get("retCode")
+                if rc not in (None, 0):
+                    rmsg = str((resp or {}).get("retMsg", ""))
+                    low_msg = rmsg.lower()
+                    if rc in (100028, "100028") or "unified account" in low_msg:
+                        # Prohibido en cuenta unificada: desactivar futuros intentos y no spamear
+                        self._margin_switch_supported = False
+                        if not getattr(self, "_margin_switch_forbidden_logged", False):
+                            self._log.info(
+                                "Cuenta UNIFIED: Bybit prohíbe cambiar modo de margen (retCode 100028). Se omitirán futuros intentos.")
+                            self._margin_switch_forbidden_logged = True
+                        return {"ok": True, "note": "unified_forbidden", "resp": resp}
+                    if "not modified" in low_msg or "already" in low_msg:
+                        self._log.info("switch_margin_mode: ya estaba en aislado/no-op: %s", rmsg)
+                        return {"ok": True, "note": "margin_mode_not_modified", "resp": resp}
+                    # En otros códigos, informar pero sin elevar a warning por ser best-effort
+                    self._log.info("switch_margin_mode retCode=%s: %s", rc, rmsg)
+            except Exception:
+                pass
+            return resp
+        except Exception as e:
+            msg = str(e)
+            low = msg.lower()
+            if "100028" in low or "unified account" in low:
+                # Prohibido en cuenta unificada: desactivar futuros intentos y no spamear
+                self._margin_switch_supported = False
+                if not getattr(self, "_margin_switch_forbidden_logged", False):
+                    self._log.info(
+                        "Cuenta UNIFIED: Bybit prohíbe cambiar modo de margen (retCode 100028). Se omitirán futuros intentos.")
+                    self._margin_switch_forbidden_logged = True
+                return {"ok": True, "note": "unified_forbidden", "message": msg}
+            if (
+                    "already" in low and "isolat" in low) or "not modified" in low or "not available" in low or "not supported" in low:
+                self._log.info("No-op al forzar modo aislado: %s", msg)
+                return {"ok": True, "note": "unable_or_already_isolated", "message": msg}
+            self._log.info("No se pudo forzar modo aislado: %s", msg)
+            return {"warning": "unable_to_set_isolated", "error": msg}
+
+    def switch_margin_mode(self, symbol: str, mode: str, leverage: int | None = None) -> dict:
+        """Cambia el modo de margen para el símbolo (isolated|cross) en lineal.
+        Best-effort: acepta leverage para reenviar buy/sell leverage en el mismo llamado.
+        """
+        if str(self.category).lower() != "linear":
+            return {"skipped": True, "reason": "not linear"}
+        # Evitar intentar si ya sabemos que está prohibido en UNIFIED
+        if not getattr(self, "_margin_switch_supported", True):
+            return {"skipped": True, "reason": "margin_switch_forbidden_unified"}
+        m = str(mode or "isolated").strip().lower()
+        trade_mode = 1 if m == "isolated" else 0
+        lev = None
+        if leverage is not None:
+            try:
+                lev = max(1, min(125, int(leverage)))
+            except Exception:
+                lev = None
+        req = {
+            "category": "linear",
+            "symbol": symbol.upper(),
+            "tradeMode": trade_mode,
+        }
+        if lev is not None:
+            req["buyLeverage"] = str(lev)
+            req["sellLeverage"] = str(lev)
+        try:
+            resp = self._http.switch_margin_mode(**req)
+            self._log.debug("switch_margin_mode(%s) resp: %s", m, resp)
+            try:
+                rc = (resp or {}).get("retCode")
+                if rc not in (None, 0):
+                    rmsg = str((resp or {}).get("retMsg", ""))
+                    low_msg = rmsg.lower()
+                    if rc in (100028, "100028") or "unified account" in low_msg:
+                        self._margin_switch_supported = False
+                        if not getattr(self, "_margin_switch_forbidden_logged", False):
+                            self._log.info(
+                                "Cuenta UNIFIED: Bybit prohíbe cambiar modo de margen (retCode 100028). Se omitirán futuros intentos.")
+                            self._margin_switch_forbidden_logged = True
+                        return {"ok": True, "note": "unified_forbidden", "resp": resp}
+                    if "not modified" in low_msg or "already" in low_msg:
+                        return {"ok": True, "note": "margin_mode_not_modified", "resp": resp}
+                    self._log.info("switch_margin_mode retCode=%s: %s", rc, rmsg)
+            except Exception:
+                pass
+            return resp
+        except Exception as e:
+            msg = str(e)
+            low = msg.lower()
+            if "100028" in low or "unified account" in low:
+                self._margin_switch_supported = False
+                if not getattr(self, "_margin_switch_forbidden_logged", False):
+                    self._log.info(
+                        "Cuenta UNIFIED: Bybit prohíbe cambiar modo de margen (retCode 100028). Se omitirán futuros intentos.")
+                    self._margin_switch_forbidden_logged = True
+                return {"ok": True, "note": "unified_forbidden", "message": msg}
+            if ("already" in low and ("isolat" in low or "cross" in low)) or "not modified" in low:
+                return {"ok": True, "note": "margin_mode_noop", "message": msg}
+            # Dejar como info para no spamear warnings
+            self._log.info("switch_margin_mode error: %s", msg)
+            return {"warning": "unable_to_switch_margin_mode", "error": msg}
+
+    def set_cross(self, symbol: str, leverage: int | None = None) -> dict:
+        """Convenience: cambia a CROSS (tradeMode=0)."""
+        return self.switch_margin_mode(symbol, "cross", leverage)
+
+    def cancel_all_orders(self, symbol: str) -> dict:
+        """Cancela todas las órdenes abiertas para el símbolo en la categoría actual.
+        Retorna resumen con cantidad cancelada y últimas respuestas.
+        """
+        sym = str(symbol or "").upper()
+        try:
+            resp = self._http.get_open_orders(category=self.category, symbol=sym)
+            result = (resp or {}).get("result") or {}
+            items = result.get("list") or []
+        except Exception as e:
+            self._log.warning("cancel_all_orders: get_open_orders error: %s", e)
+            items = []
+        cancelled = 0
+        last = None
+        for it in items or []:
+            req = {"category": self.category, "symbol": sym}
+            oid = it.get("orderId") or it.get("order_id")
+            olid = it.get("orderLinkId") or it.get("order_link_id")
+            if oid:
+                req["orderId"] = oid
+            elif olid:
+                req["orderLinkId"] = olid
+            else:
+                continue
+            try:
+                r = self._http.cancel_order(**req)
+                last = r
+                rc = (r or {}).get("retCode")
+                if rc in (0, "0"):
+                    cancelled += 1
+            except Exception as e:
+                self._log.info("cancel_all_orders: error cancelando orden %s/%s: %s", oid, olid, e)
+                continue
+        # limpiar caché local si no quedan
+        if cancelled > 0:
+            with contextlib.suppress(Exception):
+                self._active_orders.pop(sym, None)
+        return {"symbol": sym, "cancelled": cancelled, "last": last}
+
+    def place_reduce_only_market(self, symbol: str, side: str, qty: float) -> dict:
+        """Cierra/reduce posición con orden MARKET reduceOnly (solo linear)."""
+        if str(self.category).lower() != "linear":
+            raise ValueError("reduceOnly solo aplica a category=linear")
+        side = str(side or "").upper()
+        if side not in ("BUY", "SELL"):
+            raise ValueError("side debe ser BUY o SELL")
+        if qty is None or qty <= 0:
+            raise ValueError("qty debe ser > 0")
+        # Ajustar qty al stepSize (sin precio para market)
+        inst = self._get_instrument_info(symbol)
+        lot = inst.get("lotSizeFilter", {}) or {}
+        qty_step = lot.get("qtyStep") or lot.get("stepSize") or "0"
+        q_adj = self._floor_to_step(qty, qty_step if qty_step not in (None, "", "0") else 0)
+        req = {
+            "category": "linear",
+            "symbol": symbol.upper(),
+            "side": "Buy" if side == "BUY" else "Sell",
+            "orderType": "Market",
+            "qty": format(q_adj, 'f'),
+            "reduceOnly": True,
+        }
+        self._log.info("Placing REDUCE-ONLY MARKET %s %s qty=%s", symbol, side, req["qty"])
+        resp = self._http.place_order(**req)
+        self._log.debug("reduceOnly MARKET place_order resp: %s", resp)
+        return resp
+
+    def get_wallet_overview(self) -> dict:
+        """Obtiene resumen simple de balance en USDT.
+
+        Retorna: {accountType, total, available}
+        - En cuentas unificadas (futuros lineales) intenta UNIFIED.
+        - En spot intenta SPOT. Hace fallbacks si es necesario.
+        """
+        # Orden de intento según categoría
+        prefs = ["UNIFIED", "CONTRACT"] if str(self.category).lower() == "linear" else ["SPOT", "UNIFIED"]
+        last_err = None
+        for acc in prefs:
+            try:
+                resp = self._http.get_wallet_balance(accountType=acc)
+                # Formato esperado v5: result:list[balance]
+                result = (resp or {}).get("result") or {}
+                list_items = result.get("list") or []
+                if not list_items:
+                    continue
+                item = list_items[0] or {}
+                total = None
+                available = None
+                # Campos posibles
+                # totalEquity (unified), totalAvailableBalance, availableBalance, walletBalance
+                for key in ("totalEquity", "walletBalance", "totalWalletBalance"):
+                    v = item.get(key)
+                    if v is not None:
+                        try:
+                            total = float(v)
+                            break
+                        except Exception:
+                            pass
+                for key in ("totalAvailableBalance", "availableBalance"):
+                    v = item.get(key)
+                    if v is not None:
+                        try:
+                            available = float(v)
+                            break
+                        except Exception:
+                            pass
+                if total is None and available is None:
+                    continue
+                return {"accountType": acc, "total": float(total or 0.0), "available": float(available or 0.0)}
+            except Exception as e:
+                last_err = str(e)
+                continue
+        self._log.warning("get_wallet_overview fallback, last_err=%s", last_err)
+        return {"accountType": str(prefs[0]), "total": 0.0, "available": 0.0}
+
+    def close_all_positions_market(self, symbol: str) -> dict:
+        """Cierra todas las piernas abiertas (hedge o one-way) con órdenes MARKET reduceOnly.
+
+        Retorna un resumen: {
+          symbol, closed: int, legs: [ {src_side, qty, close_side, resp}|{src_side, qty, close_side, error} ]
+        }
+        """
+        if str(self.category).lower() != "linear":
+            return {"skipped": True, "reason": "not linear", "symbol": str(symbol or "").upper()}
+        sym = str(symbol or "").upper()
+        legs: list[dict] = []
+        closed = 0
+        try:
+            resp = self._http.get_positions(category="linear", symbol=sym)
+            result = (resp or {}).get("result") or {}
+            items = result.get("list") or []
+        except Exception as e:
+            self._log.warning("close_all_positions_market: get_positions error: %s", e)
+            items = []
+        # Recorre todas las posibles piernas (long/short)
+        for it in items or []:
+            size_str = it.get("size") or it.get("positionQty") or it.get("qty")
+            try:
+                sz = float(size_str or 0)
+            except Exception:
+                sz = 0.0
+            if not sz or sz <= 0:
+                continue
+            side_raw = (it.get("side") or it.get("positionSide") or "").strip()
+            side = "BUY" if str(side_raw).lower().startswith("buy") or str(side_raw).lower().startswith(
+                "long") else "SELL"
+            close_side = "SELL" if side == "BUY" else "BUY"
+            try:
+                r = self.place_reduce_only_market(sym, close_side, sz)
+                legs.append({"src_side": side, "qty": sz, "close_side": close_side, "resp": r})
+                closed += 1
+            except Exception as e:
+                legs.append({"src_side": side, "qty": sz, "close_side": close_side, "error": str(e)})
+                self._log.info("close_all_positions_market: error cerrando %s %s: %s", sym, side, e)
+        return {"symbol": sym, "closed": closed, "legs": legs}

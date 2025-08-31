@@ -18,6 +18,15 @@ INTERVAL_MAP = {
 }
 
 
+def _norm_margin_mode(val: str) -> str:
+    s = str(val or "").strip().lower()
+    if s in ("isolated", "aislado", "aislada", "isolate"):
+        return "isolated"
+    if s in ("cross", "cruzado", "cruzada", "margen", "margin"):
+        return "cross"
+    return "isolated"
+
+
 @dataclass
 class Config:
     """Parámetros de ejecución del bot.
@@ -36,6 +45,15 @@ class Config:
         ws_ping_timeout: Timeout de ping para WS.
         bybit_ping_heartbeat: Heartbeat deseado para Bybit (referencial).
         trade_direction: Modo de operación ("BUY", "SELL" o "BOTH").
+        execute_orders: Si ejecutar órdenes reales en Bybit (0/1).
+        bybit_api_key/bybit_api_secret: Credenciales para endpoints privados.
+        bybit_testnet: Si usar el entorno de pruebas (0/1).
+        order_qty: Cantidad fija (contracts/coin) por orden (si > 0).
+        order_usd: Tamaño en USD por orden (si > 0, se convierte a qty con el precio actual).
+        order_pct: Porcentaje del capital total a usar por operación (0-1). Por defecto 0.01 (1%).
+        futures_leverage: Apalancamiento por defecto para futuros lineales (5/10/20). Por defecto 10.
+        fee_rate_spot: Comisión total estimada por lado en SPOT (taker), p. ej. 0.001 = 0.1%.
+        fee_rate_linear: Comisión total estimada por lado en FUTURES lineal (taker), p. ej. 0.0006 = 0.06%.
     """
 
     market: str = os.getenv("MARKET", "spot")  # spot|linear|inverse
@@ -43,7 +61,7 @@ class Config:
         "BTCUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
         "ETHUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
         "BNBUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
-        "THETAUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
+        "ADAUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
         "SOLUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
         "XRPUSDT": ["1m", "15m", "1h", "4h", "1d", "1w", "1M"],
     })
@@ -63,6 +81,23 @@ class Config:
     warmup_enabled: bool = os.getenv("WARMUP_ENABLED", "1") == "1"
     warmup_limit: int = int(os.getenv("WARMUP_LIMIT", 200))
     trade_direction: str = os.getenv("TRADE_DIRECTION", "BUY").upper()
+
+    # Ejecución real
+    execute_orders: bool = os.getenv("EXECUTE_ORDERS", "0") == "1"
+    bybit_api_key: str = os.getenv("BYBIT_API_KEY", "")
+    bybit_api_secret: str = os.getenv("BYBIT_API_SECRET", "")
+    bybit_testnet: bool = os.getenv("BYBIT_TESTNET", "0") == "1"
+    order_qty: float = float(os.getenv("ORDER_QTY", 0))
+    order_usd: float = float(os.getenv("ORDER_USD", 0))
+    # Nuevo: porcentaje del capital a usar por operación (0-1)
+    order_pct: float = float(os.getenv("ORDER_PCT", 0.01))
+    # Nuevo: apalancamiento por defecto para futuros lineales
+    futures_leverage: int = int(os.getenv("FUTURES_LEVERAGE", 10))
+    # Modo de margen para futuros lineales: "isolated" | "cross"
+    futures_margin_mode: str = _norm_margin_mode(os.getenv("FUTURES_MARGIN_MODE", "isolated"))
+    # Tasas estimadas de comisión (taker) para cálculo de PnL neto
+    fee_rate_spot: float = float(os.getenv("FEE_RATE_SPOT", 0.001))
+    fee_rate_linear: float = float(os.getenv("FEE_RATE_LINEAR", 0.0006))
 
 # Avisos y disclaimers comunes
 # Para mensajes HTML (Telegram)

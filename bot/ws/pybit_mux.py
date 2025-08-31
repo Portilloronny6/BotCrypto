@@ -110,21 +110,35 @@ class PybitWSMux:
                     if callable(fn):
                         fn(symbol=sym, interval=interval, callback=self._on_message)
                         return
+            # Attempt known liquidation stream method names for Bybit v5
+            if topic.startswith("allLiquidation."):
+                sym = topic.split(".", 1)[1]
+                # Use only the valid Bybit v5 method: all_liquidation_stream (camelCase variant does not exist)
+                fn = getattr(ws, "all_liquidation_stream", None)
+                if callable(fn):
+                    fn(symbol=sym, callback=self._on_message)
+                    return
         except Exception:
             # fall through to generic subscribe attempts
             pass
-        # Generic subscribe fallbacks
+        # Generic subscribe fallbacks: try multiple signatures across pybit versions
         tried_err: Optional[Exception] = None
-        for kwargs in (
-            {"topic": topic, "callback": self._on_message},
-            {"topic": [topic], "callback": self._on_message},
-            {"topics": [topic], "callback": self._on_message},
-        ):
+        sub = getattr(ws, "subscribe", None)
+        if not callable(sub):
+            return
+        calls = [
+            lambda: sub(topic=topic, callback=self._on_message),
+            lambda: sub(topic=[topic], callback=self._on_message),
+            lambda: sub(self._on_message, topic),
+            lambda: sub(self._on_message, [topic]),
+        ]
+        for call in calls:
             try:
-                getattr(ws, "subscribe")(**kwargs)  # type: ignore[misc]
+                call()
                 return
-            except Exception as e:  # collect and try next
+            except Exception as e:
                 tried_err = e
+                continue
         if tried_err:
             raise tried_err
 
@@ -132,14 +146,19 @@ class PybitWSMux:
         ws = self._ws
         if ws is None:
             return
-        # Generic unsubscribe fallbacks
-        for kwargs in (
-            {"topic": topic},
-            {"topic": [topic]},
-            {"topics": [topic]},
-        ):
+        # Generic unsubscribe fallbacks across pybit versions
+        unsub = getattr(ws, "unsubscribe", None)
+        if not callable(unsub):
+            return
+        calls = [
+            lambda: unsub(topic=topic),
+            lambda: unsub(topic=[topic]),
+            lambda: unsub(topic),
+            lambda: unsub([topic]),
+        ]
+        for call in calls:
             try:
-                getattr(ws, "unsubscribe")(**kwargs)  # type: ignore[misc]
+                call()
                 return
             except Exception:
                 continue

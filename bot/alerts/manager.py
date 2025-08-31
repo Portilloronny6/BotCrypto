@@ -38,7 +38,7 @@ class AlertManager:
     ):
         # Limitar a los símbolos soportados explícitamente
         base_allowed = set(s.upper() for s in (allowed_symbols or []))
-        supported = {"BTCUSDT", "ETHUSDT", "BNBUSDT", "THETAUSDT"}
+        supported = {"BTCUSDT", "ETHUSDT", "BNBUSDT", "ADAUSDT", "SOLUSDT", "XRPUSDT"}
         self.allowed = base_allowed & supported if base_allowed else supported
 
         self._send_to_chat = send_to_chat
@@ -204,7 +204,7 @@ class AlertManager:
             targets = downs
         label = "Nueva ancla" if r.repeat else "Ancla"
         text = (
-            f"🔔 Alerta <b>{r.symbol}</b> — Movimiento {pct_txt}% a la {direction}\n\n"
+            f"🔔 <b>{r.symbol}</b> — {pct_txt}% a la {direction}\n\n"
             f"Precio: <b>{_fmt(price)}</b>\n"
             f"{label}: <b>{_fmt(new_anchor)}</b>"
         )

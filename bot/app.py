@@ -11,13 +11,17 @@ import asyncio
 import os
 import contextlib
 import logging
+import time
 from typing import Dict, Tuple, Any, List
 
+from bot.alerts.manager import AlertManager
+from bot.alerts.liquidations import LiquidationManager
 from bot.config import Config, INTERVAL_MAP
 from bot.notify.console import ConsoleNotifier
 from bot.notify.telegram import TelegramNotifier
 from bot.positions.manager import PositionManager
-from bot.rest.bybit_rest import fetch_ohlcv, fetch_last_price
+from bot.rest.bybit_rest import fetch_ohlcv, fetch_last_price, fetch_instrument_info
+from bot.rest.bybit_trader import BybitTrader
 from bot.strategy.realtime import StrategyRT
 from bot.utils.logging import setup_logging
 from bot.ws.kline_worker import KlineWorker
@@ -56,6 +60,8 @@ class App:
         # Gestores de posiciones por usuario (chat_id)
         self.pm_by_user: Dict[int, PositionManager] = {}
         self.kline_queues: Dict[Tuple[str, str], asyncio.Queue] = {}
+        # Cache de instrumentos para validación de tamaños mínimos
+        self._instr_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
         # Estructuras para workers y estrategias
         self.kline_workers: Dict[Tuple[str, str], KlineWorker] = {}
         self.kline_worker_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
@@ -69,6 +75,31 @@ class App:
         self.symbol_refs: Dict[str, int] = {}
         # Últimos precios en vivo por símbolo (desde TickerWorker)
         self.last_prices: Dict[str, float] = {}
+        # Trader de Bybit si ejecución está habilitada
+        self.trader = None
+        try:
+            if self.cfg.execute_orders and self.cfg.bybit_api_key and self.cfg.bybit_api_secret and str(
+                    self.cfg.market).lower() in {"spot", "linear"}:
+                self.trader = BybitTrader(
+                    api_key=self.cfg.bybit_api_key,
+                    api_secret=self.cfg.bybit_api_secret,
+                    testnet=self.cfg.bybit_testnet,
+                    category=str(self.cfg.market).lower(),
+                )
+                # Pre-cargar balance (bloqueante al inicio, aceptable en arranque)
+                try:
+                    wb = self.trader.get_wallet_overview()
+                    self._wallet_cache = wb
+                except Exception:
+                    self._wallet_cache = None
+                log.info("BybitTrader inicializado (market=%s, testnet=%s)", self.cfg.market, self.cfg.bybit_testnet)
+            else:
+                self._wallet_cache = None
+                if self.cfg.execute_orders:
+                    log.warning(
+                        "Ejecución habilitada pero faltan credenciales o market inválido; no se creará BybitTrader.")
+        except Exception:
+            logging.exception("No se pudo inicializar BybitTrader")
 
         # Notifier
         if self.cfg.telegram_token:
@@ -78,11 +109,22 @@ class App:
                 get_stats=self._get_stats_for_chat,
                 get_indicators=self.get_indicators_snapshot,
             )
+            # Inyectar callbacks de configuración avanzada
+            try:
+                self.notifier.get_wallet_overview = self.tg_get_wallet_overview
+                self.notifier.set_market_and_leverage = self.tg_set_market_and_leverage
+                self.notifier.set_order_pct = self.tg_set_order_pct
+                self.notifier.get_current_settings = self.tg_get_current_settings
+                # Nuevo: toggle de ejecución real
+                self.notifier.set_execute_orders = self.tg_set_execute_orders
+                # Nuevo: cambiar modo de margen (isolated|cross)
+                self.notifier.set_margin_mode = self.tg_set_margin_mode
+            except Exception:
+                pass
             self._use_on_demand = True
             # Inicializar gestor de alertas (símbolo-only, bajo demanda)
             self.alerts = None
             try:
-                from bot.alerts.manager import AlertManager
                 if hasattr(self.notifier, 'send_to_chat'):
                     allowed = list(self.cfg.symbols_by_tf.keys())
                     self.alerts = AlertManager(
@@ -195,121 +237,660 @@ class App:
                 else:
                     await self.notifier.send_text(text)
 
-    async def _consume_kline(self, sym: str, tf: str, q: asyncio.Queue):
-        """Consume cierres de vela de la cola y alimenta la estrategia.
-
-        Recibe OHLC real desde KlineWorker con formato ESTRICTO de 7 elementos:
-        (symbol, interval_code, open, high, low, close, close_time). No se admite
-        ningún otro formato.
-
-        Args:
-            sym: Símbolo.
-            tf: Timeframe (por ejemplo, "1m").
-            q: Cola asincrónica de donde leer las velas cerradas.
-        """
-        strat = self.strategies[(sym, tf)]
-        while True:
-            item = await q.get()
-            # Formato soportado (estricto):
-            # - (symbol, interval_code, open, high, low, close, close_time)
-            if isinstance(item, (list, tuple)) and len(item) == 7:
-                _, _, o, h, l, c, t = item
-            else:
-                log.warning("[KLINE] Item inválido (se requieren 7 elementos) en cola %s %s: %r", sym, tf, item)
-                q.task_done()
-                continue
-
+    # ===== Telegram callbacks (configuración avanzada) =====
+    async def tg_get_wallet_overview(self) -> Dict[str, Any]:
+        if getattr(self, 'trader', None):
             try:
-                o = float(o)
-                h = float(h)
-                l = float(l)
-                c = float(c)
+                wb = await asyncio.to_thread(self.trader.get_wallet_overview)
+                self._wallet_cache = wb
+                return wb
+            except Exception:
+                pass
+        return {"accountType": "N/A", "total": 0.0, "available": 0.0}
+
+    async def tg_set_market_and_leverage(self, market: str, leverage: int | None) -> Tuple[str, int]:
+        m = str(market or self.cfg.market).lower()
+        if m not in {"spot", "linear"}:
+            m = "spot"
+        self.cfg.market = m
+        # Asegurar trader
+        if not getattr(self, 'trader', None):
+            if self.cfg.execute_orders and self.cfg.bybit_api_key and self.cfg.bybit_api_secret:
+                try:
+                    self.trader = BybitTrader(
+                        api_key=self.cfg.bybit_api_key,
+                        api_secret=self.cfg.bybit_api_secret,
+                        testnet=self.cfg.bybit_testnet,
+                        category=m,
+                    )
+                except Exception:
+                    logging.exception("No se pudo inicializar BybitTrader al cambiar de mercado")
+        # Cambiar categoría si hay trader
+        if getattr(self, 'trader', None):
+            with contextlib.suppress(Exception):
+                self.trader.set_category(m)
+        # Establecer leverage preferido
+        if leverage is not None:
+            try:
+                self.cfg.futures_leverage = int(leverage)
+            except Exception:
+                pass
+            # Aplicar a todos los símbolos si estamos en Futuros y hay trader y ejecución
+            if str(self.cfg.market).lower() == "linear" and self.cfg.execute_orders:
+                # Asegurar trader
+                if not getattr(self, 'trader', None):
+                    if self.cfg.bybit_api_key and self.cfg.bybit_api_secret:
+                        try:
+                            self.trader = BybitTrader(
+                                api_key=self.cfg.bybit_api_key,
+                                api_secret=self.cfg.bybit_api_secret,
+                                testnet=self.cfg.bybit_testnet,
+                                category="linear",
+                            )
+                        except Exception:
+                            logging.exception("No se pudo inicializar BybitTrader para establecer leverage")
+                # Aplicar Best-effort por cada símbolo configurado
+                if getattr(self, 'trader', None):
+                    symbols = list((self.cfg.symbols_by_tf or {}).keys())
+                    for sym in symbols:
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(self.trader.set_leverage, sym, int(getattr(self.cfg, 'futures_leverage', 10)))
+
+        # Refrescar balance cache
+        with contextlib.suppress(Exception):
+            wb = await asyncio.to_thread(self.trader.get_wallet_overview)
+            self._wallet_cache = wb
+        return self.cfg.market, int(getattr(self.cfg, 'futures_leverage', 10))
+
+    async def tg_set_margin_mode(self, mode: str) -> str:
+        """Actualiza el modo de margen preferido y lo aplica en Bybit para todos los símbolos configurados.
+        - mode: "isolated" | "cross"
+        """
+        m = str(mode or getattr(self.cfg, 'futures_margin_mode', 'isolated')).lower().strip()
+        if m not in {"isolated", "cross"}:
+            m = "isolated"
+        self.cfg.futures_margin_mode = m
+        # Solo aplica si hay ejecución y mercado lineal
+        if not self.cfg.execute_orders or str(self.cfg.market).lower() != "linear":
+            return m
+        # Asegurar trader
+        if not getattr(self, 'trader', None):
+            if self.cfg.bybit_api_key and self.cfg.bybit_api_secret:
+                try:
+                    self.trader = BybitTrader(
+                        api_key=self.cfg.bybit_api_key,
+                        api_secret=self.cfg.bybit_api_secret,
+                        testnet=self.cfg.bybit_testnet,
+                        category=str(self.cfg.market).lower(),
+                    )
+                except Exception:
+                    logging.exception("No se pudo inicializar BybitTrader para cambiar modo de margen")
+                    return m
+        # Aplicar a todos los símbolos conocidos (keys del config)
+        symbols = list((self.cfg.symbols_by_tf or {}).keys())
+        for sym in symbols:
+            try:
+                res = await asyncio.to_thread(self.trader.switch_margin_mode, sym, m,
+                                              int(getattr(self.cfg, 'futures_leverage', 10)))
+                # Si la cuenta es UNIFIED y Bybit prohíbe el cambio, no seguir iterando
+                if isinstance(res, dict) and (res.get("note") == "unified_forbidden" or res.get(
+                        "reason") == "margin_switch_forbidden_unified"):
+                    break
+            except Exception:
+                logging.info("switch_margin_mode fallo para %s (best-effort)", sym)
+                continue
+        return m
+
+    async def tg_set_order_pct(self, pct: float) -> float:
+        try:
+            v = float(pct)
+        except Exception:
+            v = getattr(self.cfg, 'order_pct', 0.01)
+        # clamp 0.001 - 1.0
+        v = max(0.001, min(1.0, v))
+        self.cfg.order_pct = v
+        return v
+
+    async def tg_set_execute_orders(self, enabled: bool) -> bool:
+        """Activa/Desactiva ejecución real de órdenes y prepara el trader si es necesario."""
+        try:
+            self.cfg.execute_orders = bool(enabled)
+            if self.cfg.execute_orders:
+                # Asegurar instancia de trader
+                if not getattr(self, 'trader', None):
+                    if self.cfg.bybit_api_key and self.cfg.bybit_api_secret and str(self.cfg.market).lower() in {"spot",
+                                                                                                                 "linear"}:
+                        try:
+                            self.trader = BybitTrader(
+                                api_key=self.cfg.bybit_api_key,
+                                api_secret=self.cfg.bybit_api_secret,
+                                testnet=self.cfg.bybit_testnet,
+                                category=str(self.cfg.market).lower(),
+                            )
+                            # Refrescar balance cache (best-effort)
+                            with contextlib.suppress(Exception):
+                                wb = await asyncio.to_thread(self.trader.get_wallet_overview)
+                                self._wallet_cache = wb
+                        except Exception:
+                            logging.exception("No se pudo inicializar BybitTrader al habilitar ejecución")
+                    else:
+                        logging.warning(
+                            "Ejecución habilitada pero faltan credenciales o market inválido; no se creará BybitTrader.")
+                else:
+                    # ajustar categoría si cambió
+                    with contextlib.suppress(Exception):
+                        self.trader.set_category(str(self.cfg.market).lower())
+            return bool(self.cfg.execute_orders)
+        except Exception:
+            logging.exception("tg_set_execute_orders error")
+            return bool(getattr(self.cfg, 'execute_orders', False))
+
+    async def tg_get_current_settings(self) -> Dict[str, Any]:
+        return {
+            "market": str(self.cfg.market).lower(),
+            "order_pct": float(getattr(self.cfg, 'order_pct', 0.01)),
+            "futures_leverage": int(getattr(self.cfg, 'futures_leverage', 10)),
+            "futures_margin_mode": str(getattr(self.cfg, 'futures_margin_mode', 'isolated')).lower(),
+            "execute_orders": bool(getattr(self.cfg, 'execute_orders', False)),
+        }
+
+    def _compute_order_qty(self, symbol: str, price_hint: float | None) -> float:
+        """Calcula la cantidad a ordenar en función de la config (ORDER_QTY/ORDER_USD/ORDER_PCT)."""
+        try:
+            # Prioridad 1: cantidad fija
+            if self.cfg.order_qty and self.cfg.order_qty > 0:
+                return float(self.cfg.order_qty)
+            price = float(price_hint or 0) or float(self.last_prices.get(symbol.upper()) or 0)
+            if price <= 0:
+                return 0.0
+            # Prioridad 2: USD fijo
+            usd = float(self.cfg.order_usd or 0)
+            if usd > 0:
+                return max(0.0, usd / price)
+            # Prioridad 3: Porcentaje del capital total
+            pct = float(getattr(self.cfg, 'order_pct', 0.0) or 0.0)
+            if pct > 0:
+                total_usd = 0.0
+                try:
+                    total_usd = float((getattr(self, '_wallet_cache', None) or {}).get('total', 0.0))
+                except Exception:
+                    total_usd = 0.0
+                if total_usd > 0:
+                    notional = max(0.0, pct * total_usd)
+                    if notional > 0:
+                        return max(0.0, notional / price)
+        except Exception:
+            pass
+        return 0.0
+
+    async def _place_bybit_order(self, symbol: str, side: str, qty: float, price: float):
+        """Coloca una orden considerando cierres y lock por símbolo.
+
+        Devuelve un dict con detalles de la acción realizada o None si no se ejecutó.
+        """
+        if not getattr(self, 'trader', None):
+            return None
+        try:
+            market = str(self.cfg.market).lower()
+            stype = str(side).upper()
+            details = {
+                "symbol": symbol.upper(),
+                "side": stype,
+                "qty": float(qty),
+                "price": float(price),
+                "category": market,
+                "action": None,
+                "executed": False,
+            }
+
+            # Init/leer lock por símbolo
+            self._x_lock = getattr(self, '_x_lock', {})
+            sym_u = symbol.upper()
+
+            # Si hay lock, solo CLOSE puede proceder
+            if stype != "CLOSE" and self._x_lock.get(sym_u):
+                details["reason"] = "locked_wait_close"
+                return details
+
+            # CLOSE: cancelar pendientes y cerrar MARKET reduce-only (todas las piernas), luego liberar lock
+            if stype == "CLOSE" and market == "linear":
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self.trader.cancel_all_orders, symbol)
+                details["action"] = "CLOSE"
+                summary = None
+                with contextlib.suppress(Exception):
+                    summary = await asyncio.to_thread(self.trader.close_all_positions_market, symbol)
+                if isinstance(summary, dict):
+                    details["close_summary"] = summary
+                    closed = int(summary.get("closed", 0))
+                    if closed > 0:
+                        details["executed"] = True
+                    else:
+                        details["executed"] = False
+                        details["reason"] = summary.get("reason") or "no_position"
+                else:
+                    details["executed"] = False
+                    details["reason"] = "close_failed"
+                # liberar lock tras close (éxito o sin posición)
+                try:
+                    self._x_lock.pop(sym_u, None)
+                except Exception:
+                    pass
+                return details
+
+            # Si se pidió CLOSE pero el market no es linear, no hacer nada
+            if stype == "CLOSE" and market != "linear":
+                details["action"] = "CLOSE"
+                details["executed"] = False
+                details["reason"] = "close_not_supported_for_market"
+                return details
+
+            # Apertura normal: NO leer posición, NO setear leverage/margen, NO consultar pendientes
+            try:
+                resp = await asyncio.to_thread(self.trader.place_limit_order, symbol, stype, qty, float(price))
+                details["action"] = "OPEN"
+                details["executed"] = True
+                details["resp"] = resp
+                if market == "linear":
+                    details["leverage"] = int(getattr(self.cfg, 'futures_leverage', 10))
+                    details["margin"] = str(getattr(self.cfg, 'futures_margin_mode', 'isolated'))
+                # Activar lock
+                self._x_lock[sym_u] = {"state": "pending_or_open", "since": int(time.time())}
+            except Exception:
+                logging.exception("Fallo al ejecutar orden LIMIT %s %s qty=%s @%s", symbol, side, qty, price)
+                details["action"] = details.get("action") or "OPEN"
+                details["executed"] = False
+            return details
+        except Exception:
+            logging.exception("_place_bybit_order error")
+            return None
+
+    async def _validate_and_place(self, sym: str, sig: dict):
+        """Valida mínimos y ejecuta la orden (apertura o cierre). Devuelve detalles dict o None."""
+        try:
+            stype = str(sig.get('type', '')).upper()
+            price = float(sig.get('price') or 0)
+            if stype != "CLOSE" and price <= 0:
+                logging.warning("No se ejecuta orden: precio inválido para %s (sig=%s)", sym, sig)
+                return {"executed": False, "reason": "invalid_price", "symbol": sym.upper()}
+
+            # Init lock perezoso
+            self._x_lock = getattr(self, '_x_lock', {})
+            sym_u = sym.upper()
+
+            # Si es CLOSE: pasar directo sin validar mínimos (se cerrará 100% por MARKET reduce-only)
+            if stype == "CLOSE":
+                return await self._place_bybit_order(sym, "CLOSE", 0.0, price)
+
+            # Si hay lock y no es CLOSE: ignorar sin tocar Bybit
+            if self._x_lock.get(sym_u):
+                return {"executed": False, "reason": "locked_wait_close", "symbol": sym_u}
+
+            # Calcular qty y validar mínimos solo si no hay lock
+            qty = self._compute_order_qty(sym, price_hint=price)
+            if qty <= 0:
+                logging.warning(
+                    "No se ejecuta orden: qty calculada inválida (<=0). Ajuste ORDER_QTY/ORDER_USD/ORDER_PCT.")
+                return {"executed": False, "reason": "invalid_qty", "symbol": sym_u}
+            category = str(self.cfg.market).lower()
+            # Cache key por (cat,sym)
+            key = (category, sym_u)
+            info = self._instr_cache.get(key)
+            if info is None:
+                with contextlib.suppress(Exception):
+                    info = await fetch_instrument_info(category, sym)
+                    if info:
+                        self._instr_cache[key] = info
+            # Validación de mínimos
+            min_qty = None
+            min_notional = None
+            try:
+                lsf = (info or {}).get('lotSizeFilter') or {}
+                # Bybit devuelve strings
+                if 'minOrderQty' in lsf:
+                    min_qty = float(lsf.get('minOrderQty'))
+                if 'minOrderAmt' in lsf:  # spot
+                    min_notional = float(lsf.get('minOrderAmt'))
+                elif 'minOrderValue' in lsf:  # futures
+                    min_notional = float(lsf.get('minOrderValue'))
+            except Exception:
+                pass
+            notional = float(qty) * float(price)
+            insufficient = False
+            reasons = []
+            if min_qty is not None and qty < min_qty:
+                insufficient = True
+                reasons.append(f"cantidad {qty:.8f} < mínimo {min_qty}")
+            if min_notional is not None and notional < min_notional:
+                insufficient = True
+                reasons.append(f"notional {notional:.4f} USDT < mínimo {min_notional} USDT")
+            if insufficient:
+                msg = (
+                        f"⛔️ No se ejecuta orden para {sym}: tamaño insuficiente.\n"
+                        f"Revisa la Configuración y aumenta el % mínimo por operación.\n"
+                        + ("Detalles: " + "; ".join(reasons) if reasons else "")
+                )
+                if hasattr(self.notifier, 'send_text'):
+                    await self.notifier.send_text(msg)
+                else:
+                    logging.warning(msg)
+                return {"executed": False, "reason": "size_insufficient", "symbol": sym_u, "details": reasons}
+            # Ejecutar
+            return await self._place_bybit_order(sym, stype, qty, price)
+        except Exception:
+            logging.exception("_validate_and_place error")
+            return None
+
+    def _maybe_execute_signal(self, sym: str, sig: dict):
+        """Evalúa el modo y agenda la ejecución de la señal si corresponde."""
+        try:
+            if not (self.cfg.execute_orders and getattr(self, 'trader', None)):
+                return
+            stype = str(sig.get('type', '')).upper()
+            # Respetar el modo global: en modos one-way, convertir opuesto a CLOSE
+            mode = str(self.cfg.trade_direction or 'BUY').upper()
+            if mode in ('BUY', 'SELL') and stype != mode:
+                sig_close = {
+                    "symbol": sym,
+                    "interval": sig.get("interval"),
+                    "type": "CLOSE",
+                    "price": sig.get("price"),
+                    "closed_at": sig.get("closed_at"),
+                }
+                asyncio.create_task(self._validate_and_place(sym, sig_close))
+                return
+            # Validar y ejecutar en tarea
+            asyncio.create_task(self._validate_and_place(sym, sig))
+        except Exception:
+            logging.exception("_maybe_execute_signal error")
+
+    def _parse_kline_item(self, item, sym: str, tf: str):
+        if isinstance(item, (list, tuple)) and len(item) == 7:
+            try:
+                _, _, o, h, l, c, t = item
+                o = float(o);
+                h = float(h);
+                l = float(l);
+                c = float(c);
                 t = int(t)
+                return o, h, l, c, t
             except Exception as e:
                 log.warning("[KLINE] No se pudo castear OHLC para %s %s: %r (err=%s)", sym, tf, item, e)
-                q.task_done()
+                return None
+        log.warning("[KLINE] Item inválido (se requieren 7 elementos) en cola %s %s: %r", sym, tf, item)
+        return None
+
+    def _resolve_subscribers(self, sym: str, tf: str):
+        subs_map = getattr(self.notifier, 'subscriptions', {})
+        if isinstance(subs_map, dict):
+            try:
+                return [cid for cid, s in subs_map.items() if (sym, tf) in s]
+            except Exception:
+                return []
+        return []
+
+    def _build_order_msg(self, od: dict) -> dict:
+        if not isinstance(od, dict):
+            return {}
+        msg = {
+            "executed": bool(od.get("executed")),
+            "action": od.get("action"),
+            "side": od.get("side"),
+            "qty": od.get("qty"),
+            "price": od.get("price"),
+            "category": od.get("category"),
+        }
+        if od.get("leverage") is not None:
+            msg["leverage"] = od.get("leverage")
+        if od.get("margin") is not None:
+            msg["margin"] = od.get("margin")
+        if od.get("reason") is not None and not msg["executed"]:
+            msg["reason"] = od.get("reason")
+        return msg
+
+    def _need_position_check(self, sig: dict | None, mode: str, market: str, strat) -> bool:
+        if market != "linear" or mode != "BOTH":
+            return False
+        if sig is not None:
+            return True
+        try:
+            return bool(getattr(strat, "close_long", False) or getattr(strat, "close_short", False))
+        except Exception:
+            return False
+
+    async def _execute_signal(self, sym: str, tf: str, sig: dict, price: float, t: int,
+                              mode: str, market: str, pos_info: dict | None):
+        stype = str(sig.get('type', '')).upper()
+        # Modo one-way: usar la señal opuesta como CLOSE inmediato
+        if mode in ('BUY', 'SELL') and stype != mode:
+            to_send = {
+                "symbol": sym, "interval": sig.get("interval"), "type": "CLOSE",
+                "price": float(price), "closed_at": int(t),
+            }
+            await self._validate_and_place(sym, to_send)
+            return sig
+
+        # BOTH + linear: cerrar opuesta y abrir inmediata
+        if market == 'linear' and mode == 'BOTH' and stype in ('BUY', 'SELL'):
+            cur_side = None
+            try:
+                cur_side = (pos_info or {}).get('side')
+            except Exception:
+                cur_side = None
+            if pos_info and cur_side and cur_side != stype:
+                await self._validate_and_place(
+                    sym, {"symbol": sym, "interval": sig.get("interval"),
+                          "type": "CLOSE", "price": float(price), "closed_at": int(t)}
+                )
+                order_details = await self._validate_and_place(sym, sig)
+                if isinstance(order_details, dict) and order_details.get("reason") != "locked_wait_close":
+                    sig["order"] = self._build_order_msg(order_details)
+                return sig
+
+        # Otros mercados o misma dirección
+        order_details = await self._validate_and_place(sym, sig)
+        if isinstance(order_details, dict) and order_details.get("reason") != "locked_wait_close":
+            sig["order"] = self._build_order_msg(order_details)
+        return sig
+
+    async def _handle_no_signal_close(self, sym: str, tf: str, price: float, t: int,
+                                      mode: str, market: str, strat, pos_info: dict | None):
+        if mode != 'BOTH' or market != 'linear':
+            return
+        cur_side = None
+        try:
+            cur_side = (pos_info or {}).get('side')
+        except Exception:
+            cur_side = None
+        if cur_side == 'BUY' and bool(getattr(strat, 'close_long', False)):
+            await self._validate_and_place(sym, {"symbol": sym, "interval": tf, "type": "CLOSE",
+                                                 "price": float(price), "closed_at": int(t)})
+        elif cur_side == 'SELL' and bool(getattr(strat, 'close_short', False)):
+            await self._validate_and_place(sym, {"symbol": sym, "interval": tf, "type": "CLOSE",
+                                                 "price": float(price), "closed_at": int(t)})
+
+    async def _notify_signal_to_users(self, sym: str, tf: str, sig: dict, target_ids: list, strat):
+        # Enriquecer con lb_color si existe
+        try:
+            cond_last = getattr(strat, 'last_condition', None)
+            if isinstance(cond_last, dict) and cond_last.get('lb_color') is not None:
+                sig.setdefault('lb_color', cond_last.get('lb_color'))
+        except Exception:
+            pass
+        msg_sig = self.notifier.fmt_signal(sig) if hasattr(self.notifier, 'fmt_signal') else str(sig)
+        tasks = []
+        for cid in list(target_ids):
+            try:
+                user_mode = str(getattr(self.notifier, 'user_modes', {}).get(cid, 'BUY')).upper()
+            except Exception:
+                user_mode = 'BUY'
+            stype = str(sig.get('type')).upper()
+            if user_mode in ('BUY', 'SELL') and stype != user_mode:
                 continue
-
-            ohlc = {"open": o, "high": h, "low": l, "close": c, "closed_at": t}
-            sig = strat.on_candle_close(ohlc)
-
-            # Determinar suscriptores del par/TF
-            subs_map = getattr(self.notifier, 'subscriptions', {})
-            target_ids = []
-            if isinstance(subs_map, dict):
-                try:
-                    for _cid, s in subs_map.items():
-                        if (sym, tf) in s:
-                            target_ids.append(_cid)
-                except Exception:
-                    target_ids = []
-
-            # Apertura por usuario según modo y si no tiene posición abierta
-            if sig and target_ids:
-                msg_sig = self.notifier.fmt_signal(sig) if hasattr(self.notifier, 'fmt_signal') else str(sig)
-                for cid in list(target_ids):
-                    # Modo por usuario: default BUY
-                    try:
-                        user_mode = str(getattr(self.notifier, 'user_modes', {}).get(cid, 'BUY')).upper()
-                    except Exception:
-                        user_mode = 'BUY'
-                    stype = str(sig.get('type')).upper()
-                    if user_mode in ('BUY', 'SELL') and stype != user_mode:
-                        continue
-                    # PM por usuario
-                    pmu = self.pm_by_user.setdefault(cid, PositionManager())
-                    if not pmu.has_open(sym, tf):
-                        # Enviar señal al usuario
-                        if hasattr(self.notifier, 'send_to_chat'):
-                            await self.notifier.send_to_chat(cid, msg_sig)
-                        else:
-                            await self.notifier.send_text(msg_sig)
-                        # Auto-apertura de posición SIN TP/SL si está habilitado
-                        if self.cfg.auto_open_positions:
-                            price = float(sig.get('price'))
-                            side = 'long' if stype == 'BUY' else 'short'
-                            p = pmu.add(symbol=sym, side=side, tp=None, sl=None,
-                                        meta={"interval": tf, "entry": price, "entry_at": t})
-
-            # Cierre por usuario: revisar todas las PM por usuario para este par/TF
-            if getattr(self, 'pm_by_user', None):
-                for cid, pmu in list(self.pm_by_user.items()):
-                    if pmu.has_open(sym, tf):
-                        p = pmu.get_open(sym, tf)
-                        if p is not None:
-                            should_close = (p.side == 'long' and strat.close_long) or (p.side == 'short' and strat.close_short)
-                            if should_close:
-                                close_ev = pmu.close(sym, tf, exit_price=float(c), closed_at=int(t))
-                                if close_ev:
-                                    msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
-                                    if hasattr(self.notifier, 'send_to_chat'):
-                                        await self.notifier.send_to_chat(cid, msg_close)
-                                        with contextlib.suppress(Exception):
-                                            if hasattr(self.notifier, 'record_trade'):
-                                                self.notifier.record_trade(cid, close_ev)
-                                    else:
-                                        await self.notifier.send_text(msg_close)
-            # Enviar condición de mercado por vela cerrada a suscriptores activos
-            cond = getattr(strat, 'last_condition', None)
-            if cond:
-                msg_cond = self.notifier.fmt_market_condition(cond) if hasattr(self.notifier, 'fmt_market_condition') else str(cond)
-                subs = getattr(self.notifier, 'subscriptions', None)
-                has_target = False
-                if hasattr(self.notifier, 'send_for'):
-                    if isinstance(subs, dict):
-                        try:
-                            for _cid, s in subs.items():
-                                if (sym, tf) in s:
-                                    has_target = True
-                                    break
-                        except Exception:
-                            has_target = False
-                    if has_target:
-                        await self.notifier.send_for(sym, tf, msg_cond)
+            pmu = self.pm_by_user.setdefault(cid, PositionManager())
+            if not pmu.has_open(sym, tf):
+                if hasattr(self.notifier, 'send_to_chat'):
+                    tasks.append(self.notifier.send_to_chat(cid, msg_sig))
                 else:
-                    await self.notifier.send_text(msg_cond)
-            # Completar elemento de cola
-            q.task_done()
+                    tasks.append(self.notifier.send_text(msg_sig))
+                # Auto-apertura de posición si está habilitado
+                if self.cfg.auto_open_positions:
+                    price = float(sig.get('price'))
+                    side = 'long' if stype == 'BUY' else 'short'
+                    meta_open = {"interval": tf, "entry": price, "entry_at": int(sig.get('closed_at', 0) or 0)}
+                    market = str(self.cfg.market).lower()
+                    meta_open["category"] = market
+                    try:
+                        if market == "linear":
+                            meta_open["fee_rate"] = float(getattr(self.cfg, "fee_rate_linear", 0.0) or 0.0)
+                        else:
+                            meta_open["fee_rate"] = float(getattr(self.cfg, "fee_rate_spot", 0.0) or 0.0)
+                    except Exception:
+                        meta_open["fee_rate"] = 0.0
+                    od = sig.get("order") if isinstance(sig, dict) else None
+                    if isinstance(od, dict):
+                        if od.get("qty") is not None:
+                            meta_open["qty"] = od.get("qty")
+                        if od.get("leverage") is not None:
+                            meta_open["leverage"] = od.get("leverage")
+                        if od.get("margin") is not None:
+                            meta_open["margin"] = od.get("margin")
+                    try:
+                        self.pm_by_user[cid].add(symbol=sym, side=side, tp=None, sl=None, meta=meta_open)
+                    except Exception:
+                        pass
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _notify_close_to_users(self, sym: str, tf: str, c: float, t: int, strat):
+        if not getattr(self, 'pm_by_user', None):
+            return
+        trader = getattr(self, 'trader', None)
+        tasks = []
+        for cid, pmu in list(self.pm_by_user.items()):
+            if pmu.has_open(sym, tf):
+                p = pmu.get_open(sym, tf)
+                if p is None:
+                    continue
+                should_close = (p.side == 'long' and getattr(strat, 'close_long', False)) or \
+                               (p.side == 'short' and getattr(strat, 'close_short', False))
+                if should_close:
+                    close_ev = pmu.close(sym, tf, exit_price=float(c), closed_at=int(t))
+                    if close_ev:
+                        try:
+                            close_ev["close_long"] = bool(getattr(strat, "close_long", False))
+                            close_ev["close_short"] = bool(getattr(strat, "close_short", False))
+                            close_ev["cond_long"] = bool(getattr(strat, "last_cond_long", False))
+                            close_ev["cond_short"] = bool(getattr(strat, "last_cond_short", False))
+                            cond = getattr(strat, 'last_condition', None)
+                            if isinstance(cond, dict):
+                                for k in ("adx", "adx_trend", "lazybear", "ema_fast", "ema_slow", "lb_color", "price"):
+                                    if cond.get(k) is not None:
+                                        close_ev[k] = cond.get(k)
+                                # Añadir información de régimen para auditoría de cierre
+                                for k in ("regime_direction", "regime_confidence"):
+                                    if cond.get(k) is not None:
+                                        close_ev[k] = cond.get(k)
+                                meta = close_ev.get("meta") or {}
+                                if isinstance(meta, dict) and meta.get("interval") is None:
+                                    meta["interval"] = cond.get("interval") or tf
+                                    close_ev["meta"] = meta
+                        except Exception:
+                            logging.exception("No se pudo adjuntar auditoría al evento de cierre")
+                        if self.cfg.execute_orders and trader:
+                            try:
+                                od = await self._validate_and_place(
+                                    sym, {"symbol": sym, "interval": tf, "type": "CLOSE",
+                                          "price": float(c), "closed_at": int(t)}
+                                )
+                                if isinstance(od, dict):
+                                    close_ev["order"] = self._build_order_msg(od)
+                            except Exception:
+                                logging.exception("Error ejecutando cierre real para %s %s", sym, tf)
+                        msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(
+                            close_ev)
+                        if hasattr(self.notifier, 'send_to_chat'):
+                            tasks.append(self.notifier.send_to_chat(cid, msg_close))
+                            with contextlib.suppress(Exception):
+                                if hasattr(self.notifier, 'record_trade'):
+                                    self.notifier.record_trade(cid, close_ev)
+                        else:
+                            tasks.append(self.notifier.send_text(msg_close))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _broadcast_condition_if_needed(self, sym: str, tf: str, strat, has_targets: bool):
+        cond = getattr(strat, 'last_condition', None)
+        if not cond:
+            return
+        msg_cond = self.notifier.fmt_market_condition(cond) if hasattr(self.notifier, 'fmt_market_condition') else str(
+            cond)
+        if hasattr(self.notifier, 'send_for') and has_targets:
+            await self.notifier.send_for(sym, tf, msg_cond)
+        else:
+            await self.notifier.send_text(msg_cond)
+
+    async def _consume_kline(self, sym: str, tf: str, q: asyncio.Queue):
+        """Consume cierres de vela, actualiza estrategia, ejecuta órdenes y notifica.
+
+        Recibe OHLC real desde KlineWorker con formato ESTRICTO de 7 elementos:
+        (symbol, interval_code, open, high, low, close, close_time).
+        """
+        strat = self.strategies[(sym, tf)]
+        cfg = self.cfg
+        trader = getattr(self, 'trader', None)
+
+        while True:
+            item = await q.get()
+            try:
+                parsed = self._parse_kline_item(item, sym, tf)
+                if not parsed:
+                    continue
+                o, h, l, c, t = parsed
+
+                ohlc = {"open": o, "high": h, "low": l, "close": c, "closed_at": t}
+                sig = strat.on_candle_close(ohlc)
+
+                # Suscriptores para (sym, tf)
+                target_ids = self._resolve_subscribers(sym, tf)
+                has_targets = bool(target_ids)
+
+                # Modo/mercado actuales
+                try:
+                    mode = str(cfg.trade_direction or 'BUY').upper()
+                except Exception:
+                    mode = 'BUY'
+                try:
+                    market = str(cfg.market).lower()
+                except Exception:
+                    market = 'spot'
+
+                # Obtener posición una sola vez si puede ser necesaria
+                pos_info = None
+                if trader and self._need_position_check(sig, mode, market, strat):
+                    with contextlib.suppress(Exception):
+                        pos_info = await asyncio.to_thread(trader.get_position, sym)
+
+                # 1) Ejecutar orden si hay señal
+                if sig and cfg.execute_orders and trader:
+                    sig = await self._execute_signal(sym, tf, sig, c, t, mode, market, pos_info)
+
+                # 2) Cierre sin señal (BOTH+linear) por flags
+                if (not sig) and cfg.execute_orders and trader:
+                    await self._handle_no_signal_close(sym, tf, c, t, mode, market, strat, pos_info)
+
+                # 3) Notificar señales a usuarios
+                if sig and has_targets:
+                    await self._notify_signal_to_users(sym, tf, sig, target_ids, strat)
+
+                # 4) Cierres por usuario: revisar PM y notificar/ejecutar CLOSE
+                if getattr(self, 'pm_by_user', None):
+                    await self._notify_close_to_users(sym, tf, c, t, strat)
+
+                # 5) Difundir condición de mercado
+                await self._broadcast_condition_if_needed(sym, tf, strat, has_targets)
+            finally:
+                q.task_done()
 
     async def start_stream(self, sym: str, tf: str):
         """Arranca WS para (sym, tf) y asegura ticker/trade por símbolo bajo demanda."""
@@ -385,10 +966,12 @@ class App:
                 try:
                     live = None
                     try:
-                        live = float(self.last_prices.get(sym)) if self.last_prices and sym in self.last_prices else None
+                        live = float(
+                            self.last_prices.get(sym)) if self.last_prices and sym in self.last_prices else None
                     except Exception:
                         live = None
-                    price_val = live if live is not None else (float(strat.prev_close) if getattr(strat, "prev_close", None) is not None else None)
+                    price_val = live if live is not None else (
+                        float(strat.prev_close) if getattr(strat, "prev_close", None) is not None else None)
                     vals: Dict[str, Any] = {
                         "price": round(float(price_val), 2) if price_val is not None else None,
                         "ema_fast": round(float(strat.ema_fast.value), 2) if getattr(strat.ema_fast, "value",
@@ -415,8 +998,8 @@ class App:
         return out
 
     def get_ws_statuses(self) -> Dict[str, Any]:
-        """Resumen del estado de los WebSockets (kline/ticker/trade)."""
-        out: Dict[str, Any] = {"kline": {}, "ticker": {}, "trade": {}}
+        """Resumen del estado de los WebSockets (kline/ticker/trade/liquidations)."""
+        out: Dict[str, Any] = {"kline": {}, "ticker": {}, "trade": {}, "liquidations": {}}
         try:
             for (sym, tf), w in self.kline_workers.items():
                 try:
@@ -433,6 +1016,15 @@ class App:
                     out["trade"][sym] = w.get_status()
                 except Exception:
                     out["trade"][sym] = {"connected": False}
+            # liquidations via LiquidationManager, if present
+            liq = getattr(self, 'liquidations', None)
+            if liq is not None and hasattr(liq, 'get_statuses'):
+                try:
+                    liq_stats = liq.get_statuses()
+                    if isinstance(liq_stats, dict):
+                        out["liquidations"] = liq_stats
+                except Exception:
+                    pass
         except Exception as e:
             try:
                 log.exception("Error construyendo estado WS: %s", e)
@@ -442,6 +1034,7 @@ class App:
 
     def get_ws_statuses_text(self) -> str:
         """Devuelve un texto compacto con el estado de los WS para auditoría."""
+
         def _fmt_status(d: Dict[str, Any]) -> str:
             if not isinstance(d, dict):
                 return "{}"
@@ -479,21 +1072,27 @@ class App:
                     tf_map = k.get(sym) or {}
                     tf_items = []
                     for tf in sorted(tf_map.keys()):
-                        tf_items.append(f"{tf}({ _fmt_status(tf_map.get(tf) or {}) })")
+                        tf_items.append(f"{tf}({_fmt_status(tf_map.get(tf) or {})})")
                     lines.append(f"- {sym}: " + ", ".join(tf_items))
             # TICKER
             t = out.get("ticker") or {}
             if t:
                 lines.append("\n[TICKER]")
                 for sym in sorted(t.keys()):
-                    lines.append(f"- {sym}: { _fmt_status(t.get(sym) or {}) }")
+                    lines.append(f"- {sym}: {_fmt_status(t.get(sym) or {})}")
             # TRADE
             tr = out.get("trade") or {}
             if tr:
                 lines.append("\n[TRADE]")
                 for sym in sorted(tr.keys()):
-                    lines.append(f"- {sym}: { _fmt_status(tr.get(sym) or {}) }")
-            if not k and not t and not tr:
+                    lines.append(f"- {sym}: {_fmt_status(tr.get(sym) or {})}")
+            # LIQUIDATIONS
+            liq = out.get("liquidations") or {}
+            if liq:
+                lines.append("\n[LIQUIDATIONS]")
+                for sym in sorted(liq.keys()):
+                    lines.append(f"- {sym}: {_fmt_status(liq.get(sym) or {})}")
+            if not k and not t and not tr and not liq:
                 lines.append("No hay conexiones activas.")
         except Exception as e:
             try:
@@ -615,13 +1214,24 @@ class App:
                 await trt
 
     async def set_trade_direction(self, mode: str) -> str:
-        """Actualiza el modo de operación BUY/SELL/BOTH en caliente y devuelve el modo establecido."""
+        """Actualiza el modo de operación BUY/SELL/BOTH en caliente y devuelve el modo establecido.
+        
+        Restricción: BOTH solo permitido cuando el mercado actual es FUTUROS (linear).
+        """
         try:
             m = str(mode or "").strip().upper()
         except Exception:
             m = "BUY"
         if m not in ("BUY", "SELL", "BOTH"):
             # No válido: devolver el actual sin cambiar
+            return str(self.cfg.trade_direction).upper()
+        # Restringir BOTH a mercado linear
+        try:
+            cur_market = str(self.cfg.market).lower()
+        except Exception:
+            cur_market = "spot"
+        if m == "BOTH" and cur_market != "linear":
+            # Mantener el modo actual; BOTH no aplicable en SPOT
             return str(self.cfg.trade_direction).upper()
         self.cfg.trade_direction = m
         try:
@@ -649,6 +1259,12 @@ class App:
             # Callbacks de demanda
             self.notifier.on_subscribe = self.start_stream
             self.notifier.on_unsubscribe = self.stop_stream
+            # Sincronizar “🎛 Modo” con ejecución real (TRADE_DIRECTION global)
+            try:
+                self.notifier.on_set_trade_direction = self.set_trade_direction
+                self.notifier.get_trade_direction = lambda: str(self.cfg.trade_direction).upper()
+            except Exception:
+                pass
             # Inyección de callbacks para motor de alertas
             if getattr(self, 'alerts', None):
                 async def _alerts_add_pct(chat_id: int, sym: str, pct: float):
@@ -667,6 +1283,30 @@ class App:
                 setattr(self.notifier, "_alerts_add_abs", _alerts_add_abs)
                 setattr(self.notifier, "_alerts_list", _alerts_list)
                 setattr(self.notifier, "_alerts_delete", _alerts_delete)
+            # Inyección de callbacks para liquidaciones por símbolo
+            try:
+                allowed_syms = list(self.cfg.symbols_by_tf.keys())
+                self.liquidations = LiquidationManager(
+                    allowed_symbols=allowed_syms,
+                    send_to_chat=self.notifier.send_to_chat,
+                    fmt_liq=TelegramNotifier.fmt_liquidation,
+                )
+
+                async def _liq_list(chat_id: int):
+                    return self.liquidations.list_for_chat(chat_id)
+
+                async def _liq_subscribe(chat_id: int, sym: str):
+                    return await self.liquidations.subscribe(chat_id, sym)
+
+                async def _liq_unsubscribe(chat_id: int, sym: str):
+                    return await self.liquidations.unsubscribe(chat_id, sym)
+
+                setattr(self.notifier, "_liq_list", _liq_list)
+                setattr(self.notifier, "_liq_subscribe", _liq_subscribe)
+                setattr(self.notifier, "_liq_unsubscribe", _liq_unsubscribe)
+            except Exception:
+                logging.exception("No se pudo inicializar LiquidationManager")
+
             # Exponer precio actual por símbolo para UI de alertas por precio
             async def _get_last_price(sym: str):
                 """Devuelve el último precio conocido; si no hay WS activo, intenta REST sin cachearlo.
@@ -695,6 +1335,7 @@ class App:
                 except Exception:
                     return None
                 return None
+
             setattr(self.notifier, "_get_last_price", _get_last_price)
             # Inyectar comando oculto de auditoría para estado de WS
             try:
@@ -768,6 +1409,11 @@ class App:
                 if broadcast_text and hasattr(notifier, 'send_text'):
                     with contextlib.suppress(Exception):
                         await notifier.send_text(broadcast_text)
+        # Detener liquidaciones si existe
+        liq = getattr(self, 'liquidations', None)
+        if liq is not None and hasattr(liq, 'shutdown'):
+            with contextlib.suppress(Exception):
+                await liq.shutdown()
         # Desbloquear start() si estaba esperando
         ev = getattr(self, '_forever', None)
         if isinstance(ev, asyncio.Event):
