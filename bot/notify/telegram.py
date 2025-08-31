@@ -39,6 +39,8 @@ class TelegramNotifier:
     get_current_settings: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None
     set_execute_orders: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_margin_mode: Optional[Callable[[str], Awaitable[str]]] = None
+    # Nuevo: callback para cerrar una posición de un usuario (chat)
+    close_user_position: Optional[Callable[[int, str, str, float, int], Awaitable[Dict[str, Any]]]] = None
     chat_ids: Set[int] = field(default_factory=set)
     bot: Optional[Bot] = None
     dp: Optional[Dispatcher] = None
@@ -153,21 +155,20 @@ class TelegramNotifier:
             keyboard=
             [
                 [
-                    KeyboardButton(text="🎯 Analizar"),
+                    KeyboardButton(text="🎯 Operar"),
                     KeyboardButton(text="🎛 Modo"),
-                    KeyboardButton(text="⚙️ Config")
+                    KeyboardButton(text="⚙️ Ajustes")
                 ],
                 [
-                    KeyboardButton(text="📊 Estadísticas"),
-                    KeyboardButton(text="🧾 Suscripciones"),
-                    KeyboardButton(text="📂 Posiciones")
+                    KeyboardButton(text="📊 Stats"),
+                    KeyboardButton(text="🧾 Planes"),
+                    KeyboardButton(text="📂 Trades")
                 ],
                 [
                     KeyboardButton(text='📈 Condiciones'),
                     KeyboardButton(text="🔔 Alertas"),
-                    KeyboardButton(text="🕘 Historial")
+                    KeyboardButton(text="🕘 Hist")
                 ],
-
             ],
             resize_keyboard=True,
         )
@@ -251,11 +252,27 @@ class TelegramNotifier:
             # Botón de modo de margen cuando es futuros
             if str(market) == "linear":
                 mode = str(margin_mode or "isolated").upper()
+                # Siempre mostrar alternancia ISOLATED/CROSS; no sugerir REGULAR/PORTFOLIO
                 next_label = "AISLADO" if mode != "ISOLATED" else "CROSS"
                 margin_text = f"🔀 {mode} (cambiar a {next_label})"
                 rows.append([InlineKeyboardButton(text=margin_text, callback_data="MARGIN:TOGGLE")])
             rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
             return InlineKeyboardMarkup(inline_keyboard=rows)
+
+        def _fmt_margin_label(mode: Optional[str]) -> str:
+            try:
+                m = str(mode or "").upper()
+                if "PORTFOLIO" in m:
+                    return "PORTFOLIO"
+                if "REGULAR" in m:
+                    return "REGULAR"
+                if "ISOLATED" in m:
+                    return "ISOLATED"
+                if "CROSS" in m:
+                    return "CROSS"
+                return m or "UNKNOWN"
+            except Exception:
+                return "UNKNOWN"
 
         def _render_subs_view(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
             subs = self.subscriptions.get(chat_id, set())
@@ -265,7 +282,7 @@ class TelegramNotifier:
                     inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
                 return text, kb
             items = sorted(list(subs), key=lambda x: (x[0], x[1]))
-            lines = ["🧾 <b>Suscripciones</b>:"]
+            lines = ["🧾 <b>Planes</b>:"]
             btn_rows: List[List[InlineKeyboardButton]] = []
             row: List[InlineKeyboardButton] = []
             for i, (sym, tf) in enumerate(items, start=1):
@@ -429,7 +446,7 @@ class TelegramNotifier:
                         pass
             await msg.answer(f"🛑 Desuscrito. Suscripciones canceladas: {len(removed)}")
 
-        @self.dp.message(F.text == "🎯 Analizar")
+        @self.dp.message(F.text == "🎯 Operar")
         async def handle_config(msg: Message):
             """Inicia el flujo de configuración: primero elige símbolo."""
             prev = msg.chat.id in self.chat_ids
@@ -622,7 +639,7 @@ class TelegramNotifier:
                 pass
             await call.answer(f"Apalancamiento: {lev}x")
 
-        @self.dp.message(F.text == "⚙️ Config")
+        @self.dp.message(F.text == "⚙️ Ajustes")
         async def handle_settings(msg: Message):
             # Mostrar resumen de billetera y selector de porcentaje y ejecución real
             wb = {"total": 0.0, "available": 0.0}
@@ -640,7 +657,7 @@ class TelegramNotifier:
             exec_on = bool(s.get("execute_orders", False))
             mmode = str(s.get("futures_margin_mode", "isolated"))
             lines = [
-                "⚙️ Configuración",
+                "⚙️ Ajustes",
                 f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
                 f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
                 f"• Por operación: <b>{int(pct * 100)}%</b>",
@@ -679,7 +696,7 @@ class TelegramNotifier:
             exec_on = bool(s.get("execute_orders", False))
             mmode = str(s.get("futures_margin_mode", "isolated"))
             lines = [
-                "⚙️ Configuración",
+                "⚙️ Ajustes",
                 f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
                 f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
                 f"• Por operación: <b>{int(pct * 100)}%</b>",
@@ -730,7 +747,7 @@ class TelegramNotifier:
             exec_on = bool(s.get("execute_orders", ok))
             mmode = str(s.get("futures_margin_mode", "isolated"))
             lines = [
-                "⚙️ Configuración",
+                "⚙️ Ajustes",
                 f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
                 f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
                 f"• Por operación: <b>{int(pct * 100)}%</b>",
@@ -782,7 +799,7 @@ class TelegramNotifier:
             exec_on = bool(s.get("execute_orders", False))
             mmode = str(s.get("futures_margin_mode", ok_mode))
             lines = [
-                "⚙️ Configuración",
+                "⚙️ Ajustes",
                 f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
                 f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
                 f"• Por operación: <b>{int(pct * 100)}%</b>",
@@ -841,9 +858,11 @@ class TelegramNotifier:
                 pass
             await call.answer("Preferencia actualizada")
 
-        @self.dp.message(F.text == "📂 Posiciones")
+        @self.dp.message(F.text == "📂 Trades")
         async def handle_open_positions(msg: Message):
-            """Responde con el listado de posiciones abiertas usando el proveedor configurado."""
+            """Responde con el listado de posiciones abiertas usando el proveedor configurado.
+            Agrega botones para seleccionar y cerrar una posición a mercado.
+            """
             if not self.get_open_positions:
                 await msg.answer("No hay soporte para listar posiciones en este bot.")
                 return
@@ -859,10 +878,109 @@ class TelegramNotifier:
                     snapshot = self.get_indicators() or None
                 except Exception:
                     snapshot = None
-            text = self.fmt_positions(positions, indicators=snapshot)
-            await msg.answer(text)
 
-        @self.dp.message(F.text == "📊 Estadísticas")
+            def _build_positions_kb(pos_list: List[Any]) -> Optional[InlineKeyboardMarkup]:
+                try:
+                    if not pos_list:
+                        return None
+                    btns = []
+                    for p in pos_list:
+                        try:
+                            if getattr(p, 'open', False) is False:
+                                continue
+                        except Exception:
+                            if isinstance(p, dict) and not p.get('open', True):
+                                continue
+                        if hasattr(p, 'meta'):
+                            meta = getattr(p, 'meta') or {}
+                        elif isinstance(p, dict):
+                            meta = p.get('meta') or {}
+                        else:
+                            meta = {}
+                        sym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None) or '?'
+                        tf = meta.get('interval') if isinstance(meta, dict) else None
+                        label = f"❌ Cerrar {sym}{' · ' + tf if tf else ''}"
+                        data = f"pos:close:{sym}:{tf or 'ALL'}"
+                        btns.append([InlineKeyboardButton(text=label, callback_data=data)])
+                    # Fila de navegación
+                    btns.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+                    return InlineKeyboardMarkup(inline_keyboard=btns)
+                except Exception:
+                    return None
+
+            text = self.fmt_positions(positions, indicators=snapshot)
+            kb = _build_positions_kb(positions)
+            if kb:
+                await msg.answer(text + "\n\nSelecciona una posición para cerrarla a mercado:", reply_markup=kb)
+            else:
+                await msg.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]))
+
+        @self.dp.callback_query(F.data.startswith("pos:close:"))
+        async def handle_pos_close(call: CallbackQuery):
+            try:
+                _, _, sym, tf = call.data.split(":", 3)
+            except Exception:
+                await call.answer("Dato inválido", show_alert=True)
+                return
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            # Pedir confirmación
+            confirm_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Confirmar cierre a MARKET", callback_data=f"pos:confirm:{sym}:{tf}"),
+                 InlineKeyboardButton(text="⬅️ Cancelar", callback_data="back:main")]])
+            try:
+                if call.message:
+                    await call.message.edit_text(f"Vas a cerrar a MARKET la posición en {sym} (TF={tf}). ¿Confirmas?",
+                                                 reply_markup=confirm_kb)
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data.startswith("pos:confirm:"))
+        async def handle_pos_confirm(call: CallbackQuery):
+            if not self.close_user_position:
+                await call.answer("Cierre no disponible", show_alert=True)
+                return
+            try:
+                _, _, sym, tf = call.data.split(":", 3)
+            except Exception:
+                await call.answer("Dato inválido", show_alert=True)
+                return
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            # Obtener último precio como referencia de salida
+            exit_price = None
+            if hasattr(self, "_get_last_price") and callable(getattr(self, "_get_last_price")):
+                try:
+                    exit_price = await getattr(self, "_get_last_price")(sym)
+                except Exception:
+                    exit_price = None
+            if exit_price is None:
+                # Fallback a 0 (PM calculará PnL con 0→desaconsejado) pero mejor alertar y abortar
+                await call.answer("No se pudo obtener precio actual", show_alert=True)
+                return
+            closed_at = int(time.time())
+            try:
+                ev = await self.close_user_position(chat_id, sym, tf if tf != 'ALL' else tf, float(exit_price),
+                                                    int(closed_at))
+            except Exception as e:
+                await call.answer(f"Error cerrando: {e}", show_alert=True)
+                return
+            # Renderizar y enviar
+            try:
+                msg = self.fmt_close(ev)
+            except Exception:
+                msg = str(ev)
+            try:
+                if call.message:
+                    await call.message.edit_text("Cierre ejecutado. Detalles enviados.")
+            except Exception:
+                pass
+            # Enviar como mensaje nuevo
+            await self.send_to_chat(chat_id, msg)
+            with contextlib.suppress(Exception):
+                self.record_trade(chat_id, ev)
+            await call.answer("Cerrado")
+
+        @self.dp.message(F.text == "📊 Stats")
         async def handle_stats_button(msg: Message):
             """Responde con estadísticas TP/SL por símbolo."""
             if not self.get_stats:
@@ -875,7 +993,7 @@ class TelegramNotifier:
                 return
             await msg.answer(self.fmt_stats(stats))
 
-        @self.dp.message(F.text == "🕘 Historial")
+        @self.dp.message(F.text == "🕘 Hist")
         async def handle_history(msg: Message):
             chat_id = msg.chat.id
             text, kb = _render_history_page(chat_id, page=1, per_page=5)
@@ -932,7 +1050,7 @@ class TelegramNotifier:
             except Exception:
                 await msg.answer("Error obteniendo estado WS.")
 
-        @self.dp.message(F.text == "🧾 Suscripciones")
+        @self.dp.message(F.text == "🧾 Planes")
         async def handle_list_subscriptions(msg: Message):
             chat_id = msg.chat.id
             text, kb = _render_subs_view(chat_id)
@@ -2146,7 +2264,7 @@ class TelegramNotifier:
             except Exception:
                 return None
 
-        lines = ["📂 <b>Posiciones</b>:\n"]
+        lines = ["📂 <b>Trades</b>:\n"]
         for p in positions:
             if not _get(p, "open", True):
                 continue
@@ -2157,12 +2275,48 @@ class TelegramNotifier:
             entry = meta.get("entry") if isinstance(meta, dict) else None
             iv_s = f"\nTF={interval}" if interval else ""
             en_s = f"\nEntrada={entry}" if entry is not None else ""
-            # calcular % si tenemos entry y precio actual
+            # calcular tiempo transcurrido desde apertura
+            dur_s = ""
+            try:
+                ent_t = (meta or {}).get("entry_at")
+                if ent_t is not None and int(ent_t) > 0:
+                    et = int(ent_t)
+                    if et > 10_000_000_000:
+                        et //= 1000
+                    now = int(time.time())
+                    sec = max(0, now - et)
+                    m, _s = divmod(sec, 60)
+                    h, m = divmod(m, 60)
+                    d, h = divmod(h, 24)
+                    if d > 0:
+                        dur_str = f"{d}d {h}h {m}m"
+                    elif h > 0:
+                        dur_str = f"{h}h {m}m"
+                    else:
+                        dur_str = f"{m}m"
+                    dur_s = f"\nAbierta hace: {dur_str}"
+            except Exception:
+                pass
+            # calcular % si tenemos entry y precio actual (ajustado por apalancamiento en futuros)
             delta_s = ""
             try:
                 cur = _current_price(str(sym), str(interval) if interval else None)
                 pct = _pct_change(entry, cur, side) if (entry is not None and cur is not None) else None
                 if pct is not None:
+                    # Ajuste por apalancamiento si la posición es de futuros (linear)
+                    lev_mult = 1.0
+                    try:
+                        cat = str((meta or {}).get("category", "")).lower()
+                        if cat == "linear":
+                            lev_val = (meta or {}).get("leverage")
+                            # Aceptar int/float/str; si falta o inválido, usar 1
+                            if lev_val is not None:
+                                lev_mult = float(lev_val)
+                                if lev_mult < 1:
+                                    lev_mult = 1.0
+                    except Exception:
+                        lev_mult = 1.0
+                    pct = pct * lev_mult
                     delta_s = f"\nΔ={pct:+.2f}%"
             except Exception:
                 pass
@@ -2378,10 +2532,30 @@ class TelegramNotifier:
             f"• Entrada: {ev.get('entry')}  →  Salida: <b>{ev.get('exit')}</b>",
             f"• PnL (bruto): <b>{ev.get('pnl')}</b>  Resultado: <b>{outcome}</b>",
         ]
-        if fees_total is not None:
-            lines.append(f"• Tarifas totales: <b>{fees_total:.6f} USDT</b>")
+        # Tarifas: desglosar si están disponibles
+        fees_open = None
+        fees_close = None
+        try:
+            if isinstance(meta, dict):
+                if meta.get('fees_open') is not None:
+                    fees_open = float(meta.get('fees_open'))
+                if meta.get('fees_close') is not None:
+                    fees_close = float(meta.get('fees_close'))
+        except Exception:
+            pass
+        if (fees_open is not None) or (fees_close is not None) or (fees_total is not None):
+            fo = f"{fees_open:.6f}" if fees_open is not None else "?"
+            fc = f"{fees_close:.6f}" if fees_close is not None else "?"
+            ft = f"{fees_total:.6f}" if fees_total is not None else "?"
+            lines.append(f"• Tarifas: apertura {fo} USDT\n· cierre {fc} USDT\n· total <b>{ft} USDT</b>")
         if pnl_net is not None:
             lines.append(f"• PnL neto (después de tarifas): <b>{pnl_net:.6f} USDT</b>")
+        # Etiqueta resultado en español
+        try:
+            human_out = {'POS': 'Positivo', 'NEG': 'Negativo', 'EVEN': 'Neutro'}.get(str(outcome).upper(), str(outcome))
+            lines.append(f"• Trade: <b>{human_out}</b>")
+        except Exception:
+            pass
 
         # Bloque de auditoría: flags de cierre y snapshot de indicadores
         try:

@@ -119,6 +119,8 @@ class App:
                 self.notifier.set_execute_orders = self.tg_set_execute_orders
                 # Nuevo: cambiar modo de margen (isolated|cross)
                 self.notifier.set_margin_mode = self.tg_set_margin_mode
+                # Nuevo: cerrar posición desde Telegram
+                self.notifier.close_user_position = self.tg_close_position
             except Exception:
                 pass
             self._use_on_demand = True
@@ -189,6 +191,90 @@ class App:
     def _get_stats_for_chat(self, chat_id: int):
         pmu = self._get_pm_for(chat_id)
         return pmu.get_stats()
+
+    async def tg_close_position(self, chat_id: int, symbol: str, interval: str, exit_price: float, closed_at: int) -> \
+    Dict[str, Any]:
+        """Cierra la posición del usuario (chat) para symbol+interval y devuelve el evento de cierre.
+
+        - En futuros (linear) y si la ejecución real está habilitada, envía CLOSE a mercado (reduceOnly) vía Bybit.
+        - En spot, ejecuta una venta a MARKET del activo disponible (qty) antes del cierre lógico.
+        """
+        sym = str(symbol).upper()
+        tf = str(interval)
+        pmu = self._get_pm_for(chat_id)
+        # Resolver TF si viene 'ALL' y hay exactamente una posición abierta para el símbolo
+        if tf == 'ALL':
+            try:
+                opens = [pp for pp in pmu.list_open(sym) if (pp.meta or {}).get('interval')]
+            except Exception:
+                opens = []
+            if len(opens) == 1:
+                tf = str((opens[0].meta or {}).get('interval'))
+            else:
+                raise ValueError("Selecciona la posición específica (TF) para cerrar")
+        p = pmu.get_open(sym, tf)
+        if p is None:
+            raise ValueError(f"No hay posición abierta para {sym} (TF={tf})")
+        od_msg = None
+        # Ejecutar cierre real si aplica
+        if self.cfg.execute_orders and getattr(self, 'trader', None):
+            market = str(self.cfg.market).lower()
+            if market == 'linear':
+                try:
+                    od = await self._validate_and_place(sym, {"symbol": sym, "interval": tf, "type": "CLOSE",
+                                                              "price": float(exit_price), "closed_at": int(closed_at)})
+                    if isinstance(od, dict):
+                        od_msg = self._build_order_msg(od)
+                except Exception:
+                    logging.exception("Error ejecutando cierre real (linear) para %s %s", sym, tf)
+            elif market == 'spot':
+                try:
+                    # 1) Cancelar órdenes abiertas spot (best-effort)
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(self.trader.cancel_all_orders, sym)
+                    # 2) Determinar qty a vender: preferir meta.qty, si no usar balance disponible
+                    qty = 0.0
+                    try:
+                        qty = float((p.meta or {}).get('qty') or 0.0)
+                    except Exception:
+                        qty = 0.0
+                    if qty <= 0:
+                        qty = await asyncio.to_thread(self.trader.get_spot_available_base, sym)
+                    if qty is None or qty <= 0:
+                        raise ValueError("No hay balance SPOT disponible para vender")
+                    # 3) Ejecutar venta a MARKET en spot
+                    resp = await asyncio.to_thread(self.trader.place_spot_market_sell, sym, float(qty))
+                    # 4) Adjuntar detalles de la orden y fijar qty en meta si faltaba
+                    try:
+                        if isinstance(p.meta, dict):
+                            if (p.meta.get('qty') is None) or float(p.meta.get('qty') or 0) <= 0:
+                                p.meta['qty'] = float(qty)
+                            p.meta['category'] = 'spot'
+                        else:
+                            p.meta = {'qty': float(qty), 'interval': tf, 'category': 'spot'}
+                    except Exception:
+                        pass
+                    od_msg = {
+                        'symbol': sym,
+                        'category': 'spot',
+                        'action': 'CLOSE',
+                        'executed': True,
+                        'side': 'SELL',
+                        'orderType': 'Market',
+                        'qty': float(qty),
+                        'resp': resp,
+                    }
+                except Exception as e:
+                    logging.exception("Error ejecutando cierre real (spot) para %s %s", sym, tf)
+                    # Propagar el error para que la UI de Telegram lo muestre y EVITAR cierre lógico
+                    raise
+        # Cierre lógico y cálculo de PnL/fees
+        ev = pmu.close(sym, tf, exit_price=float(exit_price), closed_at=int(closed_at))
+        if not ev:
+            raise ValueError("No se pudo cerrar la posición (estado inconsistente)")
+        if od_msg:
+            ev["order_close"] = od_msg
+        return ev
 
     async def _on_tick_price(self, symbol: str, last: float, bid: float, ask: float):
         """Callback desde TickerWorker para evaluar TP/SL con bid/ask.
@@ -294,7 +380,8 @@ class App:
                     symbols = list((self.cfg.symbols_by_tf or {}).keys())
                     for sym in symbols:
                         with contextlib.suppress(Exception):
-                            await asyncio.to_thread(self.trader.set_leverage, sym, int(getattr(self.cfg, 'futures_leverage', 10)))
+                            await asyncio.to_thread(self.trader.set_leverage, sym,
+                                                    int(getattr(self.cfg, 'futures_leverage', 10)))
 
         # Refrescar balance cache
         with contextlib.suppress(Exception):
@@ -303,8 +390,9 @@ class App:
         return self.cfg.market, int(getattr(self.cfg, 'futures_leverage', 10))
 
     async def tg_set_margin_mode(self, mode: str) -> str:
-        """Actualiza el modo de margen preferido y lo aplica en Bybit para todos los símbolos configurados.
-        - mode: "isolated" | "cross"
+        """Actualiza el modo de margen preferido y lo aplica en Bybit.
+        - Para cuentas Classic/UTA1.0 (alcance por símbolo): usa switch_margin_mode(symbol).
+        - Para UTA2.0 (alcance por cuenta): usa set_account_margin_mode(REGULAR_MARGIN|PORTFOLIO_MARGIN).
         """
         m = str(mode or getattr(self.cfg, 'futures_margin_mode', 'isolated')).lower().strip()
         if m not in {"isolated", "cross"}:
@@ -326,7 +414,20 @@ class App:
                 except Exception:
                     logging.exception("No se pudo inicializar BybitTrader para cambiar modo de margen")
                     return m
-        # Aplicar a todos los símbolos conocidos (keys del config)
+        # Decidir alcance usando el perfil de la cuenta
+        scope = "symbol"
+        try:
+            scope = await asyncio.to_thread(self.trader.margin_switch_scope)
+        except Exception:
+            scope = "symbol"
+        if scope == "account":
+            # Siempre forzar cuenta en REGULAR y NUNCA cambiar a PORTFOLIO
+            try:
+                await asyncio.to_thread(self.trader.set_account_margin_mode, "REGULAR_MARGIN")
+            except Exception:
+                logging.info("set_account_margin_mode a REGULAR fallo (best-effort)")
+            # No retornamos aquí: continuamos best-effort con cambio por símbolo si aplica
+        # Alcance por símbolo: aplicar a los símbolos configurados (best-effort)
         symbols = list((self.cfg.symbols_by_tf or {}).keys())
         for sym in symbols:
             try:
@@ -386,12 +487,27 @@ class App:
             return bool(getattr(self.cfg, 'execute_orders', False))
 
     async def tg_get_current_settings(self) -> Dict[str, Any]:
+        # Valores base desde config
+        market = str(self.cfg.market).lower()
+        order_pct = float(getattr(self.cfg, 'order_pct', 0.01))
+        lev = int(getattr(self.cfg, 'futures_leverage', 10))
+        mmode = str(getattr(self.cfg, 'futures_margin_mode', 'isolated')).lower()
+        exec_on = bool(getattr(self.cfg, 'execute_orders', False))
+        # Si es futuros y tenemos trader, intentar leer el modo real desde la cuenta
+        scope = None
+        if market == "linear" and getattr(self, 'trader', None):
+            try:
+                # Mantener el alcance detectado pero no sobreescribir mmode con REGULAR/PORTFOLIO
+                scope = await asyncio.to_thread(self.trader.margin_switch_scope)
+            except Exception:
+                scope = None
         return {
-            "market": str(self.cfg.market).lower(),
-            "order_pct": float(getattr(self.cfg, 'order_pct', 0.01)),
-            "futures_leverage": int(getattr(self.cfg, 'futures_leverage', 10)),
-            "futures_margin_mode": str(getattr(self.cfg, 'futures_margin_mode', 'isolated')).lower(),
-            "execute_orders": bool(getattr(self.cfg, 'execute_orders', False)),
+            "market": market,
+            "order_pct": order_pct,
+            "futures_leverage": lev,
+            "futures_margin_mode": mmode,
+            "futures_margin_scope": scope,
+            "execute_orders": exec_on,
         }
 
     def _compute_order_qty(self, symbol: str, price_hint: float | None) -> float:
@@ -496,10 +612,26 @@ class App:
                     details["margin"] = str(getattr(self.cfg, 'futures_margin_mode', 'isolated'))
                 # Activar lock
                 self._x_lock[sym_u] = {"state": "pending_or_open", "since": int(time.time())}
-            except Exception:
+            except Exception as e:
                 logging.exception("Fallo al ejecutar orden LIMIT %s %s qty=%s @%s", symbol, side, qty, price)
                 details["action"] = details.get("action") or "OPEN"
                 details["executed"] = False
+                # Alerta específica para SPOT: saldo insuficiente (ErrCode 170131)
+                try:
+                    err = str(e)
+                    if market == "spot" and (
+                            "Insufficient balance" in err or "170131" in err or "insufficient balance" in err.lower()):
+                        msg = (
+                            f"⛔️ No se pudo colocar orden SPOT {stype} para {symbol}.\n"
+                            f"Motivo: saldo insuficiente en la cuenta (Bybit: Insufficient balance, ErrCode 170131).\n"
+                            f"Detalle: qty={qty} @ {price}"
+                        )
+                        if hasattr(self, 'notifier') and hasattr(self.notifier, 'send_text'):
+                            await self.notifier.send_text(msg)
+                        else:
+                            logging.warning(msg)
+                except Exception:
+                    pass
             return details
         except Exception:
             logging.exception("_place_bybit_order error")
@@ -507,6 +639,70 @@ class App:
 
     async def _validate_and_place(self, sym: str, sig: dict):
         """Valida mínimos y ejecuta la orden (apertura o cierre). Devuelve detalles dict o None."""
+
+        # --- SPOT CLOSE support ---
+        # Si estamos en SPOT y nos piden CLOSE, ejecutamos una venta a MARKET de la base disponible.
+        try:
+            if str(self.cfg.market).lower() == "spot" and str((sig or {}).get("type", "")).upper() == "CLOSE":
+                if not getattr(self, 'trader', None):
+                    return {
+                        'symbol': str((sig or {}).get('symbol') or sym).upper(),
+                        'category': 'spot',
+                        'action': 'CLOSE',
+                        'executed': False,
+                        'side': 'SELL',
+                        'orderType': 'Market',
+                        'qty': 0.0,
+                        'reason': 'no_trader_initialized',
+                    }
+
+                symbol = str((sig or {}).get('symbol') or sym).upper()
+
+                # Best-effort: cancelar órdenes SPOT abiertas para liberar base bloqueada
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self.trader.cancel_all_orders, symbol)
+
+                # Preferir qty de la señal si viene; si no, usar balance disponible en wallet
+                qty = 0.0
+                try:
+                    q_in = (sig or {}).get('qty')
+                    qty = float(q_in) if q_in is not None else 0.0
+                except Exception:
+                    qty = 0.0
+                if qty <= 0:
+                    with contextlib.suppress(Exception):
+                        qty = await asyncio.to_thread(self.trader.get_spot_available_base, symbol)
+
+                if qty is None or float(qty) <= 0:
+                    return {
+                        'symbol': symbol,
+                        'category': 'spot',
+                        'action': 'CLOSE',
+                        'executed': False,
+                        'side': 'SELL',
+                        'orderType': 'Market',
+                        'qty': 0.0,
+                        'reason': 'no_spot_balance',
+                    }
+
+                # Ejecutar venta SPOT a mercado (gestiona step/precision/minQty internamente)
+                resp = await asyncio.to_thread(self.trader.place_spot_market_sell, symbol, float(qty))
+                return {
+                    'symbol': symbol,
+                    'category': 'spot',
+                    'action': 'CLOSE',
+                    'executed': True,
+                    'side': 'SELL',
+                    'orderType': 'Market',
+                    'qty': float(qty),
+                    # opcional: reflejar el precio de salida que venía en la señal (para mensajes)
+                    'price': float((sig or {}).get('price') or 0.0),
+                    'resp': resp,
+                }
+        except Exception:
+            # Ante cualquier error inesperado, dejamos que siga la lógica existente
+            pass
+
         try:
             stype = str(sig.get('type', '')).upper()
             price = float(sig.get('price') or 0)
@@ -737,7 +933,7 @@ class App:
                 if self.cfg.auto_open_positions:
                     price = float(sig.get('price'))
                     side = 'long' if stype == 'BUY' else 'short'
-                    meta_open = {"interval": tf, "entry": price, "entry_at": int(sig.get('closed_at', 0) or 0)}
+                    meta_open = {"interval": tf, "entry": price, "entry_at": int(time.time())}
                     market = str(self.cfg.market).lower()
                     meta_open["category"] = market
                     try:
@@ -807,8 +1003,8 @@ class App:
                                     close_ev["order"] = self._build_order_msg(od)
                             except Exception:
                                 logging.exception("Error ejecutando cierre real para %s %s", sym, tf)
-                        msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(
-                            close_ev)
+
+                        msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
                         if hasattr(self.notifier, 'send_to_chat'):
                             tasks.append(self.notifier.send_to_chat(cid, msg_close))
                             with contextlib.suppress(Exception):

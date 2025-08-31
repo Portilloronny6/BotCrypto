@@ -16,8 +16,12 @@ class BybitTrader:
     - get_position (solo lineal): obtiene lado/tamaño/margen de la posición.
     - place_reduce_only_order (solo lineal): para cerrar/reducir posiciones.
     - switch_margin_mode (isolated|cross) y set_cross helper.
+    - get_account_profile(): obtiene tipo de cuenta y modo de margen actual (v5/account/info).
+    - margin_switch_scope(): indica si el cambio es por cuenta (UTA2.0) o por símbolo (Classic/UTA1.0).
     - cancel_all_orders(symbol): cancela todas las órdenes abiertas del símbolo.
     - place_reduce_only_market: cierre inmediato de posición con orden de mercado.
+    - place_spot_market_sell: venta a mercado en Spot con qty en moneda base.
+    - get_spot_available_base: consulta balance disponible de la moneda base del par Spot.
     """
 
     def __init__(self, api_key: str, api_secret: str, testnet: bool = False, category: str = "linear"):
@@ -491,7 +495,13 @@ class BybitTrader:
     def set_isolated(self, symbol: str, leverage: int | None = None) -> dict:
         """Intenta forzar modo AISLADO en futuros lineales (mejor esfuerzo)."""
         if str(self.category).lower() != "linear":
-            return {"skipped": True, "reason": "not linear"}
+            # Si la cuenta es UTA2.x, el cambio es a NIVEL DE CUENTA
+            try:
+                if self.margin_switch_scope() == "account":
+                    resp = self.set_account_margin_mode("ISOLATED_MARGIN")
+                    return {"uta2_account_switch": True, "resp": resp}
+            except Exception:
+                pass
         # Si ya sabemos que el cambio está prohibido en cuenta unificada, evitar llamadas
         if not getattr(self, "_margin_switch_supported", True):
             return {"skipped": True, "reason": "margin_switch_forbidden_unified"}
@@ -564,6 +574,15 @@ class BybitTrader:
         if not getattr(self, "_margin_switch_supported", True):
             return {"skipped": True, "reason": "margin_switch_forbidden_unified"}
         m = str(mode or "isolated").strip().lower()
+        # En UTA2.x, cambiar a NIVEL DE CUENTA con set-margin-mode
+        try:
+            if self.margin_switch_scope() == "account":
+                target = "ISOLATED_MARGIN" if m == "isolated" else "REGULAR_MARGIN"
+                resp = self.set_account_margin_mode(target)
+                return {"uta2_account_switch": True, "resp": resp}
+        except Exception:
+            pass
+        
         trade_mode = 1 if m == "isolated" else 0
         lev = None
         if leverage is not None:
@@ -659,6 +678,110 @@ class BybitTrader:
                 self._active_orders.pop(sym, None)
         return {"symbol": sym, "cancelled": cancelled, "last": last}
 
+    # ======== SPOT helpers ========
+    def _parse_base_asset(self, symbol: str) -> str:
+        sym = str(symbol or "").upper()
+        for q in ("USDT", "USDC", "USD", "BTC", "ETH", "EUR", "TRY"):
+            if sym.endswith(q):
+                return sym[: -len(q)]
+        # fallback: assume first half up to 'U' if contains USDT-like; else sym as-is
+        return sym.rstrip()
+
+    def get_spot_available_base(self, symbol: str) -> float:
+        """Obtiene el balance disponible (base coin) para un par spot, p.ej. BTC de BTCUSDT.
+        Requiere consultar únicamente la cuenta UNIFIED.
+        """
+        base = self._parse_base_asset(symbol)
+        last_err = None
+        try:
+            resp = self._http.get_wallet_balance(accountType="UNIFIED")
+            result = (resp or {}).get("result") or {}
+            list_items = result.get("list") or []
+            if list_items:
+                item = list_items[0] or {}
+                coins = item.get("coin") or []
+                for c in coins:
+                    if str(c.get("coin")).upper() == base:
+                        # Prefer availableToWithdraw; fallback to free/availableBalance/walletBalance/equity
+                        for key in ("availableToWithdraw", "free", "availableBalance", "walletBalance", "equity"):
+                            v = c.get(key)
+                            if v is not None:
+                                try:
+                                    return float(v)
+                                except Exception:
+                                    continue
+                        return 0.0
+        except Exception as e:
+            last_err = str(e)
+        self._log.info("get_spot_available_base(UNIFIED) fallback 0 (last_err=%s)", last_err)
+        return 0.0
+
+    def place_spot_market_sell(self, symbol: str, qty: float) -> dict:
+        """Coloca una orden SPOT de mercado de venta usando cantidad en moneda base.
+        Ajusta la cantidad al paso permitido por el instrumento.
+        """
+        if qty is None or qty <= 0:
+            raise ValueError("qty debe ser > 0")
+        # Asegurar categoría SPOT
+        cat_prev = self.category
+        self.set_category("spot")
+        inst = self._get_instrument_info(symbol)
+        lot = inst.get("lotSizeFilter", {}) or {}
+        qty_step = lot.get("qtyStep") or lot.get("basePrecision") or lot.get("stepSize") or "0"
+
+        # Best‑effort: cancelar órdenes SPOT abiertas del símbolo para liberar base bloqueada
+        with contextlib.suppress(Exception):
+            self.cancel_all_orders(symbol)
+
+        # Cantidad pedida, ajustada a step
+        q_adj = self._floor_to_step(qty, qty_step if qty_step not in (None, "", "0") else 0)
+
+        # Consultar base disponible real en wallet (prefiere SPOT, luego UNIFIED)
+        available = 0.0
+        with contextlib.suppress(Exception):
+            available = float(self.get_spot_available_base(symbol))
+
+        # Limitar a lo disponible (p. ej., compras previas descuentan comisión y queda un poco menos)
+        if available and float(q_adj) > available:
+            cap = self._floor_to_step(available, qty_step if qty_step not in (None, "", "0") else 0)
+            self._log.info(
+                "SPOT SELL %s: qty solicitada %s > disponible %.12f; se limita a %s",
+                symbol, format(q_adj, 'f'), available, format(cap, 'f')
+            )
+            q_adj = cap
+
+        # Cuantizar salida con el máximo de decimales permitido
+        q_out = q_adj
+        if qty_step not in (None, "", "0"):
+            q_out = self._quantize_to_step(q_adj, qty_step, ROUND_DOWN)
+
+        # Validar mínimo de cantidad si aplica
+        min_qty = lot.get("minOrderQty") or lot.get("minQty") or "0"
+        try:
+            min_qty_d = Decimal(str(min_qty))
+        except Exception:
+            min_qty_d = Decimal("0")
+        if min_qty_d > 0 and Decimal(str(q_out)) < min_qty_d:
+            raise ValueError(f"qty {format(Decimal(str(q_out)), 'f')} < minOrderQty {min_qty}")
+
+        req = {
+            "category": "spot",
+            "symbol": symbol.upper(),
+            "side": "Sell",
+            "orderType": "Market",
+            "qty": format(q_out, 'f'),
+            "marketUnit": "baseCoin",
+        }
+        self._log.info("Placing SPOT MARKET SELL %s qty=%s", symbol, req["qty"])
+        try:
+            resp = self._http.place_order(**req)
+            self._log.debug("SPOT market sell resp: %s", resp)
+            return resp
+        finally:
+            # restaurar categoría original
+            with contextlib.suppress(Exception):
+                self.set_category(cat_prev)
+
     def place_reduce_only_market(self, symbol: str, side: str, qty: float) -> dict:
         """Cierra/reduce posición con orden MARKET reduceOnly (solo linear)."""
         if str(self.category).lower() != "linear":
@@ -733,6 +856,109 @@ class BybitTrader:
                 continue
         self._log.warning("get_wallet_overview fallback, last_err=%s", last_err)
         return {"accountType": str(prefs[0]), "total": 0.0, "available": 0.0}
+
+    def get_account_profile(self) -> dict:
+        """Devuelve un perfil claro del modo de cuenta Bybit usando /v5/account/info.
+
+        Campos:
+          - unifiedMarginStatus: int | None
+          - account_label: str ("Classic", "UTA1.0", "UTA1.0 Pro", "UTA2.0", "UTA2.0 Pro", "Unknown")
+          - is_unified: bool (True si es cualquier UTA: 1.0/1.0 Pro/2.0/2.0 Pro)
+          - is_uta2: bool (True si es UTA 2.0 ó UTA 2.0 Pro)
+          - marginMode: str | None ("ISOLATED_MARGIN" | "REGULAR_MARGIN" | "PORTFOLIO_MARGIN")
+          - spotHedgingStatus: str | None ("ON"|"OFF")
+          - raw: dict (respuesta cruda del API por si se requiere inspección)
+        """
+        try:
+            resp = self._http.get_account_info()
+        except Exception as e:
+            # Devuelve un paquete mínimo con el error capturado
+            return {
+                "error": str(e),
+                "unifiedMarginStatus": None,
+                "account_label": "Unknown",
+                "is_unified": None,
+                "is_uta2": None,
+                "marginMode": None,
+                "spotHedgingStatus": None,
+                "raw": None,
+            }
+
+        result = (resp or {}).get("result") or {}
+
+        # unifiedMarginStatus -> mapa a etiqueta humana
+        status_raw = result.get("unifiedMarginStatus")
+        try:
+            status = int(status_raw) if status_raw is not None else None
+        except Exception:
+            status = None
+
+        label_map = {
+            1: "Classic",
+            3: "UTA1.0",
+            4: "UTA1.0 Pro",
+            5: "UTA2.0",
+            6: "UTA2.0 Pro",
+        }
+        label = label_map.get(status, "Unknown")
+
+        is_unified = status in (3, 4, 5, 6) if status is not None else None
+        is_uta2 = status in (5, 6) if status is not None else None
+
+        return {
+            "unifiedMarginStatus": status,
+            "account_label": label,
+            "is_unified": is_unified,
+            "is_uta2": is_uta2,
+            "marginMode": result.get("marginMode"),
+            "spotHedgingStatus": result.get("spotHedgingStatus"),
+            "raw": resp,
+        }
+
+    def margin_switch_scope(self) -> str:
+        """Indica el alcance del cambio de modo de margen.
+
+        Retorna:
+          - "account" si es UTA 2.0 / UTA 2.0 Pro (el modo se cambia a nivel de cuenta)
+          - "symbol" en otros casos (Classic / UTA 1.0 / UTA 1.0 Pro)
+        Nota: En UTA 1.0, el modo por-símbolo aplica especialmente a *inverse*,
+        pero esta función simplifica el criterio para la mayoría de usos.
+        """
+        prof = self.get_account_profile()
+        # Si hubo error, asumir por seguridad alcance por símbolo para no romper flujos
+        if isinstance(prof, dict) and prof.get("is_uta2") is True:
+            return "account"
+        return "symbol"
+
+    def set_account_margin_mode(self, target: str) -> dict:
+        """Establece el modo de margen a nivel de cuenta (UTA 2.0): ISOLATED_MARGIN, REGULAR_MARGIN (Cross) o PORTFOLIO_MARGIN.
+        ...
+        """
+        # Normalizar destino
+        t = str(target or "").strip().upper()
+        # Aceptar alias comunes
+        if t in {"REGULAR", "REGULAR_MARGIN", "CROSS", "CROSS_MARGIN"}:
+            t = "REGULAR_MARGIN"
+        elif t in {"ISOLATED", "ISOLATED_MARGIN"}:
+            t = "ISOLATED_MARGIN"
+        elif t in {"PORTFOLIO", "PORTFOLIO_MARGIN", "PM"}:
+            t = "PORTFOLIO_MARGIN"
+        else:
+            raise ValueError("target inválido: use ISOLATED_MARGIN | REGULAR_MARGIN | PORTFOLIO_MARGIN")
+
+        try:
+            resp = self._http.set_margin_mode(setMarginMode=t)
+            self._log.debug("set_account_margin_mode(%s) resp: %s", t, resp)
+            return resp
+        except Exception as e:
+            msg1 = str(e)
+            try:
+                resp = self._http.set_margin_mode(marginMode=t)
+                self._log.debug("set_account_margin_mode alt(%s) resp: %s", t, resp)
+                return resp
+            except Exception as e2:
+                self._log.info("set_account_margin_mode error primario=%s alterno=%s", msg1, e2)
+                return {"warning": "unable_to_set_account_margin_mode", "error": f"{msg1} | {e2}"}
 
     def close_all_positions_market(self, symbol: str) -> dict:
         """Cierra todas las piernas abiertas (hedge o one-way) con órdenes MARKET reduceOnly.
