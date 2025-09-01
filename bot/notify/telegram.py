@@ -424,7 +424,7 @@ class TelegramNotifier:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
             await msg.answer(
                 "Bienvenido al <b>BotPortillo</b>\n\n"
-                "🔎 <i>Disclaimer:</i> este bot funciona mejor en temporalidades altas (≥ 1h).",
+                "🔎 <i>Disclaimer:</i> este bot funciona mejor en temporalidades altas (≥ 4h).",
                 reply_markup=keyboard,
             )
 
@@ -487,6 +487,14 @@ class TelegramNotifier:
             sym = self._pending_symbol.get(chat_id)
             if not sym:
                 await call.answer("Primero elige un símbolo.", show_alert=True)
+                return
+            # Validar TF contra las opciones visibles actuales
+            try:
+                allowed_tfs = {v for (_lbl, v) in (self.tf_choices or [])}
+            except Exception:
+                allowed_tfs = set()
+            if allowed_tfs and tf_internal not in allowed_tfs:
+                await call.answer("Timeframe no permitido en este entorno.", show_alert=True)
                 return
             subs = self.subscriptions.setdefault(chat_id, set())
             if (sym, tf_internal) in subs:

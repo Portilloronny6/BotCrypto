@@ -6,16 +6,41 @@
 
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, List, Optional
 from dotenv import load_dotenv
 
 load_dotenv()
 
+# Mapeo de TF humanos a códigos de Bybit v5
 INTERVAL_MAP = {
     "1m": "1", "3m": "3", "5m": "5", "15m": "15", "30m": "30",
     "1h": "60", "2h": "120", "4h": "240", "6h": "360", "12h": "720",
     "1d": "D", "1w": "W", "1M": "M",
 }
+
+# Helper: determinar si un timeframe es de 1h o superior
+# Acepta formatos: "Xm", "Xh", "1d", "1w", "1M"
+# Devuelve True para 1h, 2h, 4h, 6h, 12h, 1d, 1w, 1M, y False para minutos.
+
+def is_tf_ge_1h(tf: str) -> bool:
+    try:
+        s = str(tf or "").strip()
+    except Exception:
+        return False
+    if not s:
+        return False
+    if s.endswith("m"):
+        # Cualquier minuto es < 1h
+        return False
+    if s.endswith("h"):
+        # Horas: permitir si >= 1
+        try:
+            val = int(s[:-1] or "0")
+            return val >= 1
+        except Exception:
+            return False
+    # Días, semanas, meses: siempre >= 1h
+    return s.endswith("d") or s.endswith("w") or s.endswith("M")
 
 
 def _norm_margin_mode(val: str) -> str:
@@ -98,6 +123,8 @@ class Config:
     # Tasas estimadas de comisión (taker) para cálculo de PnL neto
     fee_rate_spot: float = float(os.getenv("FEE_RATE_SPOT", 0.001))
     fee_rate_linear: float = float(os.getenv("FEE_RATE_LINEAR", 0.0006))
+    # Entorno de ejecución (para restricciones en Producción)
+    app_env: str = os.getenv("BOT_ENV", os.getenv("APP_ENV", os.getenv("ENV", "dev")))
 
 # Avisos y disclaimers comunes
 # Para mensajes HTML (Telegram)
@@ -110,3 +137,14 @@ MARKET_CONDITION_DISCLAIMER_TEXT = (
     "⚠️ Aviso: Utilice este análisis como referencia informativa; no como señal de trading. "
     "Sustente siempre sus decisiones con su propio análisis y estrategia."
 )
+
+
+# Determinar si el entorno actual es Producción
+# Se considera producción si BOT_ENV/APP_ENV/ENV ∈ {prod, production, live, release}
+
+def is_production_env(app_env: Optional[str]) -> bool:
+    try:
+        s = str(app_env or "").strip().lower()
+    except Exception:
+        return False
+    return s in {"prod", "production", "live", "release"}

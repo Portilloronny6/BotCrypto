@@ -16,7 +16,7 @@ from typing import Dict, Tuple, Any, List
 
 from bot.alerts.manager import AlertManager
 from bot.alerts.liquidations import LiquidationManager
-from bot.config import Config, INTERVAL_MAP
+from bot.config import Config, INTERVAL_MAP, is_tf_ge_1h, is_production_env
 from bot.notify.console import ConsoleNotifier
 from bot.notify.telegram import TelegramNotifier
 from bot.positions.manager import PositionManager
@@ -143,8 +143,11 @@ class App:
 
         # Si no es bajo demanda (consola), preconstruir workers como antes
         if not self._use_on_demand:
+            prod = is_production_env(getattr(self.cfg, 'app_env', None))
             for sym, tfs in self.cfg.symbols_by_tf.items():
                 for tf in tfs:
+                    if prod and not is_tf_ge_1h(tf):
+                        continue
                     interval_code = INTERVAL_MAP[tf]
                     q = asyncio.Queue(maxsize=self.cfg.queue_maxsize)
                     self.kline_queues[(sym, tf)] = q
@@ -1091,6 +1094,13 @@ class App:
     async def start_stream(self, sym: str, tf: str):
         """Arranca WS para (sym, tf) y asegura ticker/trade por símbolo bajo demanda."""
         sym = (sym or "").upper()
+        # Restricción: en Producción, solo TF >=1h
+        if is_production_env(getattr(self.cfg, 'app_env', None)) and not is_tf_ge_1h(tf):
+            try:
+                log.warning("Solicitud de TF bloqueada en producción: %s", tf)
+            except Exception:
+                pass
+            return
         key = (sym, tf)
         # Contador por símbolo para ticker/trade
         self.symbol_refs[sym] = self.symbol_refs.get(sym, 0) + 1
@@ -1446,10 +1456,13 @@ class App:
         if getattr(self, "_use_on_demand", False) and isinstance(self.notifier, TelegramNotifier):
             # Configurar listas visibles en el bot
             self.notifier.allowed_symbols = list(self.cfg.symbols_by_tf.keys())
-            # Unificar TFs disponibles en config
+            # Unificar TFs disponibles en config y filtrar por entorno
             tf_set = set()
             for tfs in self.cfg.symbols_by_tf.values():
                 tf_set.update(tfs)
+            prod = is_production_env(getattr(self.cfg, 'app_env', None))
+            if prod:
+                tf_set = {tf for tf in tf_set if is_tf_ge_1h(tf)}
             # Mostrar pares (label, value) iguales
             self.notifier.tf_choices = [(tf, tf) for tf in sorted(tf_set, key=lambda x: (x.endswith('M'), x))]
             # Callbacks de demanda

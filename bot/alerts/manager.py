@@ -4,7 +4,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Callable, Awaitable
 
-OnRetain = Callable[[str], Awaitable[None]]   # pedir WS ticker para símbolo
+OnRetain = Callable[[str], Awaitable[None]]  # pedir WS ticker para símbolo
 OnRelease = Callable[[str], Awaitable[None]]  # liberar WS ticker para símbolo
 SendToChat = Callable[[int, str], Awaitable[None]]
 
@@ -30,11 +30,11 @@ class AlertRule:
 
 class AlertManager:
     def __init__(
-        self,
-        allowed_symbols: List[str],
-        send_to_chat: SendToChat,
-        retain_symbol: OnRetain,
-        release_symbol: OnRelease,
+            self,
+            allowed_symbols: List[str],
+            send_to_chat: SendToChat,
+            retain_symbol: OnRetain,
+            release_symbol: OnRelease,
     ):
         # Limitar a los símbolos soportados explícitamente
         base_allowed = set(s.upper() for s in (allowed_symbols or []))
@@ -72,7 +72,8 @@ class AlertManager:
             self._symbol_refs.pop(sym, None)
             await self._release_symbol(sym)
 
-    async def add_percent(self, chat_id: int, symbol: str, pct: float, direction: str = 'both', repeat: bool = True) -> AlertRule:
+    async def add_percent(self, chat_id: int, symbol: str, pct: float, direction: str = 'both',
+                          repeat: bool = True) -> AlertRule:
         sym = symbol.upper()
         if sym not in self.allowed:
             raise ValueError(f"Símbolo no permitido para alertas: {sym}")
@@ -90,7 +91,8 @@ class AlertManager:
         await self._retain(sym)
         return rule
 
-    async def add_absolute(self, chat_id: int, symbol: str, price: float, direction: str = 'both', repeat: bool = True) -> AlertRule:
+    async def add_absolute(self, chat_id: int, symbol: str, price: float, direction: str = 'both',
+                           repeat: bool = True) -> AlertRule:
         sym = symbol.upper()
         if sym not in self.allowed:
             raise ValueError(f"Símbolo no permitido para alertas: {sym}")
@@ -175,6 +177,7 @@ class AlertManager:
         new_level = (r.steps_hit + 1) * step
         pct_txt = round(new_level * 100, 3)
         direction = 'alza 🟢' if delta > 0 else 'baja 🔴'
+
         # Formateo amigable para precios
         def _fmt(v):
             try:
@@ -185,6 +188,7 @@ class AlertManager:
                 return s if s else "0"
             except Exception:
                 return str(v)
+
         # Determinar ancla efectiva post-aviso y próximos niveles
         new_anchor = price if r.repeat else r.anchor_price
         next_k = 1 if r.repeat else (k + 1)
@@ -202,11 +206,9 @@ class AlertManager:
             targets = ups
         elif downs:
             targets = downs
-        label = "Nueva ancla" if r.repeat else "Ancla"
         text = (
-            f"🔔 <b>{r.symbol}</b> — {pct_txt}% a la {direction}\n\n"
-            f"Precio: <b>{_fmt(price)}</b>\n"
-            f"{label}: <b>{_fmt(new_anchor)}</b>"
+            f"🔔 <b>{r.symbol}</b>, {pct_txt}% a la {direction}\n\n"
+            f"Precio: <b>{_fmt(price)} USDT</b>\n"
         )
         if targets:
             text += f"\nPróximos avisos: {targets}"
