@@ -277,7 +277,7 @@ class TelegramNotifier:
         def _render_subs_view(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
             subs = self.subscriptions.get(chat_id, set())
             if not subs:
-                text = "No tienes suscripciones activas. Usa 🎯 Analizar para agregarlas."
+                text = "No tienes planes activas. Usa 🎯 operar para agregarlas."
                 kb = InlineKeyboardMarkup(
                     inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
                 return text, kb
@@ -501,7 +501,7 @@ class TelegramNotifier:
                 # No agregar duplicado, avisar
                 await call.answer("Ya existe esta suscripción.", show_alert=True)
                 await call.message.edit_text(
-                    f"⚠️ Ya estás suscrito a <b>{sym}</b> — TF=<b>{tf_internal}</b>.\nUsa 🎯 Analizar para agregar otras combinaciones.")
+                    f"⚠️ Ya estás suscrito a <b>{sym}</b> — TF=<b>{tf_internal}</b>.\nUsa 🎯 Operar para agregar otras combinaciones.")
                 return
             subs.add((sym, tf_internal))
             # Notificar al orquestador para activar stream bajo demanda
@@ -512,8 +512,8 @@ class TelegramNotifier:
                     pass
             # Confirmar al usuario
             await call.message.edit_text(
-                f"✅ Suscripción guardada: <b>{sym}</b> — TF=<b>{tf_internal}</b>\nPuedes agregar más pares/TF desde 🎯 Analizar.")
-            await call.answer("Suscripción guardada")
+                f"✅ Plan guardado: <b>{sym}</b> — TF=<b>{tf_internal}</b>\nPuedes agregar más pares/TF desde 🎯 Operar.")
+            await call.answer("Plan guardado")
 
         # ==============================
         # Control de modo BUY/SELL/BOTH
@@ -772,7 +772,11 @@ class TelegramNotifier:
                     await call.message.edit_text(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
             except Exception:
                 pass
-            await call.answer("Ejecución real " + ("ACTIVADA" if exec_on else "DESACTIVADA"))
+            # Mensaje contextual: si se intentó activar pero no se pudo (sin claves), mostrar alerta
+            if new_exec and not exec_on:
+                await call.answer("No se puede activar la ejecución real: configure sus credenciales API.", show_alert=True)
+            else:
+                await call.answer("Ejecución real " + ("ACTIVADA" if exec_on else "DESACTIVADA"))
 
         @self.dp.callback_query(F.data == "MARGIN:TOGGLE")
         async def handle_margin_toggle(call: CallbackQuery):
@@ -844,7 +848,7 @@ class TelegramNotifier:
             status = "ACTIVADAS ✅" if enabled else "DESACTIVADAS ⛔️"
             await msg.answer(
                 f"Notificaciones de condiciones de mercado: {status}\n"
-                f"Se envían en cada cierre de vela de tus suscripciones activas.",
+                f"Se envían en cada cierre de vela de tus planes activos.",
                 reply_markup=_build_mc_toggle_kb(chat_id),
             )
 
@@ -859,7 +863,7 @@ class TelegramNotifier:
                 if call.message:
                     await call.message.edit_text(
                         f"Notificaciones de condiciones de mercado: {status}\n"
-                        f"Se envían en cada cierre de vela de tus suscripciones activas.",
+                        f"Se envían en cada cierre de vela de tus planes activos.",
                         reply_markup=_build_mc_toggle_kb(chat_id),
                     )
             except Exception:
@@ -1113,7 +1117,7 @@ class TelegramNotifier:
             # Enviar confirmación visible al chat
             try:
                 confirm = (
-                    f"❌ Se canceló la suscripción: <b>{sym}</b> — TF=<b>{tf}</b>"
+                    f"❌ Se canceló el plan: <b>{sym}</b> — TF=<b>{tf}</b>"
                     if changed else f"No estabas suscrito a <b>{sym}</b> — TF=<b>{tf}</b>"
                 )
                 if call.message:
@@ -1123,7 +1127,7 @@ class TelegramNotifier:
                         await self.bot.send_message(chat_id, confirm)
             except Exception:
                 pass
-            await call.answer("Suscripción cancelada" if changed else "No estaba suscrito", show_alert=not changed)
+            await call.answer("Plan cancelado" if changed else "No estaba suscrito", show_alert=not changed)
 
         @self.dp.callback_query(F.data == "unsuball")
         async def handle_unsub_all(call: CallbackQuery):
@@ -1143,9 +1147,9 @@ class TelegramNotifier:
             try:
                 n = len(removed)
                 confirm = (
-                    "❎ Se cancelaron todas las suscripciones" if n > 0 else "No tenías suscripciones activas."
+                    "❎ Se cancelaron todas los planes" if n > 0 else "No tenías planes activos."
                 ) if n > 1 else (
-                    "❎ Se canceló 1 suscripción" if n == 1 else "No tenías suscripciones activas."
+                    "❎ Se canceló 1 plan" if n == 1 else "No tenías planes activos."
                 )
                 if call.message:
                     await call.message.answer(confirm)
@@ -1154,7 +1158,7 @@ class TelegramNotifier:
                         await self.bot.send_message(chat_id, confirm)
             except Exception:
                 pass
-            await call.answer(f"Se cancelaron {len(removed)} suscripciones")
+            await call.answer(f"Se cancelaron {len(removed)} planes")
 
         # ==============================
         # Catch-all logging handlers

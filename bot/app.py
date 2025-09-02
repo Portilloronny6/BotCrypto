@@ -78,11 +78,14 @@ class App:
         # Trader de Bybit si ejecución está habilitada
         self.trader = None
         try:
-            if self.cfg.execute_orders and self.cfg.bybit_api_key and self.cfg.bybit_api_secret and str(
-                    self.cfg.market).lower() in {"spot", "linear"}:
+            # Normalizar credenciales (evitar strings vacíos/espacios)
+            api_key = (self.cfg.bybit_api_key or "").strip()
+            api_secret = (self.cfg.bybit_api_secret or "").strip()
+            market_ok = str(self.cfg.market).lower() in {"spot", "linear"}
+            if self.cfg.execute_orders and api_key and api_secret and market_ok:
                 self.trader = BybitTrader(
-                    api_key=self.cfg.bybit_api_key,
-                    api_secret=self.cfg.bybit_api_secret,
+                    api_key=api_key,
+                    api_secret=api_secret,
                     testnet=self.cfg.bybit_testnet,
                     category=str(self.cfg.market).lower(),
                 )
@@ -95,9 +98,11 @@ class App:
                 log.info("BybitTrader inicializado (market=%s, testnet=%s)", self.cfg.market, self.cfg.bybit_testnet)
             else:
                 self._wallet_cache = None
-                if self.cfg.execute_orders:
+                if self.cfg.execute_orders and (not api_key or not api_secret or not market_ok):
+                    # Forzar desactivación si se intentó habilitar sin credenciales/mercado válido
+                    self.cfg.execute_orders = False
                     log.warning(
-                        "Ejecución habilitada pero faltan credenciales o market inválido; no se creará BybitTrader.")
+                        "Ejecución real deshabilitada: faltan credenciales de Bybit o market inválido.")
         except Exception:
             logging.exception("No se pudo inicializar BybitTrader")
 
@@ -456,35 +461,46 @@ class App:
         return v
 
     async def tg_set_execute_orders(self, enabled: bool) -> bool:
-        """Activa/Desactiva ejecución real de órdenes y prepara el trader si es necesario."""
+        """Activa/Desactiva ejecución real de órdenes. Bloquea activar sin credenciales válidas."""
         try:
-            self.cfg.execute_orders = bool(enabled)
-            if self.cfg.execute_orders:
-                # Asegurar instancia de trader
+            want = bool(enabled)
+            api_key = (self.cfg.bybit_api_key or "").strip()
+            api_secret = (self.cfg.bybit_api_secret or "").strip()
+            market = str(self.cfg.market).lower()
+            market_ok = market in {"spot", "linear"}
+            if want:
+                # Validar credenciales antes de activar
+                if not api_key or not api_secret or not market_ok:
+                    self.cfg.execute_orders = False
+                    logging.warning("No se puede activar ejecución real: faltan credenciales de Bybit o market inválido.")
+                    return False
+                # Activar y preparar trader
+                self.cfg.execute_orders = True
                 if not getattr(self, 'trader', None):
-                    if self.cfg.bybit_api_key and self.cfg.bybit_api_secret and str(self.cfg.market).lower() in {"spot",
-                                                                                                                 "linear"}:
-                        try:
-                            self.trader = BybitTrader(
-                                api_key=self.cfg.bybit_api_key,
-                                api_secret=self.cfg.bybit_api_secret,
-                                testnet=self.cfg.bybit_testnet,
-                                category=str(self.cfg.market).lower(),
-                            )
-                            # Refrescar balance cache (best-effort)
-                            with contextlib.suppress(Exception):
-                                wb = await asyncio.to_thread(self.trader.get_wallet_overview)
-                                self._wallet_cache = wb
-                        except Exception:
-                            logging.exception("No se pudo inicializar BybitTrader al habilitar ejecución")
-                    else:
-                        logging.warning(
-                            "Ejecución habilitada pero faltan credenciales o market inválido; no se creará BybitTrader.")
+                    try:
+                        self.trader = BybitTrader(
+                            api_key=api_key,
+                            api_secret=api_secret,
+                            testnet=self.cfg.bybit_testnet,
+                            category=market,
+                        )
+                        # Refrescar balance cache (best-effort)
+                        with contextlib.suppress(Exception):
+                            wb = await asyncio.to_thread(self.trader.get_wallet_overview)
+                            self._wallet_cache = wb
+                    except Exception:
+                        logging.exception("No se pudo inicializar BybitTrader al habilitar ejecución")
+                        self.cfg.execute_orders = False
+                        return False
                 else:
                     # ajustar categoría si cambió
                     with contextlib.suppress(Exception):
-                        self.trader.set_category(str(self.cfg.market).lower())
-            return bool(self.cfg.execute_orders)
+                        self.trader.set_category(market)
+                return True
+            else:
+                # Desactivar
+                self.cfg.execute_orders = False
+                return False
         except Exception:
             logging.exception("tg_set_execute_orders error")
             return bool(getattr(self.cfg, 'execute_orders', False))
