@@ -139,6 +139,7 @@ class App:
                         send_to_chat=self.notifier.send_to_chat,
                         retain_symbol=self.retain_symbol,
                         release_symbol=self.release_symbol,
+                        send_to_chat_thread=getattr(self.notifier, 'send_to_chat_thread', None),
                     )
             except Exception:
                 logging.exception("No se pudo inicializar AlertManager")
@@ -944,7 +945,11 @@ class App:
                 continue
             pmu = self.pm_by_user.setdefault(cid, PositionManager())
             if not pmu.has_open(sym, tf):
-                if hasattr(self.notifier, 'send_to_chat'):
+                # Enviar usando hilo por SYM+TF si está disponible
+                thread_key = f"TRADE:{sym}:{tf}"
+                if hasattr(self.notifier, 'send_to_chat_thread'):
+                    tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_sig))
+                elif hasattr(self.notifier, 'send_to_chat'):
                     tasks.append(self.notifier.send_to_chat(cid, msg_sig))
                 else:
                     tasks.append(self.notifier.send_text(msg_sig))
@@ -1024,7 +1029,13 @@ class App:
                                 logging.exception("Error ejecutando cierre real para %s %s", sym, tf)
 
                         msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
-                        if hasattr(self.notifier, 'send_to_chat'):
+                        thread_key = f"TRADE:{sym}:{tf}"
+                        if hasattr(self.notifier, 'send_to_chat_thread'):
+                            tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_close))
+                            with contextlib.suppress(Exception):
+                                if hasattr(self.notifier, 'record_trade'):
+                                    self.notifier.record_trade(cid, close_ev)
+                        elif hasattr(self.notifier, 'send_to_chat'):
                             tasks.append(self.notifier.send_to_chat(cid, msg_close))
                             with contextlib.suppress(Exception):
                                 if hasattr(self.notifier, 'record_trade'):

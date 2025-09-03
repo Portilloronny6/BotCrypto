@@ -2,6 +2,10 @@ import asyncio
 import logging
 import contextlib
 import time
+from datetime import datetime, timedelta, timezone
+import os
+import re
+import html
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -11,6 +15,7 @@ from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKe
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError
 from dataclasses import dataclass, field
 from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable
+import aiohttp
 
 
 @dataclass
@@ -79,6 +84,9 @@ class TelegramNotifier:
     _global_min_spacing: float = 0.04  # ~25 msgs/seg global
     _per_chat_spacing: float = 1.1  # ~1 msg/seg por chat
 
+    # Hilos por chat: último message_id por clave de hilo (p.ej., TRADE:SYM:TF)
+    _last_msg_by_chat_thread: Dict[int, Dict[str, int]] = field(default_factory=dict)
+
     # Coalescing buffers por chat
     _buf: Dict[int, List[str]] = field(default_factory=dict)
     _buf_task: Dict[int, asyncio.Task] = field(default_factory=dict)
@@ -86,6 +94,12 @@ class TelegramNotifier:
 
     # Historial de operaciones cerradas por chat
     trade_history: Dict[int, List[Dict[str, Any]]] = field(default_factory=dict)
+
+    # Fear & Greed daily scheduler
+    _fng_task: Optional[asyncio.Task] = None
+    _FNG_STOCK_THREAD: str = "FNG:STOCK"
+    _FNG_CRYPTO_THREAD: str = "FNG:CRYPTO"
+    _FNG_ANALYSIS_THREAD: str = "FNG:ANALYSIS"
 
     async def start(self):
         """Inicializa bot/dispatcher, registra handlers y lanza el polling."""
@@ -774,7 +788,8 @@ class TelegramNotifier:
                 pass
             # Mensaje contextual: si se intentó activar pero no se pudo (sin claves), mostrar alerta
             if new_exec and not exec_on:
-                await call.answer("No se puede activar la ejecución real: configure sus credenciales API.", show_alert=True)
+                await call.answer("No se puede activar la ejecución real: configure sus credenciales API.",
+                                  show_alert=True)
             else:
                 await call.answer("Ejecución real " + ("ACTIVADA" if exec_on else "DESACTIVADA"))
 
@@ -891,10 +906,22 @@ class TelegramNotifier:
                 except Exception:
                     snapshot = None
 
+            # Determinar si la ejecución real (Bybit) está habilitada para decidir visibilidad de botones
+            exec_enabled = False
+            try:
+                if self.get_current_settings:
+                    s = await self.get_current_settings()
+                else:
+                    s = None
+                exec_enabled = bool((s or {}).get('execute_orders'))
+            except Exception:
+                exec_enabled = False
+
             def _build_positions_kb(pos_list: List[Any]) -> Optional[InlineKeyboardMarkup]:
                 try:
                     if not pos_list:
                         return None
+                    # Mostrar botones de cierre solo si la ejecución real (Bybit) está habilitada
                     btns = []
                     for p in pos_list:
                         try:
@@ -911,9 +938,10 @@ class TelegramNotifier:
                             meta = {}
                         sym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None) or '?'
                         tf = meta.get('interval') if isinstance(meta, dict) else None
-                        label = f"❌ Cerrar {sym}{' · ' + tf if tf else ''}"
-                        data = f"pos:close:{sym}:{tf or 'ALL'}"
-                        btns.append([InlineKeyboardButton(text=label, callback_data=data)])
+                        if exec_enabled:
+                            label = f"❌ Cerrar {sym}{' · ' + tf if tf else ''}"
+                            data = f"pos:close:{sym}:{tf or 'ALL'}"
+                            btns.append([InlineKeyboardButton(text=label, callback_data=data)])
                     # Fila de navegación
                     btns.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
                     return InlineKeyboardMarkup(inline_keyboard=btns)
@@ -922,10 +950,11 @@ class TelegramNotifier:
 
             text = self.fmt_positions(positions, indicators=snapshot)
             kb = _build_positions_kb(positions)
-            if kb:
+            if exec_enabled and kb:
                 await msg.answer(text + "\n\nSelecciona una posición para cerrarla a mercado:", reply_markup=kb)
             else:
-                await msg.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]))
+                await msg.answer(text, reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]))
 
         @self.dp.callback_query(F.data.startswith("pos:close:"))
         async def handle_pos_close(call: CallbackQuery):
@@ -1061,6 +1090,15 @@ class TelegramNotifier:
                 await msg.answer(self.get_ws_statuses_text())
             except Exception:
                 await msg.answer("Error obteniendo estado WS.")
+
+        # Comando manual para publicar Fear & Greed ahora
+        @self.dp.message(Command("fng_now"))
+        async def handle_fng_now(msg: Message):
+            try:
+                await self._post_fng_broadcasts(only_chat_id=msg.chat.id)
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    await msg.answer(f"No se pudo publicar F&G: {e}")
 
         @self.dp.message(F.text == "🧾 Planes")
         async def handle_list_subscriptions(msg: Message):
@@ -1764,15 +1802,23 @@ class TelegramNotifier:
         # iniciar sender loop
         if self._sender_task is None or self._sender_task.done():
             self._sender_task = asyncio.create_task(self._sender_loop())
+        # iniciar scheduler Fear & Greed
+        if self._fng_task is None or self._fng_task.done():
+            self._fng_task = asyncio.create_task(self._fng_scheduler_loop())
         self._polling_task = asyncio.create_task(self.dp.start_polling(self.bot))
 
     async def _safe_send_once(self, chat_id: int, text: str, kwargs: Dict[str, Any]):
-        await self.bot.send_message(chat_id, text, **kwargs)
+        return await self.bot.send_message(chat_id, text, **kwargs)
 
     async def _safe_send(self, chat_id: int, text: str, kwargs: Optional[Dict[str, Any]] = None):
         if kwargs is None:
             kwargs = {"disable_web_page_preview": True}
         attempts = 0
+        # Leer clave de hilo especial (si viene desde _enqueue)
+        try:
+            thread_key = kwargs.pop("_thread_key", None)
+        except Exception:
+            thread_key = None
         while True:
             attempts += 1
             # rate limit por chat
@@ -1784,8 +1830,25 @@ class TelegramNotifier:
             # pequeño espaciamiento global
             await asyncio.sleep(self._global_min_spacing)
             try:
-                await self._safe_send_once(chat_id, text, kwargs)
+                # Si hay hilo, inyectar reply_to_message_id al último del hilo salvo que ya esté definido
+                send_kwargs = dict(kwargs or {})
+                if thread_key:
+                    try:
+                        last_id = self._last_msg_by_chat_thread.get(chat_id, {}).get(thread_key)
+                    except Exception:
+                        last_id = None
+                    if last_id is not None and "reply_to_message_id" not in send_kwargs:
+                        send_kwargs["reply_to_message_id"] = last_id
+                msg = await self._safe_send_once(chat_id, text, send_kwargs)
                 self._per_chat_last_send[chat_id] = time.monotonic()
+                # Guardar nuevo último message_id para el hilo
+                if thread_key and msg is not None:
+                    try:
+                        mid = getattr(msg, "message_id", None)
+                        if isinstance(mid, int):
+                            self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                    except Exception:
+                        pass
                 return
             except TelegramRetryAfter as e:
                 ra = float(getattr(e, "retry_after", 1.0))
@@ -1828,8 +1891,24 @@ class TelegramNotifier:
                         retry_kwargs = dict(kwargs or {})
                         retry_kwargs["parse_mode"] = None
                         retry_kwargs.setdefault("disable_web_page_preview", True)
-                        await self._safe_send_once(chat_id, text, retry_kwargs)
+                        # Respetar reply_to en fallback
+                        if thread_key:
+                            try:
+                                last_id = self._last_msg_by_chat_thread.get(chat_id, {}).get(thread_key)
+                            except Exception:
+                                last_id = None
+                            if last_id is not None and "reply_to_message_id" not in retry_kwargs:
+                                retry_kwargs["reply_to_message_id"] = last_id
+                        msg2 = await self._safe_send_once(chat_id, text, retry_kwargs)
                         self._per_chat_last_send[chat_id] = time.monotonic()
+                        # Actualizar hilo con el nuevo message_id
+                        if thread_key and msg2 is not None:
+                            try:
+                                mid2 = getattr(msg2, "message_id", None)
+                                if isinstance(mid2, int):
+                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid2
+                            except Exception:
+                                pass
                         logging.warning(
                             f"[Telegram] Reenvío sin formato exitoso a {chat_id} tras BadRequest de entidades")
                         return
@@ -1969,6 +2048,586 @@ class TelegramNotifier:
         """Envía un mensaje a un chat específico usando la cola y rate limiting."""
         await self._enqueue(chat_id, text)
 
+    async def send_to_chat_thread(self, chat_id: int, thread_key: str, text: str):
+        """Envía un mensaje a un chat usando reply threading por clave (SYM+TF, etc.)."""
+        await self._enqueue(chat_id, text, {"_thread_key": str(thread_key) if thread_key is not None else ""})
+
+    # ==============================
+    # Fear & Greed helpers/scheduler
+    # ==============================
+    @staticmethod
+    def _spanish_rating(r: str) -> str:
+        try:
+            m = {
+                "extreme fear": "😱 Miedo extremo",
+                "fear": "😟 Miedo",
+                "neutral": "😐 Neutral",
+                "greed": "😏 Codicia",
+                "extreme greed": "🤩 Codicia extrema",
+            }
+            return m.get(str(r or '').lower(), str(r))
+        except Exception:
+            return str(r)
+
+    @staticmethod
+    def _fmt_hms(seconds: int) -> str:
+        try:
+            sec = max(0, int(seconds))
+            h = sec // 3600
+            m = (sec % 3600) // 60
+            s = sec % 60
+            parts = []
+            if h:
+                parts.append(f"{h}h")
+            if m:
+                parts.append(f"{m}m")
+            if not parts:
+                parts.append(f"{s}s")
+            return " ".join(parts)
+        except Exception:
+            return "?"
+
+    async def _fetch_json(self, url: str) -> Optional[Dict[str, Any]]:
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.get(url, headers={"User-Agent": "Mozilla/5.0 (compatible; BotCrypto/1.0)"}) as resp:
+                    if resp.status != 200:
+                        return None
+                    return await resp.json(content_type=None)
+        except Exception:
+            logging.exception(f"HTTP error fetching {url}")
+            return None
+
+    async def _fetch_cnn_fng(self, date_utc: datetime) -> Optional[Dict[str, Any]]:
+        day = date_utc.strftime('%Y-%m-%d')
+        url = f"https://production.dataviz.cnn.io/index/fearandgreed/graphdata/{day}"
+        data = await self._fetch_json(url)
+        if data:
+            return data
+        # fallback al día previo (por si aún no publica)
+        prev = (date_utc - timedelta(days=1))
+        url2 = f"https://production.dataviz.cnn.io/index/fearandgreed/graphdata/{prev.strftime('%Y-%m-%d')}"
+        return await self._fetch_json(url2)
+
+    def _fmt_cnn_fng(self, data: Dict[str, Any]) -> str:
+        fa = data.get("fear_and_greed") or {}
+        score = fa.get("score")
+        rating = self._spanish_rating(fa.get("rating"))
+        ts = fa.get("timestamp")
+        pc = fa.get("previous_close")
+        w = fa.get("previous_1_week")
+        m = fa.get("previous_1_month")
+        y = fa.get("previous_1_year")
+
+        def num(x):
+            try:
+                return f"{float(x):.1f}"
+            except Exception:
+                return str(x)
+
+        def num0(x):
+            try:
+                return f"{float(x):.0f}"
+            except Exception:
+                return str(x)
+
+        def comp(name: str, key: str) -> str:
+            sec = data.get(key) or {}
+            sc = sec.get("score")
+            rt = self._spanish_rating(sec.get("rating"))
+            return f"• {name}: {num(sc)} {rt}"
+
+        # Encabezado
+        lines = [
+            "🗞️ Fear & Greed Index — Mercado Tradicional",
+            f"",
+            f"📊 Hoy: <b>{num0(score)}</b> {rating}",
+            "",
+        ]
+        # Comparativos
+        prevs = []
+        if pc is not None:
+            prevs.append(f"• Cierre previo: {num(pc)}")
+        if w is not None:
+            prevs.append(f"• Hace 1 semana: {num(w)}")
+        if m is not None:
+            prevs.append(f"• Hace 1 mes: {num(m)}")
+        if y is not None:
+            prevs.append(f"• Hace 1 año: {num(y)}")
+        if prevs:
+            lines.append("Comparativos:")
+            lines.extend(prevs)
+            lines.append("")
+        # Componentes
+        lines.append("🔎 Componentes:")
+        comp_map = [
+            ("Momento S&P 500", "market_momentum_sp500"),
+            ("Momento S&P 125d", "market_momentum_sp125"),
+            ("Fuerza de precio", "stock_price_strength"),
+            ("Amplitud de mercado", "stock_price_breadth"),
+            ("Put/Call", "put_call_options"),
+            ("Volatilidad VIX", "market_volatility_vix"),
+            ("VIX 50d", "market_volatility_vix_50"),
+            ("Bonos basura", "junk_bond_demand"),
+            ("Refugio seguro", "safe_haven_demand"),
+        ]
+        added = False
+        for title, key in comp_map:
+            sec = data.get(key)
+            if isinstance(sec, dict) and sec.get("score") is not None:
+                lines.append(comp(title, key))
+                added = True
+        if not added:
+            lines.append("(Sin desagregar componentes disponibles)")
+        # Fuente y fecha
+        try:
+            dt_line = None
+            if ts:
+                try:
+                    dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                    if not dt.tzinfo:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    dt = dt.astimezone(timezone.utc)
+                    dt_line = f"📅 {dt.strftime('%Y-%m-%d %H:%M UTC')}"
+                except Exception:
+                    pass
+            lines.append("")
+            lines.append("🕒 Fuente: <a href=\"https://edition.cnn.com/markets/fear-and-greed\">CNN</a>")
+            if dt_line:
+                lines.append(dt_line)
+            lines.append("----------------------")
+        except Exception:
+            pass
+        return "\n".join(lines)
+
+    async def _fetch_crypto_fng(self) -> Optional[Dict[str, Any]]:
+        url = "https://api.alternative.me/fng/?limit=31"
+        return await self._fetch_json(url)
+
+    def _fmt_crypto_fng(self, data: Dict[str, Any]) -> str:
+        try:
+            arr = data.get("data") or []
+            d0 = arr[0] if arr else None
+        except Exception:
+            arr = []
+            d0 = None
+        val = d0.get("value") if isinstance(d0, dict) else None
+        rating = d0.get("value_classification") if isinstance(d0, dict) else None
+        eta = d0.get("time_until_update") if isinstance(d0, dict) else None
+
+        def num(x):
+            try:
+                return f"{float(x):.0f}"
+            except Exception:
+                return str(x)
+
+        def _val_at(i: int):
+            try:
+                it = arr[i]
+                return it.get("value") if isinstance(it, dict) else None
+            except Exception:
+                return None
+
+        rating_es = self._spanish_rating(rating)
+        eta_s = None
+        next_line = None
+        if eta is not None:
+            try:
+                eta_i = int(eta)
+                eta_s = self._fmt_hms(eta_i)
+                next_dt = datetime.now(timezone.utc) + timedelta(seconds=eta_i)
+                next_line = f"📅 {next_dt.strftime('%Y-%m-%d %H:%M UTC')}"
+            except Exception:
+                eta_s = None
+                next_line = None
+        # Encabezado
+        lines = [
+            "₿ Fear & Greed Index — Cripto",
+            "",
+            f"📊 Hoy: <b>{num(val)}</b> {rating_es}",
+            "",
+        ]
+        # Comparativos a partir de la serie (nueva primero)
+        prevs = []
+        v_prev = _val_at(1)
+        v_week = _val_at(7)
+        v_month = _val_at(30)
+        if v_prev is not None:
+            prevs.append(f"• Cierre previo: {num(v_prev)}")
+        if v_week is not None:
+            prevs.append(f"• Hace 1 semana: {num(v_week)}")
+        if v_month is not None:
+            prevs.append(f"• Hace 1 mes: {num(v_month)}")
+        if prevs:
+            lines.append("Comparativos:")
+            lines.extend(prevs)
+            lines.append("")
+        # Próxima actualización y fecha
+        if eta_s:
+            lines.append(f"⏳ Próxima actualización: ~{eta_s}")
+            if next_line:
+                lines.append(next_line)
+            lines.append("")
+        # Fuente
+        lines.append("🕒 Fuente: <a href=\"https://alternative.me/crypto/fear-and-greed-index/\">alternative.me</a>")
+        lines.append("----------------------")
+        return "\n".join(lines)
+
+    def _strip_html(self, s: str) -> str:
+        try:
+            t = s or ""
+            # Normalizar saltos de línea HTML
+            t = re.sub(r"<br\s*/?>", "\n", t, flags=re.IGNORECASE)
+            # Quitar etiquetas comunes manteniendo el texto
+            t = re.sub(r"</?(?:b|i|u|em|strong|code|pre|span)[^>]*>", "", t, flags=re.IGNORECASE)
+            # Quitar enlaces dejando sólo el texto visible
+            t = re.sub(r"</?a[^>]*>", "", t, flags=re.IGNORECASE)
+            # Eliminar cualquier otra etiqueta restante
+            t = re.sub(r"<[^>]+>", "", t)
+            # Des-escapar entidades HTML
+            t = html.unescape(t)
+            # Colapsar espacios y líneas múltiples
+            t = re.sub(r"\s+\n", "\n", t)
+            t = re.sub(r"\n{3,}", "\n\n", t)
+            return t.strip()
+        except Exception:
+            return s
+
+    def _build_fng_prompt(self, trad_block_html: str, crypto_block_html: str) -> str:
+        trad = self._strip_html(trad_block_html)
+        crypto = self._strip_html(crypto_block_html)
+        parts = [
+            "Actúa como **super analista de sentimiento de mercado**. Te daré bloques con el Fear & Greed:",
+            "1) **Mercado Tradicional (CNN)**",
+            "2) **Cripto (alternative.me)**",
+            "",
+            "Tareas para cada bloque recibido:",
+            "- Usa un **lenguaje simple y claro**, entendible para cualquier persona (evita jerga).",
+            "- Resume el **sentimiento actual en UNA frase clara** (nivel + sesgo).",
+            "- Señala **2–4 señales dominantes** de los componentes (momentum, breadth/fuerza, put/call, VIX/volatilidad, bonos basura, refugio seguro, etc).",
+            "- Destaca **divergencias** si las hay (ej: acciones en codicia vs crédito en miedo).",
+            "- Cierra con **UNA línea de conclusión** que indique sesgo (alcista/neutral/bajista) y grado de convicción, sin dar consejos de inversión.",
+            "",
+            "Estilo y formato:",
+            "- **Español**, profesional, conciso (80–120 palabras por bloque; no extremadamente largo).",
+            "- Usa **viñetas y emojis sobrios** solo para el estado (😱 Miedo extremo / 😟 Miedo / 😐 Neutral / 😏 Codicia / 🤩 Codicia extrema).",
+            "- Si falta algún componente, omítelo sin mencionarlo.",
+            "- **No repitas datos literalmente: interpreta.**"
+            "- No escribas enlaces ni fuentes",
+            "- Dale buen espaciado para que se lea bien en Telegram.",
+            "",
+            "Ejemplo de formato esperado:",
+            "",
+            "📈 <b>Tradicional — Interpretación</b>",
+            "",
+            "📊 <b>Resumen:</b> 52 😐 Neutral",
+            "",
+            "Sesgo mixto: el impulso refleja miedo, mientras fuerza, amplitud y put/call apuntan a codicia.",
+            "",
+            "🔎 <b>Señales clave:</b>",
+            "{{ Aquí va tu INTERPRETACIÓN de las señales, no quiero que solo las repitas sino que las interpretes }}",
+            "",
+            "⚖️ <b>Divergencias:</b> impulso débil contrasta con codicia en amplitud/fuerza y fuerte miedo en crédito → fragilidad subyacente.",
+            "",
+            "✅ <b>Conclusión:</b> Sesgo 😐 Neutral | Convicción baja",
+            "",
+            "📊 <b>Posible movimiento:</b> {{ Aquí pones hacia dónde es más probable que se moverá el mercado tradicional según el análisis anterior }}",
+            "",
+            "------------------------------",
+            "",
+            "<b>₿ Cripto — Interpretación</b>",
+            "",
+            "📊 Resumen: <b>53 😏 Codicia</b>",
+            "",
+            "Sesgo alcista moderado: por encima de neutral, aunque lejos del máximo mensual.",
+            "",
+            "🔎 <b>Señales clave:</b>",
+            "• Momentum corto plazo → ✅ positivo (49 → 55)",
+            "• Perspectiva intermedia → 😏 Codicia moderada (<64 hace un mes)",
+            "",
+            "⚖️ Divergencias: cripto mantiene apetito por el riesgo, mientras el mercado tradicional luce más cauteloso.",
+            "",
+            "✅ <b>Conclusión:</b> Sesgo 😏 Alcista | Convicción baja-moderada",
+            "",
+            "📊 <b>Posible movimiento:</b> {{ Aquí pones hacia dónde es más probable que se moverá el mercado cripto según el análisis anterior }}",
+            "",
+            "------------------------------",
+            "",
+            "🌐 <b>Interpretación General</b>"
+            "",
+            "{{ Aquí debes dar una visión conjunta entre ambos mercados, destacando si coinciden en el sentimiento o si hay divergencias importantes }}",
+            "",
+            "ENTRADA:",
+            "— Tradicional:",
+            trad,
+            "",
+            "— Cripto:",
+            crypto,
+            "",
+            "SALIDA:",
+            "Un análisis formateado apto para Telegram (no markdown) siguiendo el ejemplo anterior, en **lenguaje simple, claro**."
+        ]
+        return "\n".join(parts)
+
+    async def _request_fng_analysis(self, trad_block_html: str, crypto_block_html: str) -> Optional[str]:
+        try:
+            api_key = os.environ.get("OPENAI_API_KEY")
+            if not api_key:
+                logging.info("OPENAI_API_KEY no configurada: se omite análisis FNG.")
+                return None
+            prompt = self._build_fng_prompt(trad_block_html, crypto_block_html)
+
+            def _call_sync(p: str) -> Optional[str]:
+                try:
+                    mod = __import__("openai")  # import dinámico para evitar errores estáticos
+                    OpenAI = getattr(mod, "OpenAI", None)
+                    if OpenAI is None:
+                        return None
+                    client = OpenAI(api_key=api_key)
+                    resp = client.responses.create(
+                        model="gpt-5-2025-08-07",
+                        input=p,
+                    )
+                    text = getattr(resp, "output_text", None)
+                    if text:
+                        return text.strip()
+                    try:
+                        return resp.output[0].content[0].text.strip()
+                    except Exception:
+                        return None
+                except Exception:
+                    logging.exception("Error llamando OpenAI para análisis FNG")
+                    return None
+
+            return await asyncio.to_thread(_call_sync, prompt)
+        except Exception:
+            logging.exception("Fallo interno preparando análisis FNG")
+            return None
+
+    def _split_fng_analysis_sections(self, analysis_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """
+        Intenta dividir el texto combinado de análisis en tres secciones:
+        (tradicional, cripto, general), usando la línea de separadores
+        ------------------------------ como guía. Devuelve None en
+        aquellas secciones que no puedan determinarse.
+        """
+        try:
+            if not analysis_text:
+                return None, None, None
+            text = analysis_text.strip()
+            # Primero, intentar división por separadores de guiones completos en líneas
+            import re as _re
+            parts = _re.split(r"^\s*-{10,}\s*$", text, flags=_re.MULTILINE)
+            parts = [p.strip() for p in parts if p and p.strip()]
+            trad = crypto = general = None
+            if len(parts) >= 3:
+                trad, crypto, general = parts[0], parts[1], parts[2]
+            else:
+                # Fallback por encabezados
+                # Buscar bloques que comienzan con títulos esperados
+                # Dividir por encabezados conocidos en español
+                headers = [
+                    r"^[^\n]*Tradicional[^\n]*$",
+                    r"^[^\n]*Cripto[^\n]*$",
+                    r"^[^\n]*Interpretación General[^\n]*$",
+                ]
+                indices = []
+                for h in headers:
+                    m = _re.search(h, text, flags=_re.IGNORECASE | _re.MULTILINE)
+                    if m:
+                        indices.append((m.start(), h))
+                indices.sort(key=lambda x: x[0])
+                if indices:
+                    # Extraer segmentos entre índices encontrados
+                    segs = []
+                    for i, (start, h) in enumerate(indices):
+                        end = indices[i + 1][0] if i + 1 < len(indices) else len(text)
+                        segs.append(text[start:end].strip())
+                    if len(segs) >= 1:
+                        trad = segs[0]
+                    if len(segs) >= 2:
+                        crypto = segs[1]
+                    if len(segs) >= 3:
+                        general = segs[2]
+            return trad, crypto, general
+        except Exception:
+            logging.exception("Error dividiendo secciones de análisis FNG")
+            return None, None, None
+
+    def _build_single_fng_prompt(self, block_html: str, market_label: str) -> str:
+        block = self._strip_html(block_html)
+        parts = [
+            f"Analiza y resume el índice Fear & Greed del mercado {market_label} en español, para adjuntar al final de un mensaje de Telegram.",
+            "Requisitos:",
+            "- Lenguaje simple, claro y conciso (40–90 palabras).",
+            "- No repitas datos literalmente: interpreta.",
+            "- Incluye: 1) Resumen del sentimiento (nivel + sesgo con emoji sobrio), 2) 2–3 señales o factores dominantes interpretados, 3) Conclusión en UNA línea (sesgo y convicción).",
+            "- Sin enlaces, sin fuentes, sin formato complejo.",
+            "- No uses etiquetas HTML.",
+            "\nENTRADA:",
+            block,
+            "\nSALIDA:",
+            "Un párrafo breve y bien espaciado para Telegram.",
+        ]
+        return "\n".join(parts)
+
+    async def _request_single_fng_analysis(self, block_html: str, market_label: str) -> Optional[str]:
+        try:
+            api_key = os.environ.get("OPENAI_API_KEY")
+            if not api_key:
+                logging.info("OPENAI_API_KEY no configurada: se omite análisis FNG de %s.", market_label)
+                return None
+            prompt = self._build_single_fng_prompt(block_html, market_label)
+
+            def _call_sync(p: str) -> Optional[str]:
+                try:
+                    mod = __import__("openai")
+                    OpenAI = getattr(mod, "OpenAI", None)
+                    if OpenAI is None:
+                        return None
+                    client = OpenAI(api_key=api_key)
+                    resp = client.responses.create(
+                        model="gpt-5-2025-08-07",
+                        input=p,
+                    )
+                    text = getattr(resp, "output_text", None)
+                    if text:
+                        return text.strip()
+                    try:
+                        return resp.output[0].content[0].text.strip()
+                    except Exception:
+                        return None
+                except Exception:
+                    logging.exception("Error llamando OpenAI para análisis FNG de %s", market_label)
+                    return None
+
+            return await asyncio.to_thread(_call_sync, prompt)
+        except Exception:
+            logging.exception("Fallo interno preparando análisis FNG de %s", market_label)
+            return None
+
+    async def _send_and_pin_to_thread(self, chat_id: int, thread_key: str, text: str, pin: bool = True):
+        if not self.bot:
+            return
+        # reply al último del hilo (si existe)
+        try:
+            reply_id = self._last_msg_by_chat_thread.get(chat_id, {}).get(thread_key)
+        except Exception:
+            reply_id = None
+
+        # Preparar kwargs con autodetección de riesgos de parseo (como en _enqueue)
+        send_kwargs = {"disable_web_page_preview": True}
+        if reply_id is not None:
+            send_kwargs["reply_to_message_id"] = reply_id
+
+        # Si el texto contiene comparadores o patrones problemáticos para HTML, forzar texto plano
+        try:
+            t = str(text or "")
+            risky = False
+            if ("<" in t) or (">" in t):
+                if (" < " in t) or (" > " in t) or ("<=" in t) or (">=" in t) or t.strip().endswith(
+                        "<") or t.strip().startswith(">"):
+                    risky = True
+                else:
+                    # Ej.: "<64 hace un mes" provocado por el análisis IA
+                    import re as _re  # usar alias local para evitar sombras
+                    if _re.search(r"<\d", t):
+                        risky = True
+            if risky:
+                send_kwargs["parse_mode"] = None
+        except Exception:
+            pass
+
+        # Enviar con fallback si hay errores de entidades HTML
+        try:
+            msg = await self.bot.send_message(chat_id, text, **send_kwargs)
+        except TelegramBadRequest as e:
+            err = str(e)
+            if "parse entities" in err.lower() or "can't parse entities" in err.lower():
+                try:
+                    send_kwargs["parse_mode"] = None
+                    msg = await self.bot.send_message(chat_id, text, **send_kwargs)
+                except Exception:
+                    logging.exception(f"No se pudo enviar mensaje FNG a chat {chat_id} (fallback sin formato)")
+                    return
+            else:
+                logging.exception(f"No se pudo enviar/pinear mensaje FNG a chat {chat_id}")
+                return
+        except Exception:
+            logging.exception(f"No se pudo enviar/pinear mensaje FNG a chat {chat_id}")
+            return
+
+        # Guardar último message_id para el hilo y pinear si corresponde
+        if msg is not None:
+            mid = getattr(msg, "message_id", None)
+            if isinstance(mid, int):
+                try:
+                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                except Exception:
+                    pass
+                if pin:
+                    with contextlib.suppress(Exception):
+                        await self.bot.pin_chat_message(chat_id, mid, disable_notification=True)
+
+    def _next_2205_utc(self, now: Optional[datetime] = None) -> datetime:
+        now = now or datetime.now(timezone.utc)
+        target = now.replace(hour=22, minute=5, second=0, microsecond=0)
+        if now >= target:
+            target = target + timedelta(days=1)
+        return target
+
+    async def _post_fng_broadcasts(self, only_chat_id: Optional[int] = None):
+        # fetch data primero para reutilizar resultados
+        cnn = await self._fetch_cnn_fng(datetime.now(timezone.utc))
+        crypto = await self._fetch_crypto_fng()
+        if not cnn and not crypto:
+            logging.warning("No se pudo obtener FNG (cnn y crypto).")
+            return
+        text_stock = self._fmt_cnn_fng(cnn) if cnn else "No disponible (CNN)."
+        text_crypto = self._fmt_crypto_fng(crypto) if crypto else "No disponible (Cripto)."
+        if only_chat_id is not None:
+            targets = [only_chat_id]
+        else:
+            targets = list(self.chat_ids)
+        # Generar el análisis en UNA sola petición a OpenAI y dividirlo en secciones
+        general_msg = None
+        try:
+            combined = await self._request_fng_analysis(text_stock, text_crypto)
+            if combined:
+                trad_sec, crypto_sec, general_sec = self._split_fng_analysis_sections(combined)
+                if trad_sec:
+                    text_stock = f"{text_stock}\n\n🤖 Análisis IA:\n{trad_sec.strip()}"
+                if crypto_sec:
+                    text_crypto = f"{text_crypto}\n\n🤖 Análisis IA:\n{crypto_sec.strip()}"
+                if general_sec:
+                    general_msg = "🤖 Interpretación General (IA)\n\n" + general_sec.strip()
+        except Exception:
+            logging.exception("No se pudo generar/parsear análisis IA combinado de FNG")
+
+        for cid in targets:
+            await self._send_and_pin_to_thread(cid, self._FNG_STOCK_THREAD, text_stock, pin=False)
+            await self._send_and_pin_to_thread(cid, self._FNG_CRYPTO_THREAD, text_crypto, pin=False)
+            if general_msg:
+                await self._send_and_pin_to_thread(cid, self._FNG_ANALYSIS_THREAD, general_msg, pin=True)
+
+    async def _fng_scheduler_loop(self):
+        while True:
+            try:
+                now = datetime.now(timezone.utc)
+                nxt = self._next_2205_utc(now)
+                sleep_s = max(1, int((nxt - now).total_seconds()))
+                await asyncio.sleep(sleep_s)
+                # publicar una vez por día
+                await self._post_fng_broadcasts()
+                # pequeña espera para evitar publicar dos veces si el reloj reingresa en el mismo minuto
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logging.exception("Error en fng_scheduler_loop")
+                await asyncio.sleep(5)
+
     def record_trade(self, chat_id: int, ev: Dict[str, Any], max_store: int = 200) -> None:
         """Guarda un evento de cierre en el historial del chat."""
         try:
@@ -1995,7 +2654,7 @@ class TelegramNotifier:
         except Exception:
             logging.exception("Error enviando mensaje de apagado")
         # Cancelar tareas internas
-        for t in (self._subs_log_task, self._polling_task, self._sender_task):
+        for t in (self._subs_log_task, self._polling_task, self._sender_task, self._fng_task):
             if t:
                 t.cancel()
                 with contextlib.suppress(Exception):

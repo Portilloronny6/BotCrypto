@@ -7,6 +7,7 @@ from typing import Dict, List, Optional, Callable, Awaitable
 OnRetain = Callable[[str], Awaitable[None]]  # pedir WS ticker para símbolo
 OnRelease = Callable[[str], Awaitable[None]]  # liberar WS ticker para símbolo
 SendToChat = Callable[[int, str], Awaitable[None]]
+SendToChatThread = Callable[[int, str, str], Awaitable[None]]
 
 
 @dataclass
@@ -35,6 +36,7 @@ class AlertManager:
             send_to_chat: SendToChat,
             retain_symbol: OnRetain,
             release_symbol: OnRelease,
+            send_to_chat_thread: Optional[SendToChatThread] = None,
     ):
         # Limitar a los símbolos soportados explícitamente
         base_allowed = set(s.upper() for s in (allowed_symbols or []))
@@ -42,6 +44,7 @@ class AlertManager:
         self.allowed = base_allowed & supported if base_allowed else supported
 
         self._send_to_chat = send_to_chat
+        self._send_to_chat_thread = send_to_chat_thread
         self._retain_symbol = retain_symbol
         self._release_symbol = release_symbol
 
@@ -212,7 +215,7 @@ class AlertManager:
         )
         if targets:
             text += f"\nPróximos avisos: {targets}"
-        await self._send(r.chat_id, text)
+        await self._send(r.chat_id, r.symbol, text)
         r.last_triggered_at = now
         if r.repeat:
             # Reanclar para 'cada X% desde el último aviso'
@@ -238,10 +241,21 @@ class AlertManager:
             return
         arrow = '⬆️' if crossed_up else '⬇️'
         text = f"🔔 Alerta {r.symbol} — Cruce {arrow} nivel {r.value}\nPrecio: <b>{price}</b>"
-        await self._send(r.chat_id, text)
+        await self._send(r.chat_id, r.symbol, text)
         r.last_triggered_at = now
         if not r.repeat:
             r.one_shot_done = True
 
-    async def _send(self, chat_id: int, text: str):
+    async def _send(self, chat_id: int, symbol: str, text: str):
+        sym = (symbol or "").upper()
+        sender_thread = getattr(self, "_send_to_chat_thread", None)
+        if callable(sender_thread):
+            # Usar hilo por símbolo (respuesta al último mensaje de ALERT:{SYM} en ese chat)
+            thread_key = f"ALERT:{sym}"
+            try:
+                await sender_thread(chat_id, thread_key, text)
+                return
+            except Exception:
+                # Fallback al envío simple
+                pass
         await self._send_to_chat(chat_id, text)
