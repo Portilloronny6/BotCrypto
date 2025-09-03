@@ -2570,9 +2570,9 @@ class TelegramNotifier:
                     with contextlib.suppress(Exception):
                         await self.bot.pin_chat_message(chat_id, mid, disable_notification=True)
 
-    def _next_2205_utc(self, now: Optional[datetime] = None) -> datetime:
+    def _next_0500_utc(self, now: Optional[datetime] = None) -> datetime:
         now = now or datetime.now(timezone.utc)
-        target = now.replace(hour=22, minute=5, second=0, microsecond=0)
+        target = now.replace(hour=5, minute=0, second=0, microsecond=0)
         if now >= target:
             target = target + timedelta(days=1)
         return target
@@ -2615,7 +2615,7 @@ class TelegramNotifier:
         while True:
             try:
                 now = datetime.now(timezone.utc)
-                nxt = self._next_2205_utc(now)
+                nxt = self._next_0500_utc(now)
                 sleep_s = max(1, int((nxt - now).total_seconds()))
                 await asyncio.sleep(sleep_s)
                 # publicar una vez por día
