@@ -44,6 +44,15 @@ class TelegramNotifier:
     get_current_settings: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None
     set_execute_orders: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_margin_mode: Optional[Callable[[str], Awaitable[str]]] = None
+    # Trailing control
+    set_trailing_type: Optional[Callable[[str], Awaitable[str]]] = None
+    set_trail_pct: Optional[Callable[[float], Awaitable[float]]] = None
+    set_chandelier_k: Optional[Callable[[float], Awaitable[float]]] = None
+    set_chandelier_period: Optional[Callable[[int], Awaitable[int]]] = None
+    set_tp1_pct: Optional[Callable[[float], Awaitable[float]]] = None
+    set_tp2_pct: Optional[Callable[[float], Awaitable[float]]] = None
+    set_tp1_frac: Optional[Callable[[float], Awaitable[float]]] = None
+    set_tp2_frac: Optional[Callable[[float], Awaitable[float]]] = None
     # Nuevo: callback para cerrar una posición de un usuario (chat)
     close_user_position: Optional[Callable[[int, str, str, float, int], Awaitable[Dict[str, Any]]]] = None
     chat_ids: Set[int] = field(default_factory=set)
@@ -270,6 +279,8 @@ class TelegramNotifier:
                 next_label = "AISLADO" if mode != "ISOLATED" else "CROSS"
                 margin_text = f"🔀 {mode} (cambiar a {next_label})"
                 rows.append([InlineKeyboardButton(text=margin_text, callback_data="MARGIN:TOGGLE")])
+            # Acceso directo a Trailing/TPs
+            rows.append([InlineKeyboardButton(text="🔧 Trailing/TPs", callback_data="CFG:TRAIL")])
             rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
             return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -641,6 +652,271 @@ class TelegramNotifier:
                 pass
             await call.answer("Mercado: Spot")
 
+        # ==============================
+        # Trailing Stop: ver/ajustar tipo
+        # ==============================
+        @self.dp.message(Command("trailing"))
+        async def handle_trailing_cmd(msg: Message):
+            # Obtener ajustes actuales
+            s = {}
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+            ttype = str((s or {}).get("trailing_type", "percent")).lower()
+            trail_pct = float((s or {}).get("trail_pct", 0.015))
+            chand_k = float((s or {}).get("chandelier_k", 3.0))
+            tp1_pct = float((s or {}).get("tp1_pct", 0.02))
+            tp2_pct = float((s or {}).get("tp2_pct", 0.05))
+            tp1_frac = float((s or {}).get("tp1_frac", 0.5))
+            tp2_frac = float((s or {}).get("tp2_frac", 0.25))
+            chand_p = int((s or {}).get("chandelier_period", 14))
+            txt = (
+                "⚙️ Ajustes de Trailing/TP actuales:\n"
+                f"• Tipo: <b>{ttype}</b>\n"
+                f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
+                f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
+                f"• Chandelier period: <b>{chand_p}</b>\n"
+                f"• TP1: al <b>{tp1_pct * 100:.2f}%</b> el <b>{tp1_frac * 100:.0f}%</b>\n"
+                f"• TP2: al <b>{tp2_pct * 100:.2f}%</b> el <b>{tp2_frac * 100:.0f}%</b>\n"
+                "\nElige el tipo de trailing o ajusta parámetros:"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=("✅ Percent" if ttype == "percent" else "Percent"),
+                                         callback_data="TRAILTYPE:percent"),
+                    InlineKeyboardButton(text=("✅ Chandelier" if ttype == "chandelier" else "Chandelier"),
+                                         callback_data="TRAILTYPE:chandelier"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP1% -0.5", callback_data="TPADJ:tp1_pct:-0.005"),
+                    InlineKeyboardButton(text="TP1% +0.5", callback_data="TPADJ:tp1_pct:0.005"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP2% -0.5", callback_data="TPADJ:tp2_pct:-0.005"),
+                    InlineKeyboardButton(text="TP2% +0.5", callback_data="TPADJ:tp2_pct:0.005"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP1 frac -5%", callback_data="TPADJ:tp1_frac:-0.05"),
+                    InlineKeyboardButton(text="TP1 frac +5%", callback_data="TPADJ:tp1_frac:0.05"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP2 frac -5%", callback_data="TPADJ:tp2_frac:-0.05"),
+                    InlineKeyboardButton(text="TP2 frac +5%", callback_data="TPADJ:tp2_frac:0.05"),
+                ],
+                [
+                    InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
+                    InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
+                ],
+                [
+                    InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
+                    InlineKeyboardButton(text="Chand k +0.5", callback_data="TPADJ:chand_k:0.5"),
+                ],
+                [
+                    InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
+                    InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
+                ],
+            ])
+            await msg.answer(txt, reply_markup=kb)
+
+        @self.dp.callback_query(F.data.startswith("TRAILTYPE:"))
+        async def handle_trailing_type(call: CallbackQuery):
+            try:
+                ttype = call.data.split(":", 1)[1].lower()
+            except Exception:
+                return await call.answer("Formato inválido", show_alert=True)
+            if ttype not in ("percent", "chandelier"):
+                return await call.answer("Tipo inválido", show_alert=True)
+            if not self.set_trailing_type:
+                return await call.answer("Acción no disponible", show_alert=True)
+            # Aplicar cambio
+            with contextlib.suppress(Exception):
+                await self.set_trailing_type(ttype)
+            # Refrescar ajustes
+            s = {}
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+            ttype_cur = str((s or {}).get("trailing_type", ttype)).lower()
+            trail_pct = float((s or {}).get("trail_pct", 0.015))
+            chand_k = float((s or {}).get("chandelier_k", 3.0))
+            tp1_pct = float((s or {}).get("tp1_pct", 0.02))
+            tp2_pct = float((s or {}).get("tp2_pct", 0.05))
+            tp1_frac = float((s or {}).get("tp1_frac", 0.5))
+            tp2_frac = float((s or {}).get("tp2_frac", 0.25))
+            chand_p = int((s or {}).get("chandelier_period", 14))
+            txt = (
+                "⚙️ Ajustes de Trailing/TP actuales:\n"
+                f"• Tipo: <b>{ttype_cur}</b>\n"
+                f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
+                f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
+                f"• Chandelier period: <b>{chand_p}</b>\n"
+                f"• TP1: <b>{tp1_pct * 100:.2f}%</b> x <b>{tp1_frac * 100:.0f}%</b>\n"
+                f"• TP2: <b>{tp2_pct * 100:.2f}%</b> x <b>{tp2_frac * 100:.0f}%</b>\n"
+                "\nElige el tipo de trailing o ajusta parámetros:"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=("✅ Percent" if ttype_cur == "percent" else "Percent"),
+                                         callback_data="TRAILTYPE:percent"),
+                    InlineKeyboardButton(text=("✅ Chandelier" if ttype_cur == "chandelier" else "Chandelier"),
+                                         callback_data="TRAILTYPE:chandelier"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP1% -0.5", callback_data="TPADJ:tp1_pct:-0.005"),
+                    InlineKeyboardButton(text="TP1% +0.5", callback_data="TPADJ:tp1_pct:0.005"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP2% -0.5", callback_data="TPADJ:tp2_pct:-0.005"),
+                    InlineKeyboardButton(text="TP2% +0.5", callback_data="TPADJ:tp2_pct:0.005"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP1 frac -5%", callback_data="TPADJ:tp1_frac:-0.05"),
+                    InlineKeyboardButton(text="TP1 frac +5%", callback_data="TPADJ:tp1_frac:0.05"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP2 frac -5%", callback_data="TPADJ:tp2_frac:-0.05"),
+                    InlineKeyboardButton(text="TP2 frac +5%", callback_data="TPADJ:tp2_frac:0.05"),
+                ],
+                [
+                    InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
+                    InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
+                ],
+                [
+                    InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
+                    InlineKeyboardButton(text="Chand k +0.5", callback_data="TPADJ:chand_k:0.5"),
+                ],
+                [
+                    InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
+                    InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
+                ],
+            ])
+            try:
+                if call.message:
+                    await call.message.edit_text(txt, reply_markup=kb)
+            except Exception:
+                pass
+            await call.answer(f"Trailing: {ttype_cur}")
+
+        @self.dp.callback_query(F.data.startswith("TPADJ:"))
+        async def handle_tpadj(call: CallbackQuery):
+            # Formato: TPADJ:param:delta
+            try:
+                _, param, delta_s = call.data.split(":", 2)
+            except Exception:
+                return await call.answer("Formato inválido", show_alert=True)
+            # Leer ajustes actuales
+            s = {}
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+            # Mapa setters
+            setters = {
+                "tp1_pct": self.set_tp1_pct,
+                "tp2_pct": self.set_tp2_pct,
+                "tp1_frac": self.set_tp1_frac,
+                "tp2_frac": self.set_tp2_frac,
+                "trail_pct": self.set_trail_pct,
+                "chand_k": self.set_chandelier_k,
+                "chand_p": self.set_chandelier_period,
+            }
+            if param not in setters or not setters[param]:
+                return await call.answer("Acción no disponible", show_alert=True)
+            # Valor actual
+            cur_val = None
+            if param == "tp1_pct":
+                cur_val = float((s or {}).get("tp1_pct", 0.02))
+            elif param == "tp2_pct":
+                cur_val = float((s or {}).get("tp2_pct", 0.05))
+            elif param == "tp1_frac":
+                cur_val = float((s or {}).get("tp1_frac", 0.5))
+            elif param == "tp2_frac":
+                cur_val = float((s or {}).get("tp2_frac", 0.25))
+            elif param == "trail_pct":
+                cur_val = float((s or {}).get("trail_pct", 0.015))
+            elif param == "chand_k":
+                cur_val = float((s or {}).get("chandelier_k", 3.0))
+            elif param == "chand_p":
+                cur_val = int((s or {}).get("chandelier_period", 14))
+            # Delta
+            try:
+                if param == "chand_p":
+                    delta = int(float(delta_s))
+                else:
+                    delta = float(delta_s)
+            except Exception:
+                delta = 0
+            new_val = (cur_val + delta) if (cur_val is not None) else delta
+            # Aplicar
+            try:
+                await setters[param](new_val)
+            except Exception:
+                return await call.answer("No se pudo aplicar", show_alert=True)
+            # Refrescar carta
+            s2 = {}
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s2 = await self.get_current_settings()
+            ttype_cur = str((s2 or {}).get("trailing_type", "percent")).lower()
+            trail_pct = float((s2 or {}).get("trail_pct", 0.015))
+            chand_k = float((s2 or {}).get("chandelier_k", 3.0))
+            tp1_pct = float((s2 or {}).get("tp1_pct", 0.02))
+            tp2_pct = float((s2 or {}).get("tp2_pct", 0.05))
+            tp1_frac = float((s2 or {}).get("tp1_frac", 0.5))
+            tp2_frac = float((s2 or {}).get("tp2_frac", 0.25))
+            chand_p = int((s2 or {}).get("chandelier_period", 14))
+            txt = (
+                "⚙️ Ajustes de Trailing/TP actuales:\n"
+                f"• Tipo: <b>{ttype_cur}</b>\n"
+                f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
+                f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
+                f"• Chandelier period: <b>{chand_p}</b>\n"
+                f"• TP1: <b>{tp1_pct * 100:.2f}%</b> x <b>{tp1_frac * 100:.0f}%</b>\n"
+                f"• TP2: <b>{tp2_pct * 100:.2f}%</b> x <b>{tp2_frac * 100:.0f}%</b>\n"
+                "\nElige el tipo de trailing o ajusta parámetros:"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=("✅ Percent" if ttype_cur == "percent" else "Percent"),
+                                         callback_data="TRAILTYPE:percent"),
+                    InlineKeyboardButton(text=("✅ Chandelier" if ttype_cur == "chandelier" else "Chandelier"),
+                                         callback_data="TRAILTYPE:chandelier"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP1% -0.5", callback_data="TPADJ:tp1_pct:-0.005"),
+                    InlineKeyboardButton(text="TP1% +0.5", callback_data="TPADJ:tp1_pct:0.005"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP2% -0.5", callback_data="TPADJ:tp2_pct:-0.005"),
+                    InlineKeyboardButton(text="TP2% +0.5", callback_data="TPADJ:tp2_pct:0.005"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP1 frac -5%", callback_data="TPADJ:tp1_frac:-0.05"),
+                    InlineKeyboardButton(text="TP1 frac +5%", callback_data="TPADJ:tp1_frac:0.05"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP2 frac -5%", callback_data="TPADJ:tp2_frac:-0.05"),
+                    InlineKeyboardButton(text="TP2 frac +5%", callback_data="TPADJ:tp2_frac:0.05"),
+                ],
+                [
+                    InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
+                    InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
+                ],
+                [
+                    InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
+                    InlineKeyboardButton(text="Chand k +0.5", callback_data="TPADJ:chand_k:0.5"),
+                ],
+                [
+                    InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
+                    InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
+                ],
+            ])
+            try:
+                if call.message:
+                    await call.message.edit_text(txt, reply_markup=kb)
+            except Exception:
+                pass
+            await call.answer("Actualizado")
+
         @self.dp.callback_query(F.data.startswith("LEV:"))
         async def handle_lev_select(call: CallbackQuery):
             try:
@@ -692,6 +968,74 @@ class TelegramNotifier:
                 lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
             text = "\n".join(lines)
             await msg.answer(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
+
+        @self.dp.callback_query(F.data == "CFG:TRAIL")
+        async def handle_cfg_trail(call: CallbackQuery):
+            # Mostrar la misma tarjeta de Trailing/TPs que /trailing pero desde Ajustes
+            s = {}
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+            ttype = str((s or {}).get("trailing_type", "percent")).lower()
+            trail_pct = float((s or {}).get("trail_pct", 0.015))
+            chand_k = float((s or {}).get("chandelier_k", 3.0))
+            tp1_pct = float((s or {}).get("tp1_pct", 0.02))
+            tp2_pct = float((s or {}).get("tp2_pct", 0.05))
+            tp1_frac = float((s or {}).get("tp1_frac", 0.5))
+            tp2_frac = float((s or {}).get("tp2_frac", 0.25))
+            chand_p = int((s or {}).get("chandelier_period", 14))
+            txt = (
+                "⚙️ Ajustes de Trailing/TP actuales:\n"
+                f"• Tipo: <b>{ttype}</b>\n"
+                f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
+                f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
+                f"• Chandelier period: <b>{chand_p}</b>\n"
+                f"• TP1: <b>{tp1_pct * 100:.2f}%</b> x <b>{tp1_frac * 100:.0f}%</b>\n"
+                f"• TP2: <b>{tp2_pct * 100:.2f}%</b> x <b>{tp2_frac * 100:.0f}%</b>\n"
+                "\nElige el tipo de trailing o ajusta parámetros:"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=("✅ Percent" if ttype == "percent" else "Percent"),
+                                         callback_data="TRAILTYPE:percent"),
+                    InlineKeyboardButton(text=("✅ Chandelier" if ttype == "chandelier" else "Chandelier"),
+                                         callback_data="TRAILTYPE:chandelier"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP1% -0.5", callback_data="TPADJ:tp1_pct:-0.005"),
+                    InlineKeyboardButton(text="TP1% +0.5", callback_data="TPADJ:tp1_pct:0.005"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP2% -0.5", callback_data="TPADJ:tp2_pct:-0.005"),
+                    InlineKeyboardButton(text="TP2% +0.5", callback_data="TPADJ:tp2_pct:0.005"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP1 frac -5%", callback_data="TPADJ:tp1_frac:-0.05"),
+                    InlineKeyboardButton(text="TP1 frac +5%", callback_data="TPADJ:tp1_frac:0.05"),
+                ],
+                [
+                    InlineKeyboardButton(text="TP2 frac -5%", callback_data="TPADJ:tp2_frac:-0.05"),
+                    InlineKeyboardButton(text="TP2 frac +5%", callback_data="TPADJ:tp2_frac:0.05"),
+                ],
+                [
+                    InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
+                    InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
+                ],
+                [
+                    InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
+                    InlineKeyboardButton(text="Chand k +0.5", callback_data="TPADJ:chand_k:0.5"),
+                ],
+                [
+                    InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
+                    InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
+                ],
+            ])
+            try:
+                if call.message:
+                    await call.message.edit_text(txt, reply_markup=kb)
+            except Exception:
+                pass
+            await call.answer("Trailing/TPs")
 
         @self.dp.callback_query(F.data.startswith("PCT:"))
         async def handle_pct_select(call: CallbackQuery):
@@ -2819,12 +3163,44 @@ class TelegramNotifier:
 
     @staticmethod
     def fmt_tp_sl(ev: dict) -> str:
-        """Formatea un evento de TP o SL para Telegram (HTML)."""
-        icon = "🎯 TP" if ev.get("type") == "TP_HIT" else "🛑 SL"
+        """Formatea un evento de TP/SL/Trailing para Telegram (HTML)."""
+        t = str(ev.get('type') or '').upper()
+        sym = ev.get('symbol')
+        side = ev.get('side')
+        price = ev.get('price')
+        if t == 'TP_PARTIAL':
+            label = ev.get('label') or 'TP'
+            qty = ev.get('qty')
+            qrem = ev.get('qty_remain')
+            market = ev.get('market')
+            lines = [
+                f"🎯 TP Parcial ({label}) — <b>{sym}</b> ({side})",
+                f"• Precio: <b>{price}</b>",
+            ]
+            if qty is not None:
+                lines.append(f"• Cantidad ejecutada: <b>{qty}</b>")
+            if qrem is not None:
+                lines.append(f"• Remanente: <b>{qrem}</b>")
+            if market:
+                lines.append(f"• Mercado: <b>{market.upper()}</b>")
+            return "\n".join(lines)
+        if t == 'TRAIL_STOP':
+            qty = ev.get('qty')
+            market = ev.get('market')
+            lines = [
+                f"🏁 Trailing Stop — <b>{sym}</b> ({side})",
+                f"• Precio salida: <b>{price}</b>",
+            ]
+            if qty is not None:
+                lines.append(f"• Cantidad: <b>{qty}</b>")
+            if market:
+                lines.append(f"• Mercado: <b>{market.upper()}</b>")
+            return "\n".join(lines)
+        # Fallback genérico (compatibilidad)
+        icon = "🎯 TP" if t == "TP_HIT" else ("🛑 SL" if t == "SL" else "ℹ️")
         return (
-            f"{icon} — <b>{ev.get('symbol')}</b> ({ev.get('side')})\n"
-            f"• Precio: {ev.get('price')}\n"
-            f"• TP={ev.get('tp')}\nSL={ev.get('sl')}\n"
+            f"{icon} — <b>{sym}</b> ({side})\n"
+            f"• Precio: {price}\n"
         )
 
     @staticmethod

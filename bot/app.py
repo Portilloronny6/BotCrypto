@@ -299,10 +299,70 @@ class App:
             self.last_prices[str(symbol).upper()] = float(last)
         except Exception:
             pass
-        # Evaluar TP/SL por usuario si está implementado en PositionManager
+        # Evaluar TPs/Trailing por usuario si está implementado en PositionManager
         for cid, pmu in list(self.pm_by_user.items()):
             events = pmu.on_price(symbol, last, bid, ask)
             for ev in events:
+                # Ejecutar parcial/close reales si procede
+                try:
+                    market = str(self.cfg.market).lower()
+                except Exception:
+                    market = 'spot'
+                trader = getattr(self, 'trader', None)
+                executed = False
+                # Ejecutar solo si tenemos qty>0 y ejecución real habilitada
+                try:
+                    qty = float(ev.get('qty') or 0.0)
+                except Exception:
+                    qty = 0.0
+                if self.cfg.execute_orders and trader and qty > 0:
+                    try:
+                        side_pos = str(ev.get('side') or '').lower()  # 'long'|'short'
+                        if market == 'linear':
+                            # reduce-only: SELL para long, BUY para short
+                            order_side = 'SELL' if side_pos == 'long' else 'BUY'
+                            od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(qty))
+                            executed = True
+                            ev.setdefault('order', {})
+                            ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side, 'qty': float(qty), 'resp': od}
+                        elif market == 'spot':
+                            # Sólo aplica a largos (tenencia de base). Para short en spot, no hacer nada.
+                            if side_pos == 'long':
+                                od = await asyncio.to_thread(self.trader.place_spot_market_sell, symbol, float(qty))
+                                executed = True
+                                ev.setdefault('order', {})
+                                ev['order'] = {'category': 'spot', 'executed': True, 'side': 'SELL', 'qty': float(qty), 'resp': od}
+                    except Exception:
+                        logging.exception("Error ejecutando parcial/trailing real para %s", symbol)
+                # Si TRAIL_STOP implica cierre completo, cerrar lógicamente la posición
+                try:
+                    if ev.get('type') == 'TRAIL_STOP':
+                        # Determinar TF desde meta
+                        interval = str(((ev.get('meta') or {}).get('interval')) or 'ALL')
+                        close_ev = pmu.close(symbol.upper(), interval, exit_price=float(last), closed_at=int(time.time()))
+                        if close_ev:
+                            # Adjuntar orden ejecutada si hay
+                            if ev.get('order'):
+                                close_ev['order'] = ev['order']
+                            # Notificar cierre
+                            msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
+                            thread_key = f"TRADE:{symbol.upper()}:{interval}"
+                            if hasattr(self.notifier, 'send_to_chat_thread'):
+                                await self.notifier.send_to_chat_thread(cid, thread_key, msg)
+                            elif hasattr(self.notifier, 'send_to_chat'):
+                                await self.notifier.send_to_chat(cid, msg)
+                            else:
+                                await self.notifier.send_text(msg)
+                            # Activar guardado de reentrada para esa dirección
+                            try:
+                                dir_key = 'BUY' if str(close_ev.get('side')).lower() == 'long' else 'SELL'
+                                self._set_reentry_guard(symbol.upper(), interval, dir_key)
+                            except Exception:
+                                pass
+                        continue  # ya notificado cierre; no imprimir TP msg
+                except Exception:
+                    logging.exception("Error cerrando lógicamente por TRAIL_STOP para %s", symbol)
+                # Notificación del TP parcial o trailing update
                 text = (self.notifier.fmt_tp_sl(ev) if hasattr(self.notifier, 'fmt_tp_sl') else str(ev))
                 if hasattr(self.notifier, 'send_to_chat'):
                     await self.notifier.send_to_chat(cid, text)
@@ -513,6 +573,15 @@ class App:
         lev = int(getattr(self.cfg, 'futures_leverage', 10))
         mmode = str(getattr(self.cfg, 'futures_margin_mode', 'isolated')).lower()
         exec_on = bool(getattr(self.cfg, 'execute_orders', False))
+        # Trailing/TP settings
+        trailing_type = str(getattr(self.cfg, 'trailing_type', 'percent')).lower()
+        trail_pct = float(getattr(self.cfg, 'trail_pct', 0.015))
+        chand_k = float(getattr(self.cfg, 'chandelier_k', 3.0))
+        chand_period = int(getattr(self.cfg, 'chandelier_period', 14))
+        tp1_pct = float(getattr(self.cfg, 'tp1_pct', 0.02))
+        tp2_pct = float(getattr(self.cfg, 'tp2_pct', 0.05))
+        tp1_frac = float(getattr(self.cfg, 'tp1_frac', 0.5))
+        tp2_frac = float(getattr(self.cfg, 'tp2_frac', 0.25))
         # Si es futuros y tenemos trader, intentar leer el modo real desde la cuenta
         scope = None
         if market == "linear" and getattr(self, 'trader', None):
@@ -528,6 +597,16 @@ class App:
             "futures_margin_mode": mmode,
             "futures_margin_scope": scope,
             "execute_orders": exec_on,
+            # trailing
+            "trailing_type": trailing_type,
+            "trail_pct": trail_pct,
+            "chandelier_k": chand_k,
+            "chandelier_period": chand_period,
+            # partial TPs
+            "tp1_pct": tp1_pct,
+            "tp2_pct": tp2_pct,
+            "tp1_frac": tp1_frac,
+            "tp2_frac": tp2_frac,
         }
 
     def _compute_order_qty(self, symbol: str, price_hint: float | None) -> float:
@@ -960,6 +1039,25 @@ class App:
                     meta_open = {"interval": tf, "entry": price, "entry_at": int(time.time())}
                     market = str(self.cfg.market).lower()
                     meta_open["category"] = market
+                    # Trailing/TP params from config
+                    try:
+                        meta_open["tp1_pct"] = float(getattr(self.cfg, 'tp1_pct', 0.02))
+                        meta_open["tp2_pct"] = float(getattr(self.cfg, 'tp2_pct', 0.05))
+                        meta_open["tp1_frac"] = float(getattr(self.cfg, 'tp1_frac', 0.5))
+                        meta_open["tp2_frac"] = float(getattr(self.cfg, 'tp2_frac', 0.25))
+                        meta_open["trailing_type"] = str(getattr(self.cfg, 'trailing_type', 'percent')).lower()
+                        meta_open["trail_pct"] = float(getattr(self.cfg, 'trail_pct', 0.015))
+                        meta_open["chandelier_k"] = float(getattr(self.cfg, 'chandelier_k', 3.0))
+                        # Registrar ATR del momento de entrada si viene en la señal
+                        atr_sig = None
+                        try:
+                            atr_sig = float(sig.get('atr')) if sig.get('atr') is not None else None
+                        except Exception:
+                            atr_sig = None
+                        if atr_sig is not None:
+                            meta_open["atr"] = float(atr_sig)
+                    except Exception:
+                        pass
                     try:
                         if market == "linear":
                             meta_open["fee_rate"] = float(getattr(self.cfg, "fee_rate_linear", 0.0) or 0.0)
@@ -1042,6 +1140,12 @@ class App:
                                     self.notifier.record_trade(cid, close_ev)
                         else:
                             tasks.append(self.notifier.send_text(msg_close))
+                        # Activar guarda de re-entrada: exigir pullback a EMA55 + continuación antes de nueva entrada
+                        try:
+                            dir_key = 'BUY' if str(close_ev.get('side')).lower() == 'long' else 'SELL'
+                            self._set_reentry_guard(sym, tf, dir_key)
+                        except Exception:
+                            pass
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -1097,6 +1201,30 @@ class App:
                     with contextlib.suppress(Exception):
                         pos_info = await asyncio.to_thread(trader.get_position, sym)
 
+                # Oportunidad para limpiar guardas de reentrada si hay pullback a EMA55 + señal
+                try:
+                    self._maybe_clear_reentry_guard(sym, tf, strat, c, bool(getattr(strat, 'last_cond_long', False)), bool(getattr(strat, 'last_cond_short', False)))
+                except Exception:
+                    pass
+
+                # Gateo multi-timeframe y reentrada antes de ejecutar
+                if sig:
+                    stype = str(sig.get('type', '')).upper()
+                    # Reentrada: bloquear si corresponde
+                    if self._is_reentry_blocked(sym, tf, stype):
+                        sig = None
+                    # Multi-timeframe: verificar dependencias
+                    if sig and not self._mtf_gate_ok(sym, tf, stype):
+                        # Si el superior está extendido, permitir solo si hay pullback a EMA55 en TF operativo
+                        try:
+                            cond_cur = getattr(strat, 'last_condition', {}) or {}
+                            ema55_cur = float(cond_cur.get('ema_slow') or 0.0)
+                            near = ema55_cur > 0 and (abs(float(c) - ema55_cur) / ema55_cur <= 0.005)
+                            if not near:
+                                sig = None
+                        except Exception:
+                            sig = None
+
                 # 1) Ejecutar orden si hay señal
                 if sig and cfg.execute_orders and trader:
                     sig = await self._execute_signal(sym, tf, sig, c, t, mode, market, pos_info)
@@ -1117,6 +1245,79 @@ class App:
                 await self._broadcast_condition_if_needed(sym, tf, strat, has_targets)
             finally:
                 q.task_done()
+
+    def _set_reentry_guard(self, sym: str, tf: str, dir_key: str):
+        try:
+            self._reentry_block = getattr(self, '_reentry_block', {})
+            self._reentry_block[(sym.upper(), str(tf), str(dir_key).upper())] = {
+                'since': int(time.time())
+            }
+        except Exception:
+            pass
+
+    def _is_reentry_blocked(self, sym: str, tf: str, dir_key: str) -> bool:
+        try:
+            blk = getattr(self, '_reentry_block', {})
+            return (sym.upper(), str(tf), str(dir_key).upper()) in blk
+        except Exception:
+            return False
+
+    def _maybe_clear_reentry_guard(self, sym: str, tf: str, strat, price: float, cond_long: bool, cond_short: bool):
+        try:
+            # Permitir reentrada cuando el precio re-testea EMA55 (zona de valor) y hay señal de continuación
+            cond = getattr(strat, 'last_condition', {}) or {}
+            ema55 = float(cond.get('ema_slow') or 0.0)
+            if ema55 <= 0:
+                return
+            near = abs(float(price) - ema55) / ema55 <= 0.005  # 0.5% de tolerancia
+            if not near:
+                return
+            # Si hay señal de continuación, remover bloqueos para la dirección respectiva
+            if cond_long:
+                self._reentry_block.pop((sym.upper(), str(tf), 'BUY'), None)
+            if cond_short:
+                self._reentry_block.pop((sym.upper(), str(tf), 'SELL'), None)
+        except Exception:
+            pass
+
+    def _mtf_gate_ok(self, sym: str, tf: str, sig_dir: str) -> bool:
+        # Reglas de dependencias
+        deps = {
+            '1h': ['4h', '1d'],
+            '4h': ['1d'],
+            '1d': ['1w'],
+        }
+        need = deps.get(str(tf), [])
+        if not need:
+            return True
+        # Todas las dependencias deben tener estrategia activa y condición no contradictoria
+        for htf in need:
+            strat = self.strategies.get((sym, htf))
+            if not strat:
+                return False
+            cond = getattr(strat, 'last_condition', None)
+            # Si no hay condición aún (warmup), bloquear
+            if not cond:
+                return False
+            # Alineación simple usando régimen
+            dir_reg = (cond or {}).get('regime_direction') or (getattr(strat, 'regime', {}) or {}).get('direction')
+            conf = float((cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
+            if sig_dir == 'BUY' and dir_reg == 'DOWN' and conf >= 0.3:
+                return False
+            if sig_dir == 'SELL' and dir_reg == 'UP' and conf >= 0.3:
+                return False
+            # Extensión: si precio está extendido vs EMA55 en TF superior, exigir pullback en TF operativo
+            try:
+                price_h = float(cond.get('price') or 0.0)
+                ema55_h = float(cond.get('ema_slow') or 0.0)
+                if price_h > 0 and ema55_h > 0:
+                    ext = abs(price_h - ema55_h) / ema55_h
+                    if ext >= 0.03:  # 3% extendido
+                        # Guardar flag para TF operativo (se verificará fuera con su condición actual)
+                        return False
+            except Exception:
+                pass
+        return True
 
     async def start_stream(self, sym: str, tf: str):
         """Arranca WS para (sym, tf) y asegura ticker/trade por símbolo bajo demanda."""
@@ -1473,6 +1674,115 @@ class App:
             pass
         return m
 
+    async def tg_set_trailing_type(self, t_type: str) -> str:
+        try:
+            t = str(t_type or '').strip().lower()
+        except Exception:
+            t = 'percent'
+        if t not in {'percent', 'chandelier'}:
+            t = str(getattr(self.cfg, 'trailing_type', 'percent')).lower()
+            return t
+        self.cfg.trailing_type = t
+        try:
+            log.info("Trailing type actualizado: %s", t)
+        except Exception:
+            pass
+        return t
+
+    # === Setters para parámetros de trailing/TPs editables por Telegram ===
+    async def tg_set_trail_pct(self, pct: float) -> float:
+        try:
+            v = float(pct)
+        except Exception:
+            v = float(getattr(self.cfg, 'trail_pct', 0.015))
+        # Clamp razonable: 0.1% - 20%
+        v = max(0.001, min(0.2, v))
+        self.cfg.trail_pct = v
+        try:
+            log.info("Trail %% actualizado: %.4f", v)
+        except Exception:
+            pass
+        return v
+
+    async def tg_set_chandelier_k(self, k: float) -> float:
+        try:
+            v = float(k)
+        except Exception:
+            v = float(getattr(self.cfg, 'chandelier_k', 3.0))
+        v = max(0.5, min(10.0, v))
+        self.cfg.chandelier_k = v
+        try:
+            log.info("Chandelier k actualizado: %.3f", v)
+        except Exception:
+            pass
+        return v
+
+    async def tg_set_chandelier_period(self, p: int) -> int:
+        try:
+            v = int(p)
+        except Exception:
+            v = int(getattr(self.cfg, 'chandelier_period', 14))
+        v = max(5, min(50, v))
+        self.cfg.chandelier_period = v
+        try:
+            log.info("Chandelier period actualizado: %d", v)
+        except Exception:
+            pass
+        return v
+
+    async def tg_set_tp1_pct(self, pct: float) -> float:
+        try:
+            v = float(pct)
+        except Exception:
+            v = float(getattr(self.cfg, 'tp1_pct', 0.02))
+        # Clamp 0.3% - 50%
+        v = max(0.003, min(0.5, v))
+        self.cfg.tp1_pct = v
+        try:
+            log.info("TP1 %% actualizado: %.4f", v)
+        except Exception:
+            pass
+        return v
+
+    async def tg_set_tp2_pct(self, pct: float) -> float:
+        try:
+            v = float(pct)
+        except Exception:
+            v = float(getattr(self.cfg, 'tp2_pct', 0.05))
+        v = max(0.003, min(0.5, v))
+        self.cfg.tp2_pct = v
+        try:
+            log.info("TP2 %% actualizado: %.4f", v)
+        except Exception:
+            pass
+        return v
+
+    async def tg_set_tp1_frac(self, frac: float) -> float:
+        try:
+            v = float(frac)
+        except Exception:
+            v = float(getattr(self.cfg, 'tp1_frac', 0.5))
+        v = max(0.05, min(0.95, v))
+        self.cfg.tp1_frac = v
+        try:
+            log.info("TP1 fracción actualizada: %.3f", v)
+        except Exception:
+            pass
+        return v
+
+    async def tg_set_tp2_frac(self, frac: float) -> float:
+        try:
+            v = float(frac)
+        except Exception:
+            v = float(getattr(self.cfg, 'tp2_frac', 0.25))
+        v = max(0.05, min(0.95, v))
+        self.cfg.tp2_frac = v
+        try:
+            log.info("TP2 fracción actualizada: %.3f", v)
+        except Exception:
+            pass
+        return v
+
     async def start(self):
         """Arranca notificaciones y, según modo, lanza workers bajo demanda o todos."""
         try:
@@ -1499,6 +1809,16 @@ class App:
             try:
                 self.notifier.on_set_trade_direction = self.set_trade_direction
                 self.notifier.get_trade_direction = lambda: str(self.cfg.trade_direction).upper()
+                # Exponer ajustes actuales y setters de trailing/TPs
+                self.notifier.get_current_settings = self.tg_get_current_settings
+                self.notifier.set_trailing_type = self.tg_set_trailing_type
+                self.notifier.set_trail_pct = self.tg_set_trail_pct
+                self.notifier.set_chandelier_k = self.tg_set_chandelier_k
+                self.notifier.set_chandelier_period = self.tg_set_chandelier_period
+                self.notifier.set_tp1_pct = self.tg_set_tp1_pct
+                self.notifier.set_tp2_pct = self.tg_set_tp2_pct
+                self.notifier.set_tp1_frac = self.tg_set_tp1_frac
+                self.notifier.set_tp2_frac = self.tg_set_tp2_frac
             except Exception:
                 pass
             # Inyección de callbacks para motor de alertas

@@ -40,10 +40,144 @@ class PositionManager:
             out.extend([p for p in lst if p.open])
         return out
 
-    # Conservamos on_price para compatibilidad, pero no cerrará nada si no hay TP/SL
+    # Motor de TPs parciales y trailing. Devuelve eventos para actuar (parciales/close)
     def on_price(self, symbol: str, last: float, bid: Optional[float] = None, ask: Optional[float] = None) -> List[dict]:
         symbol = symbol.upper()
-        return []
+        events: List[dict] = []
+        for p in list(self.positions.get(symbol, [])):
+            if not p.open:
+                continue
+            meta = p.meta or {}
+            side = p.side
+            # Datos base
+            try:
+                entry = float((meta or {}).get("entry") or 0.0)
+            except Exception:
+                entry = 0.0
+            if entry <= 0:
+                continue
+            try:
+                qty_init = float((meta or {}).get("qty") or (meta or {}).get("qty_init") or 0.0)
+            except Exception:
+                qty_init = 0.0
+            # Si no conocemos qty, igual podemos notificar, pero no ejecutaremos parciales reales
+            qty_remain = float((meta or {}).get("qty_remain", qty_init if qty_init > 0 else 0.0))
+            market = str((meta or {}).get("category") or "spot").lower()
+            # Config por posición (permitir overrides por meta; si no, defaults razonables)
+            tp1_pct = float((meta or {}).get("tp1_pct") or (meta or {}).get("TP1_PCT") or 0.02)
+            tp2_pct = float((meta or {}).get("tp2_pct") or (meta or {}).get("TP2_PCT") or 0.05)
+            tp1_frac = float((meta or {}).get("tp1_frac") or 0.5)
+            tp2_frac = float((meta or {}).get("tp2_frac") or 0.25)
+            trailing_type = str((meta or {}).get("trailing_type") or "percent").lower()
+            trail_pct = float((meta or {}).get("trail_pct") or 0.015)
+            chand_k = float((meta or {}).get("chandelier_k") or 3.0)
+            atr_entry = None
+            try:
+                atr_entry = float((meta or {}).get("atr") or (meta or {}).get("atr_entry") or 0.0) or None
+            except Exception:
+                atr_entry = None
+            # Estados
+            tp1_done = bool((meta or {}).get("tp1_done", False))
+            tp2_done = bool((meta or {}).get("tp2_done", False))
+            peak = float((meta or {}).get("peak", entry))  # para long
+            trough = float((meta or {}).get("trough", entry))  # para short
+            # Calcular retorno relativo
+            ret = (last - entry) / entry if entry > 0 else 0.0
+            # 1) Disparos de TP parciales
+            def _do_partial(frac: float, label: str):
+                nonlocal qty_remain
+                q = 0.0
+                if qty_init > 0:
+                    q = max(0.0, min(qty_remain, qty_init * float(frac)))
+                # Actualizar remanente lógico
+                qty_remain = max(0.0, qty_remain - q) if q > 0 else qty_remain
+                ev = {
+                    "symbol": p.symbol,
+                    "type": "TP_PARTIAL",
+                    "side": side,
+                    "label": label,
+                    "price": float(last),
+                    "qty": float(q),
+                    "qty_remain": float(qty_remain),
+                    "market": market,
+                    "meta": meta,
+                }
+                events.append(ev)
+
+            if side == 'long' and (not tp1_done) and ret >= tp1_pct:
+                tp1_done = True
+                _do_partial(tp1_frac, "TP1")
+            if side == 'long' and tp1_done and (not tp2_done) and ret >= tp2_pct:
+                tp2_done = True
+                _do_partial(tp2_frac, "TP2")
+            if side == 'short' and (not tp1_done) and ret <= -tp1_pct:
+                tp1_done = True
+                _do_partial(tp1_frac, "TP1")
+            if side == 'short' and tp1_done and (not tp2_done) and ret <= -tp2_pct:
+                tp2_done = True
+                _do_partial(tp2_frac, "TP2")
+
+            # 2) Actualizar picos para trailing y calcular stop
+            if side == 'long':
+                if last > peak:
+                    peak = last
+                # trailing percent
+                trail_stop = None
+                if trailing_type == 'percent':
+                    trail_stop = peak * (1.0 - float(trail_pct))
+                elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
+                    # Chandelier largo: highest_since_entry - k*ATR_entry
+                    trail_stop = peak - float(chand_k) * float(atr_entry)
+                # Disparo del trailing
+                if trail_stop is not None and last <= trail_stop:
+                    ev = {
+                        "symbol": p.symbol,
+                        "type": "TRAIL_STOP",
+                        "side": side,
+                        "price": float(last),
+                        "qty": float(qty_remain),
+                        "qty_remain": 0.0,
+                        "market": market,
+                        "meta": meta,
+                    }
+                    qty_remain = 0.0
+                    events.append(ev)
+            else:  # short
+                if last < trough:
+                    trough = last
+                trail_stop = None
+                if trailing_type == 'percent':
+                    trail_stop = trough * (1.0 + float(trail_pct))
+                elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
+                    # Chandelier corto: lowest_since_entry + k*ATR_entry
+                    trail_stop = trough + float(chand_k) * float(atr_entry)
+                if trail_stop is not None and last >= trail_stop:
+                    ev = {
+                        "symbol": p.symbol,
+                        "type": "TRAIL_STOP",
+                        "side": side,
+                        "price": float(last),
+                        "qty": float(qty_remain),
+                        "qty_remain": 0.0,
+                        "market": market,
+                        "meta": meta,
+                    }
+                    qty_remain = 0.0
+                    events.append(ev)
+
+            # Persistir estado en meta
+            meta = dict(meta)
+            meta["tp1_done"] = tp1_done
+            meta["tp2_done"] = tp2_done
+            meta["peak"] = peak
+            meta["trough"] = trough
+            if qty_init > 0:
+                meta["qty_init"] = qty_init
+                meta["qty_remain"] = qty_remain
+                # Mantener qty alineada al remanente para cálculos de fees/pnl en cierre
+                meta["qty"] = qty_remain
+            p.meta = meta
+        return events
 
     def close(self, symbol: str, interval: str, exit_price: float, closed_at: Optional[int] = None) -> Optional[dict]:
         """Cierra la posición abierta para symbol+interval y retorna evento de cierre.

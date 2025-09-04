@@ -79,6 +79,11 @@ class Config:
         futures_leverage: Apalancamiento por defecto para futuros lineales (5/10/20). Por defecto 10.
         fee_rate_spot: Comisión total estimada por lado en SPOT (taker), p. ej. 0.001 = 0.1%.
         fee_rate_linear: Comisión total estimada por lado en FUTURES lineal (taker), p. ej. 0.0006 = 0.06%.
+        trailing_type: Tipo de trailing stop ("percent" | "chandelier").
+        trail_pct: Porcentaje para trailing de tipo percent (0-1).
+        chandelier_k: Multiplicador ATR para Chandelier Exit.
+        chandelier_period: Periodo ATR de referencia (para registrar al abrir).
+        tp1_pct/tp2_pct: Niveles de TP parcial (0-1) y fracciones tp1_frac/tp2_frac.
     """
 
     market: str = os.getenv("MARKET", "spot")  # spot|linear|inverse
@@ -123,6 +128,17 @@ class Config:
     # Tasas estimadas de comisión (taker) para cálculo de PnL neto
     fee_rate_spot: float = float(os.getenv("FEE_RATE_SPOT", 0.001))
     fee_rate_linear: float = float(os.getenv("FEE_RATE_LINEAR", 0.0006))
+
+    # Trailing y TPs parciales
+    trailing_type: str = os.getenv("TRAILING_TYPE", "percent").lower()
+    trail_pct: float = float(os.getenv("TRAIL_PCT", 0.015))  # 1.5% por defecto
+    chandelier_k: float = float(os.getenv("CHAND_K", 3.0))
+    chandelier_period: int = int(os.getenv("CHAND_PERIOD", 14))
+    tp1_pct: float = float(os.getenv("TP1_PCT", 0.02))
+    tp2_pct: float = float(os.getenv("TP2_PCT", 0.05))
+    tp1_frac: float = float(os.getenv("TP1_FRAC", 0.5))
+    tp2_frac: float = float(os.getenv("TP2_FRAC", 0.25))
+
     # Entorno de ejecución (para restricciones en Producción)
     app_env: str = os.getenv("BOT_ENV", os.getenv("APP_ENV", os.getenv("ENV", "dev")))
 
