@@ -346,7 +346,15 @@ class App:
                                 close_ev['order'] = ev['order']
                             # Notificar cierre
                             msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
-                            thread_key = f"TRADE:{symbol.upper()}:{interval}"
+                            # Thread por operación (símbolo+TF+entry_at)
+                            try:
+                                op_id = (close_ev.get('meta') or {}).get('entry_at')
+                            except Exception:
+                                op_id = None
+                            if op_id is not None:
+                                thread_key = f"TRADE:{symbol.upper()}:{interval}:{op_id}"
+                            else:
+                                thread_key = f"TRADE:{symbol.upper()}:{interval}"
                             if hasattr(self.notifier, 'send_to_chat_thread'):
                                 await self.notifier.send_to_chat_thread(cid, thread_key, msg)
                             elif hasattr(self.notifier, 'send_to_chat'):
@@ -364,7 +372,18 @@ class App:
                     logging.exception("Error cerrando lógicamente por TRAIL_STOP para %s", symbol)
                 # Notificación del TP parcial o trailing update
                 text = (self.notifier.fmt_tp_sl(ev) if hasattr(self.notifier, 'fmt_tp_sl') else str(ev))
-                if hasattr(self.notifier, 'send_to_chat'):
+                # Hilo por operación (usar entry_at si está disponible)
+                try:
+                    meta_ev = ev.get('meta') or {}
+                    interval_ev = str(meta_ev.get('interval') or 'ALL')
+                    op_id = meta_ev.get('entry_at')
+                except Exception:
+                    interval_ev = 'ALL'
+                    op_id = None
+                if hasattr(self.notifier, 'send_to_chat_thread') and op_id is not None:
+                    thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
+                    await self.notifier.send_to_chat_thread(cid, thread_key, text)
+                elif hasattr(self.notifier, 'send_to_chat'):
                     await self.notifier.send_to_chat(cid, text)
                 else:
                     await self.notifier.send_text(text)
@@ -387,7 +406,18 @@ class App:
             events = pmu.on_price(symbol, last, bid=None, ask=None)
             for ev in events:
                 text = (self.notifier.fmt_tp_sl(ev) if hasattr(self.notifier, 'fmt_tp_sl') else str(ev))
-                if hasattr(self.notifier, 'send_to_chat'):
+                # Hilo por operación (usar entry_at si está disponible)
+                try:
+                    meta_ev = ev.get('meta') or {}
+                    interval_ev = str(meta_ev.get('interval') or 'ALL')
+                    op_id = meta_ev.get('entry_at')
+                except Exception:
+                    interval_ev = 'ALL'
+                    op_id = None
+                if hasattr(self.notifier, 'send_to_chat_thread') and op_id is not None:
+                    thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
+                    await self.notifier.send_to_chat_thread(cid, thread_key, text)
+                elif hasattr(self.notifier, 'send_to_chat'):
                     await self.notifier.send_to_chat(cid, text)
                 else:
                     await self.notifier.send_text(text)
@@ -1024,8 +1054,10 @@ class App:
                 continue
             pmu = self.pm_by_user.setdefault(cid, PositionManager())
             if not pmu.has_open(sym, tf):
-                # Enviar usando hilo por SYM+TF si está disponible
-                thread_key = f"TRADE:{sym}:{tf}"
+                # Generar ID de operación estable (usado para threading y meta.entry_at)
+                op_id = int(time.time())
+                # Enviar usando hilo por operación (SYM+TF+op_id) si está disponible
+                thread_key = f"TRADE:{sym}:{tf}:{op_id}"
                 if hasattr(self.notifier, 'send_to_chat_thread'):
                     tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_sig))
                 elif hasattr(self.notifier, 'send_to_chat'):
@@ -1036,7 +1068,7 @@ class App:
                 if self.cfg.auto_open_positions:
                     price = float(sig.get('price'))
                     side = 'long' if stype == 'BUY' else 'short'
-                    meta_open = {"interval": tf, "entry": price, "entry_at": int(time.time())}
+                    meta_open = {"interval": tf, "entry": price, "entry_at": op_id}
                     market = str(self.cfg.market).lower()
                     meta_open["category"] = market
                     # Trailing/TP params from config
@@ -1077,6 +1109,19 @@ class App:
                         self.pm_by_user[cid].add(symbol=sym, side=side, tp=None, sl=None, meta=meta_open)
                     except Exception:
                         pass
+                    # Enviar setup inicial de TP/Trailing a mismo hilo de la operación
+                    try:
+                        if hasattr(self.notifier, 'fmt_open_setup'):
+                            setup_msg = self.notifier.fmt_open_setup({
+                                'symbol': sym,
+                                'side': side,
+                                'price': price,
+                                'meta': meta_open,
+                            })
+                            if setup_msg:
+                                await self.notifier.send_to_chat_thread(cid, thread_key, setup_msg)
+                    except Exception:
+                        logging.exception("No se pudo enviar setup inicial de TP/Trailing para %s %s", sym, tf)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -1127,7 +1172,15 @@ class App:
                                 logging.exception("Error ejecutando cierre real para %s %s", sym, tf)
 
                         msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
-                        thread_key = f"TRADE:{sym}:{tf}"
+                        # Thread por operación (usar entry_at si está disponible)
+                        try:
+                            op_id = (close_ev.get('meta') or {}).get('entry_at')
+                        except Exception:
+                            op_id = None
+                        if op_id is not None:
+                            thread_key = f"TRADE:{sym}:{tf}:{op_id}"
+                        else:
+                            thread_key = f"TRADE:{sym}:{tf}"
                         if hasattr(self.notifier, 'send_to_chat_thread'):
                             tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_close))
                             with contextlib.suppress(Exception):

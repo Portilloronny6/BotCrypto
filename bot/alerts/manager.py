@@ -215,7 +215,7 @@ class AlertManager:
         )
         if targets:
             text += f"\nPróximos avisos: {targets}"
-        await self._send(r.chat_id, r.symbol, text)
+        await self._send(r.chat_id, r.symbol, text, rule_id=r.id)
         r.last_triggered_at = now
         if r.repeat:
             # Reanclar para 'cada X% desde el último aviso'
@@ -241,18 +241,21 @@ class AlertManager:
             return
         arrow = '⬆️' if crossed_up else '⬇️'
         text = f"🔔 Alerta {r.symbol} — Cruce {arrow} nivel {r.value}\nPrecio: <b>{price}</b>"
-        await self._send(r.chat_id, r.symbol, text)
+        await self._send(r.chat_id, r.symbol, text, rule_id=r.id)
         r.last_triggered_at = now
         if not r.repeat:
             r.one_shot_done = True
 
-    async def _send(self, chat_id: int, symbol: str, text: str):
+    async def _send(self, chat_id: int, symbol: str, text: str, rule_id: Optional[str] = None):
         sym = (symbol or "").upper()
         sender_thread = getattr(self, "_send_to_chat_thread", None)
         if callable(sender_thread):
-            # Usar hilo por símbolo (respuesta al último mensaje de ALERT:{SYM} en ese chat)
-            thread_key = f"ALERT:{sym}"
+            # Usar hilo por alerta específica si hay ID, si no, por símbolo
             try:
+                if rule_id:
+                    thread_key = f"ALERT:{sym}:{str(rule_id)}"
+                else:
+                    thread_key = f"ALERT:{sym}"
                 await sender_thread(chat_id, thread_key, text)
                 return
             except Exception:

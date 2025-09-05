@@ -715,6 +715,9 @@ class TelegramNotifier:
                     InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
                     InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
                 ],
+                [
+                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")
+                ],
             ])
             await msg.answer(txt, reply_markup=kb)
 
@@ -788,6 +791,9 @@ class TelegramNotifier:
                 [
                     InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
                     InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
+                ],
+                [
+                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")
                 ],
             ])
             try:
@@ -909,6 +915,9 @@ class TelegramNotifier:
                     InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
                     InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
                 ],
+                [
+                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")
+                ],
             ])
             try:
                 if call.message:
@@ -1028,6 +1037,9 @@ class TelegramNotifier:
                 [
                     InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
                     InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
+                ],
+                [
+                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")
                 ],
             ])
             try:
@@ -1359,8 +1371,18 @@ class TelegramNotifier:
                     await call.message.edit_text("Cierre ejecutado. Detalles enviados.")
             except Exception:
                 pass
-            # Enviar como mensaje nuevo
-            await self.send_to_chat(chat_id, msg)
+            # Enviar como mensaje nuevo (en hilo por operación si hay entry_at)
+            try:
+                meta = ev.get('meta') or {}
+            except Exception:
+                meta = {}
+            op_id = meta.get('entry_at')
+            tf_eff = meta.get('interval') or tf
+            if hasattr(self, 'send_to_chat_thread') and op_id is not None:
+                thread_key = f"TRADE:{sym}:{tf_eff}:{op_id}"
+                await self.send_to_chat_thread(chat_id, thread_key, msg)
+            else:
+                await self.send_to_chat(chat_id, msg)
             with contextlib.suppress(Exception):
                 self.record_trade(chat_id, ev)
             await call.answer("Cerrado")
@@ -3256,6 +3278,81 @@ class TelegramNotifier:
                     ef = str(emaf)
                     es = str(emas)
                 lines.append(f"• EMAf/EMAs: {ef}/{es}")
+        except Exception:
+            pass
+        return "\n".join(lines)
+
+    @staticmethod
+    def fmt_open_setup(ev: dict) -> str:
+        """Formatea el setup inicial de TPs parciales y Trailing al abrir una posición (HTML)."""
+        meta = ev.get('meta') or {}
+        sym = ev.get('symbol')
+        side = str(ev.get('side') or '').lower()
+        entry = None
+        try:
+            entry = float(meta.get('entry') if meta.get('entry') is not None else ev.get('price'))
+        except Exception:
+            try:
+                entry = float(ev.get('price'))
+            except Exception:
+                entry = None
+        interval = meta.get('interval') if isinstance(meta, dict) else None
+        iv_s = f" TF={interval}" if interval else ""
+        # Params
+        tp1_pct = float(meta.get('tp1_pct', 0.02))
+        tp2_pct = float(meta.get('tp2_pct', 0.05))
+        tp1_frac = float(meta.get('tp1_frac', 0.5))
+        tp2_frac = float(meta.get('tp2_frac', 0.25))
+        trailing_type = str(meta.get('trailing_type', 'percent')).lower()
+        trail_pct = float(meta.get('trail_pct', 0.015))
+        chand_k = float(meta.get('chandelier_k', 3.0))
+        atr_entry = meta.get('atr') or meta.get('atr_entry')
+        try:
+            atr_entry = float(atr_entry) if atr_entry is not None else None
+        except Exception:
+            atr_entry = None
+        # Compute prices
+        def _fmt_num(x):
+            try:
+                xf = float(x)
+                if xf >= 1:
+                    return f"{xf:.2f}"
+                return f"{xf:.6f}".rstrip('0').rstrip('.')
+            except Exception:
+                return str(x)
+        if entry and entry > 0:
+            if side == 'short':
+                tp1_price = entry * (1.0 - tp1_pct)
+                tp2_price = entry * (1.0 - tp2_pct)
+                trail_price = entry * (1.0 + trail_pct) if trailing_type == 'percent' else (
+                    (entry + chand_k * atr_entry) if (atr_entry is not None) else None)
+            else:  # long default
+                tp1_price = entry * (1.0 + tp1_pct)
+                tp2_price = entry * (1.0 + tp2_pct)
+                trail_price = entry * (1.0 - trail_pct) if trailing_type == 'percent' else (
+                    (entry - chand_k * atr_entry) if (atr_entry is not None) else None)
+        else:
+            tp1_price = tp2_price = trail_price = None
+        # Build lines
+        lines = [
+            f"🧩 <b>Setup inicial</b> — <b>{sym}</b> ({side}){iv_s}",
+        ]
+        if entry is not None:
+            lines.append(f"• Entrada: <b>{_fmt_num(entry)}</b>")
+        lines.append(f"• TP1: <b>{tp1_pct*100:.2f}%</b> x <b>{tp1_frac*100:.0f}%</b> ⇒ {_fmt_num(tp1_price) if tp1_price else '—'}")
+        lines.append(f"• TP2: <b>{tp2_pct*100:.2f}%</b> x <b>{tp2_frac*100:.0f}%</b> ⇒ {_fmt_num(tp2_price) if tp2_price else '—'}")
+        if trailing_type == 'percent':
+            lines.append(f"• Trailing: <b>percent</b> {trail_pct*100:.2f}% ⇒ stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
+        else:
+            if atr_entry is not None:
+                lines.append(f"• Trailing: <b>chandelier</b> k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} ⇒ stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
+            else:
+                lines.append(f"• Trailing: <b>chandelier</b> k={chand_k:.2f} ⇒ ATR no disponible en la entrada (stop dinámico al avanzar)")
+        # Market label
+        try:
+            mkt = str(meta.get('category') or '').upper()
+            if mkt:
+                lines.append(f"• Mercado: <b>{mkt}</b>")
         except Exception:
             pass
         return "\n".join(lines)
