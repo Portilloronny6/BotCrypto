@@ -257,11 +257,15 @@ class TelegramNotifier:
 
         def _build_config_pct_kb(current_pct: float, exec_enabled: bool, market: str,
                                  margin_mode: Optional[str]) -> InlineKeyboardMarkup:
-            choices = [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.50]
+            choices = [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.50, 1.00]
             rows: List[List[InlineKeyboardButton]] = []
             row: List[InlineKeyboardButton] = []
             for i, p in enumerate(choices, start=1):
-                label = f"{int(p * 100)}%" + (" ✅" if abs((current_pct or 0) - p) < 1e-6 else "")
+                label = f"{int(p * 100)}%"
+                if p > 0.10:
+                    label += " ⚠️"
+                if abs((current_pct or 0) - p) < 1e-6:
+                    label += " ✅"
                 row.append(InlineKeyboardButton(text=label, callback_data=f"PCT:{p}"))
                 if i % 3 == 0:
                     rows.append(row)
@@ -963,11 +967,12 @@ class TelegramNotifier:
             lev = int(s.get("futures_leverage", 10))
             exec_on = bool(s.get("execute_orders", False))
             mmode = str(s.get("futures_margin_mode", "isolated"))
+            pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
             lines = [
                 "⚙️ Ajustes",
                 f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
                 f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
-                f"• Por operación: <b>{int(pct * 100)}%</b>",
+                f"• Por operación: <b>{pct_label}</b>",
                 f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
                 f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
                 f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
@@ -975,6 +980,9 @@ class TelegramNotifier:
             if mkt == "linear":
                 lines.append(f"• Apalancamiento: <b>{lev}x</b>")
                 lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
+            if pct > 0.10:
+                lines.append("")
+                lines.append("⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
             text = "\n".join(lines)
             await msg.answer(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
 
@@ -1073,11 +1081,12 @@ class TelegramNotifier:
             lev = int(s.get("futures_leverage", 10))
             exec_on = bool(s.get("execute_orders", False))
             mmode = str(s.get("futures_margin_mode", "isolated"))
+            pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
             lines = [
                 "⚙️ Ajustes",
                 f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
                 f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
-                f"• Por operación: <b>{int(pct * 100)}%</b>",
+                f"• Por operación: <b>{pct_label}</b>",
                 f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
                 f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
                 f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
@@ -1085,6 +1094,9 @@ class TelegramNotifier:
             if mkt == "linear":
                 lines.append(f"• Apalancamiento: <b>{lev}x</b>")
                 lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
+            if pct > 0.10:
+                lines.append("")
+                lines.append("⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
             text = "\n".join(lines)
             try:
                 if call.message:
@@ -1124,11 +1136,12 @@ class TelegramNotifier:
             lev = int(s.get("futures_leverage", 10))
             exec_on = bool(s.get("execute_orders", ok))
             mmode = str(s.get("futures_margin_mode", "isolated"))
+            pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
             lines = [
                 "⚙️ Ajustes",
                 f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
                 f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
-                f"• Por operación: <b>{int(pct * 100)}%</b>",
+                f"• Por operación: <b>{pct_label}</b>",
                 f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
                 f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
                 f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
@@ -1136,6 +1149,9 @@ class TelegramNotifier:
             if mkt == "linear":
                 lines.append(f"• Apalancamiento: <b>{lev}x</b>")
                 lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
+            if pct > 0.10:
+                lines.append("")
+                lines.append("⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
             text = "\n".join(lines)
             try:
                 if call.message:
@@ -1181,11 +1197,12 @@ class TelegramNotifier:
             lev = int(s.get("futures_leverage", 10))
             exec_on = bool(s.get("execute_orders", False))
             mmode = str(s.get("futures_margin_mode", ok_mode))
+            pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
             lines = [
                 "⚙️ Ajustes",
                 f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
                 f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
-                f"• Por operación: <b>{int(pct * 100)}%</b>",
+                f"• Por operación: <b>{pct_label}</b>",
                 f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
                 f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
                 f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
@@ -1193,6 +1210,9 @@ class TelegramNotifier:
             if mkt == "linear":
                 lines.append(f"• Apalancamiento: <b>{lev}x</b>")
                 lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
+            if pct > 0.10:
+                lines.append("")
+                lines.append("⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
             text = "\n".join(lines)
             try:
                 if call.message:
@@ -1512,6 +1532,40 @@ class TelegramNotifier:
                 if self.on_unsubscribe:
                     with contextlib.suppress(Exception):
                         await self.on_unsubscribe(sym, tf)
+                # Cerrar posiciones activas asociadas a este plan
+                try:
+                    if self.close_user_position and self.get_open_positions:
+                        # Determinar precio de salida actual
+                        exit_price = None
+                        if hasattr(self, "_get_last_price") and callable(getattr(self, "_get_last_price")):
+                            with contextlib.suppress(Exception):
+                                exit_price = await getattr(self, "_get_last_price")(sym)
+                        if exit_price is None:
+                            # Si no hay precio, intentar continuar sin cierre silencioso
+                            pass
+                        else:
+                            positions = []
+                            with contextlib.suppress(Exception):
+                                positions = self.get_open_positions(chat_id) or []
+                            # filtrar por símbolo y TF
+                            for p in list(positions):
+                                try:
+                                    is_open = getattr(p, 'open', True)
+                                    psym = getattr(p, 'symbol', None)
+                                    pmeta = getattr(p, 'meta', {}) or {}
+                                    ptf = pmeta.get('interval') if isinstance(pmeta, dict) else None
+                                except Exception:
+                                    is_open = bool(p.get('open', True)) if isinstance(p, dict) else True
+                                    psym = p.get('symbol') if isinstance(p, dict) else None
+                                    pmeta = p.get('meta') if isinstance(p, dict) else {}
+                                    ptf = pmeta.get('interval') if isinstance(pmeta, dict) else None
+                                if not is_open or str(psym).upper() != sym or str(ptf) != str(tf):
+                                    continue
+                                with contextlib.suppress(Exception):
+                                    await self.close_user_position(chat_id, sym, tf, float(exit_price),
+                                                                   int(time.time()))
+                except Exception:
+                    logging.exception("No se pudieron cerrar posiciones al cancelar plan %s %s", sym, tf)
             text, kb = _render_subs_view(chat_id)
             try:
                 if call.message:
@@ -1541,6 +1595,42 @@ class TelegramNotifier:
                 for sym, tf in removed:
                     with contextlib.suppress(Exception):
                         await self.on_unsubscribe(sym, tf)
+            # Cerrar posiciones activas asociadas a TODOS los planes removidos
+            try:
+                if self.close_user_position and self.get_open_positions and removed:
+                    # Obtener snapshot de posiciones abiertas
+                    positions = []
+                    with contextlib.suppress(Exception):
+                        positions = self.get_open_positions(chat_id) or []
+                    # Mapa para resolución rápida
+                    removed_set = {(s.upper(), tf) for (s, tf) in removed}
+                    for p in list(positions):
+                        try:
+                            is_open = getattr(p, 'open', True)
+                            psym = getattr(p, 'symbol', None)
+                            pmeta = getattr(p, 'meta', {}) or {}
+                            ptf = pmeta.get('interval') if isinstance(pmeta, dict) else None
+                        except Exception:
+                            is_open = bool(p.get('open', True)) if isinstance(p, dict) else True
+                            psym = p.get('symbol') if isinstance(p, dict) else None
+                            pmeta = p.get('meta') if isinstance(p, dict) else {}
+                            ptf = pmeta.get('interval') if isinstance(pmeta, dict) else None
+                        if not is_open:
+                            continue
+                        key = (str(psym).upper(), str(ptf))
+                        if key not in removed_set:
+                            continue
+                        # Determinar precio actual por símbolo
+                        exit_price = None
+                        if hasattr(self, "_get_last_price") and callable(getattr(self, "_get_last_price")):
+                            with contextlib.suppress(Exception):
+                                exit_price = await getattr(self, "_get_last_price")(psym)
+                        if exit_price is None:
+                            continue
+                        with contextlib.suppress(Exception):
+                            await self.close_user_position(chat_id, key[0], key[1], float(exit_price), int(time.time()))
+            except Exception:
+                logging.exception("No se pudieron cerrar posiciones al cancelar todos los planes")
             text, kb = _render_subs_view(chat_id)
             try:
                 if call.message:
@@ -3036,8 +3126,8 @@ class TelegramNotifier:
     def fmt_signal(sig: dict) -> str:
         """Formatea una señal de trading para Telegram (HTML).
 
-        Si sig incluye clave 'order', se agrega un bloque con detalles de la orden
-        (qty, price, leverage, margen) para evitar múltiples mensajes.
+        - Integra el bloque de "Setup inicial" (TPs/Trailing) arriba de "Auditoría" si sig.open_setup está presente.
+        - Si incluye 'order', agrega un bloque de "Ejecución" al final.
         """
         adx_trend = sig.get('adx_trend')
         if adx_trend == '+':
@@ -3059,20 +3149,41 @@ class TelegramNotifier:
         except Exception:
             reg_conf = "?"
         signal = sig.get('type', 'SIGNAL')
-        base = (
-            f"📣 <b>{"BUY 🟢" if signal == "BUY" else "SELL 🔴"}</b>\n"
+
+        # Cabecera BUY/SELL
+        head = (
+            f"📣 <b>{'BUY 🟢' if signal == 'BUY' else 'SELL 🔴'}</b>\n"
             f"• {sig.get('symbol')}  TF={sig.get('interval')}\n"
-            f"• Precio: <b>{sig.get('price')}</b>\n\n"
-            f"🔍 <b>Auditoría</b>\n"
+            f"• Precio: <b>{sig.get('price')}</b>"
+        )
+
+        # Sección de Setup (si viene adjunta por la App)
+        setup_block = None
+        try:
+            open_setup = sig.get('open_setup')
+            if isinstance(open_setup, dict):
+                setup_block = TelegramNotifier.fmt_open_setup(open_setup)
+        except Exception:
+            setup_block = None
+
+        # Sección Auditoría
+        audit = (
+            f"\n🔍 <b>Auditoría</b>\n"
             f"ADX = {sig.get('adx')}{adx_paren}\n{lb_line}\n"
             f"EMAf = {sig.get('ema_fast')}\n"
             f"EMAs = {sig.get('ema_slow')}\n"
             f"Régimen = {reg_dir}\n(conf={reg_conf})"
         )
+
+        parts = [head]
+        if setup_block:
+            parts.append(setup_block)
+        parts.append(audit)
+
+        # Bloque de ejecución (si hay detalles de orden)
         od = sig.get('order')
         if isinstance(od, dict):
-            # Construir sección de ejecución
-            lines = [base, "\n⚙️ <b>Ejecución</b>"]
+            lines = ["\n⚙️ <b>Ejecución</b>"]
             executed = od.get('executed')
             action = od.get('action') or 'N/A'
             side = od.get('side') or sig.get('type')
@@ -3100,8 +3211,9 @@ class TelegramNotifier:
                 lines.append(f"• Margen: {str(margin).upper()}")
             if (not executed) and reason:
                 lines.append(f"• Motivo: {reason}")
-            return "\n".join(lines)
-        return base
+            parts.append("\n".join(lines))
+
+        return "\n".join([p for p in parts if p])
 
     @staticmethod
     def fmt_market_condition(cond: dict) -> str:
@@ -3284,7 +3396,11 @@ class TelegramNotifier:
 
     @staticmethod
     def fmt_open_setup(ev: dict) -> str:
-        """Formatea el setup inicial de TPs parciales y Trailing al abrir una posición (HTML)."""
+        """Formatea el setup inicial de TPs parciales y Trailing al abrir una posición (HTML).
+
+        En Futuros (linear), muestra los porcentajes multiplicados por el leverage para expresar el PnL% apalancado.
+        Los precios objetivo se calculan sobre el % base (no apalancado).
+        """
         meta = ev.get('meta') or {}
         sym = ev.get('symbol')
         side = str(ev.get('side') or '').lower()
@@ -3311,7 +3427,21 @@ class TelegramNotifier:
             atr_entry = float(atr_entry) if atr_entry is not None else None
         except Exception:
             atr_entry = None
-        # Compute prices
+        # Leverage para presentación
+        lev_mult = 1.0
+        try:
+            cat = str((meta or {}).get('category') or '').lower()
+            if cat == 'linear':
+                lv = (meta or {}).get('leverage')
+                if lv is not None:
+                    lev_mult = max(1.0, float(lv))
+        except Exception:
+            lev_mult = 1.0
+        disp_tp1_pct = tp1_pct * lev_mult
+        disp_tp2_pct = tp2_pct * lev_mult
+        disp_trail_pct = trail_pct * lev_mult
+
+        # Compute prices (no apalancado)
         def _fmt_num(x):
             try:
                 xf = float(x)
@@ -3320,6 +3450,7 @@ class TelegramNotifier:
                 return f"{xf:.6f}".rstrip('0').rstrip('.')
             except Exception:
                 return str(x)
+
         if entry and entry > 0:
             if side == 'short':
                 tp1_price = entry * (1.0 - tp1_pct)
@@ -3335,19 +3466,24 @@ class TelegramNotifier:
             tp1_price = tp2_price = trail_price = None
         # Build lines
         lines = [
-            f"🧩 <b>Setup inicial</b> — <b>{sym}</b> ({side}){iv_s}",
+            f"\n🧩 <b>Setup inicial</b>",
         ]
         if entry is not None:
             lines.append(f"• Entrada: <b>{_fmt_num(entry)}</b>")
-        lines.append(f"• TP1: <b>{tp1_pct*100:.2f}%</b> x <b>{tp1_frac*100:.0f}%</b> ⇒ {_fmt_num(tp1_price) if tp1_price else '—'}")
-        lines.append(f"• TP2: <b>{tp2_pct*100:.2f}%</b> x <b>{tp2_frac*100:.0f}%</b> ⇒ {_fmt_num(tp2_price) if tp2_price else '—'}")
+        lines.append(
+            f"• TP1: <b>{disp_tp1_pct * 100:.2f}%</b> x <b>{tp1_frac * 100:.0f}%</b> ⇒ {_fmt_num(tp1_price) if tp1_price else '—'}")
+        lines.append(
+            f"• TP2: <b>{disp_tp2_pct * 100:.2f}%</b> x <b>{tp2_frac * 100:.0f}%</b> ⇒ {_fmt_num(tp2_price) if tp2_price else '—'}")
         if trailing_type == 'percent':
-            lines.append(f"• Trailing: <b>percent</b> {trail_pct*100:.2f}% ⇒ stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
+            lines.append(
+                f"• Trailing: <b>percent</b> {disp_trail_pct * 100:.2f}% ⇒ stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
         else:
             if atr_entry is not None:
-                lines.append(f"• Trailing: <b>chandelier</b> k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} ⇒ stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
+                lines.append(
+                    f"• Trailing: <b>chandelier</b> k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} ⇒ stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
             else:
-                lines.append(f"• Trailing: <b>chandelier</b> k={chand_k:.2f} ⇒ ATR no disponible en la entrada (stop dinámico al avanzar)")
+                lines.append(
+                    f"• Trailing: <b>chandelier</b> k={chand_k:.2f} ⇒ ATR no disponible en la entrada (stop dinámico al avanzar)")
         # Market label
         try:
             mkt = str(meta.get('category') or '').upper()

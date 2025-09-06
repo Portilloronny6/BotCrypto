@@ -1042,7 +1042,6 @@ class App:
                 sig.setdefault('lb_color', cond_last.get('lb_color'))
         except Exception:
             pass
-        msg_sig = self.notifier.fmt_signal(sig) if hasattr(self.notifier, 'fmt_signal') else str(sig)
         tasks = []
         for cid in list(target_ids):
             try:
@@ -1058,13 +1057,9 @@ class App:
                 op_id = int(time.time())
                 # Enviar usando hilo por operación (SYM+TF+op_id) si está disponible
                 thread_key = f"TRADE:{sym}:{tf}:{op_id}"
-                if hasattr(self.notifier, 'send_to_chat_thread'):
-                    tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_sig))
-                elif hasattr(self.notifier, 'send_to_chat'):
-                    tasks.append(self.notifier.send_to_chat(cid, msg_sig))
-                else:
-                    tasks.append(self.notifier.send_text(msg_sig))
                 # Auto-apertura de posición si está habilitado
+                sig_for_msg = dict(sig)
+                meta_open = None
                 if self.cfg.auto_open_positions:
                     price = float(sig.get('price'))
                     side = 'long' if stype == 'BUY' else 'short'
@@ -1098,6 +1093,7 @@ class App:
                     except Exception:
                         meta_open["fee_rate"] = 0.0
                     od = sig.get("order") if isinstance(sig, dict) else None
+                    # Si hay detalles de orden, sincronizar con meta
                     if isinstance(od, dict):
                         if od.get("qty") is not None:
                             meta_open["qty"] = od.get("qty")
@@ -1105,23 +1101,34 @@ class App:
                             meta_open["leverage"] = od.get("leverage")
                         if od.get("margin") is not None:
                             meta_open["margin"] = od.get("margin")
+                    # Asegurar leverage por defecto para linear si no viene de la orden
                     try:
-                        self.pm_by_user[cid].add(symbol=sym, side=side, tp=None, sl=None, meta=meta_open)
+                        if market == "linear" and meta_open.get("leverage") is None:
+                            meta_open["leverage"] = int(getattr(self.cfg, 'futures_leverage', 1) or 1)
                     except Exception:
                         pass
-                    # Enviar setup inicial de TP/Trailing a mismo hilo de la operación
-                    try:
-                        if hasattr(self.notifier, 'fmt_open_setup'):
-                            setup_msg = self.notifier.fmt_open_setup({
-                                'symbol': sym,
-                                'side': side,
-                                'price': price,
-                                'meta': meta_open,
-                            })
-                            if setup_msg:
-                                await self.notifier.send_to_chat_thread(cid, thread_key, setup_msg)
-                    except Exception:
-                        logging.exception("No se pudo enviar setup inicial de TP/Trailing para %s %s", sym, tf)
+                    # Añadir a PM solo si la orden fue ejecutada (evitar listar trades fallidos)
+                    can_add_pm = True
+                    if isinstance(od, dict):
+                        can_add_pm = bool(od.get("executed")) and float(od.get("qty") or 0.0) > 0
+                    if can_add_pm:
+                        with contextlib.suppress(Exception):
+                            self.pm_by_user[cid].add(symbol=sym, side=side, tp=None, sl=None, meta=meta_open)
+                        # Adjuntar setup para incluirlo en el mismo mensaje de BUY/SELL
+                        sig_for_msg["open_setup"] = {
+                            'symbol': sym,
+                            'side': side,
+                            'price': price,
+                            'meta': meta_open,
+                        }
+                # Construir mensaje (incluye setup si fue adjuntado)
+                msg_sig = self.notifier.fmt_signal(sig_for_msg) if hasattr(self.notifier, 'fmt_signal') else str(sig_for_msg)
+                if hasattr(self.notifier, 'send_to_chat_thread'):
+                    tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_sig))
+                elif hasattr(self.notifier, 'send_to_chat'):
+                    tasks.append(self.notifier.send_to_chat(cid, msg_sig))
+                else:
+                    tasks.append(self.notifier.send_text(msg_sig))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
