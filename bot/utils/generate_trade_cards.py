@@ -50,17 +50,25 @@ def paste_icon_center(bg, icon_path, center_xy, target_size=260):
     x = cx - new_w // 2
     y = cy - new_h // 2
     bg.paste(icon, (x, y), icon)
-    return (x, y, x + new_w, y + new_h)
+    return x, y, x + new_w, y + new_h
 
 
-def generate_trade_card_with_icons(symbol="BNBUSDT", side="Long", leverage=10.0,
-                                   roi_pct=16.34, entry_price=857.51, current_price=871.60,
-                                   timeframe="4h", bot_msg="Trade 100% automatizado.",
-                                   pos_icon=None,
-                                   neg_icon=None,
-                                   icon_size=260, icon_center_factor=0.72,
-                                   outfile=None,
-                                   duration_text=None):
+def generate_trade_card_with_icons(
+        symbol="BNBUSDT",
+        side="Long",
+        leverage=10.0,
+        roi_pct=16.34,
+        entry_price=857.51,
+        current_price=871.60,
+        timeframe="4h",
+        bot_msg="Trade 100% automatizado.",
+        pos_icon=None,
+        neg_icon=None,
+        icon_size=260,
+        icon_center_factor=0.72,
+        outfile=None,
+        duration_text=None
+):
     # Resolve defaults for icons and outfile relative to project root
     base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     if not pos_icon or not os.path.exists(pos_icon):
