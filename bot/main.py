@@ -15,7 +15,7 @@ async def amain():
     shutdown_msg = (
         "🚧 El bot se está deteniendo en breve.\n"
         "Cuando vuelva en línea, deberás enviar /start para suscribirte nuevamente.\n"
-        "Gracias por usar a Leo Lomas."
+        "Gracias por usar a BotPortillo."
     )
     try:
         await app.start()
