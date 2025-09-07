@@ -85,7 +85,9 @@ def generate_trade_card_with_icons(symbol="BNBUSDT", side="Long", leverage=10.0,
     # Header
     draw.text((64, 80), symbol, font=font_sym, fill=(255, 255, 255))
     draw_chip(draw, f"{timeframe}", (W - 64 - 160, 180), font_size=38)
-    draw_chip(draw, f"{side} {leverage:.1f}x", (64, 180))
+    side_up = str(side).upper()
+    chip_text = "SPOT" if side_up == "SPOT" else f"{side_up} {leverage:.1f}x"
+    draw_chip(draw, chip_text, (64, 180))
 
     # ROI
     draw.text((64, 320), "ROI", font=font_label, fill=(150, 170, 190))

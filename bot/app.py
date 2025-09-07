@@ -355,18 +355,29 @@ class App:
                                 thread_key = f"TRADE:{symbol.upper()}:{interval}:{op_id}"
                             else:
                                 thread_key = f"TRADE:{symbol.upper()}:{interval}"
-                            if hasattr(self.notifier, 'send_to_chat_thread'):
-                                await self.notifier.send_to_chat_thread(cid, thread_key, msg)
-                            elif hasattr(self.notifier, 'send_to_chat'):
-                                await self.notifier.send_to_chat(cid, msg)
-                            else:
-                                await self.notifier.send_text(msg)
-                            # Enviar imagen como último mensaje del hilo
+                            # Enviar solo la imagen con el mensaje de cierre como caption (en hilo)
                             try:
                                 if hasattr(self.notifier, 'create_and_send_trade_card'):
-                                    await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key)
+                                    await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key, caption=msg)
+                                else:
+                                    # Fallback: enviar texto si no hay soporte de imagen
+                                    if hasattr(self.notifier, 'send_to_chat_thread'):
+                                        await self.notifier.send_to_chat_thread(cid, thread_key, msg)
+                                    elif hasattr(self.notifier, 'send_to_chat'):
+                                        await self.notifier.send_to_chat(cid, msg)
+                                    else:
+                                        await self.notifier.send_text(msg)
                             except Exception:
-                                pass
+                                # En error al crear/enviar imagen, enviar texto como respaldo
+                                try:
+                                    if hasattr(self.notifier, 'send_to_chat_thread'):
+                                        await self.notifier.send_to_chat_thread(cid, thread_key, msg)
+                                    elif hasattr(self.notifier, 'send_to_chat'):
+                                        await self.notifier.send_to_chat(cid, msg)
+                                    else:
+                                        await self.notifier.send_text(msg)
+                                except Exception:
+                                    pass
                             # Activar guardado de reentrada para esa dirección
                             try:
                                 dir_key = 'BUY' if str(close_ev.get('side')).lower() == 'long' else 'SELL'
@@ -1195,19 +1206,27 @@ class App:
                             thread_key = f"TRADE:{sym}:{tf}:{op_id}"
                         else:
                             thread_key = f"TRADE:{sym}:{tf}"
-                        if hasattr(self.notifier, 'send_to_chat_thread'):
-                            tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_close))
-                            image_jobs.append((cid, thread_key, close_ev))
-                            with contextlib.suppress(Exception):
-                                if hasattr(self.notifier, 'record_trade'):
-                                    self.notifier.record_trade(cid, close_ev)
-                        elif hasattr(self.notifier, 'send_to_chat'):
-                            tasks.append(self.notifier.send_to_chat(cid, msg_close))
+                        has_card = hasattr(self.notifier, 'create_and_send_trade_card')
+                        if has_card:
+                            # Solo enviar imagen con caption; no enviar texto aparte
+                            image_jobs.append((cid, thread_key, close_ev, msg_close))
                             with contextlib.suppress(Exception):
                                 if hasattr(self.notifier, 'record_trade'):
                                     self.notifier.record_trade(cid, close_ev)
                         else:
-                            tasks.append(self.notifier.send_text(msg_close))
+                            # Fallback: enviar texto
+                            if hasattr(self.notifier, 'send_to_chat_thread'):
+                                tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_close))
+                                with contextlib.suppress(Exception):
+                                    if hasattr(self.notifier, 'record_trade'):
+                                        self.notifier.record_trade(cid, close_ev)
+                            elif hasattr(self.notifier, 'send_to_chat'):
+                                tasks.append(self.notifier.send_to_chat(cid, msg_close))
+                                with contextlib.suppress(Exception):
+                                    if hasattr(self.notifier, 'record_trade'):
+                                        self.notifier.record_trade(cid, close_ev)
+                            else:
+                                tasks.append(self.notifier.send_text(msg_close))
                         # Activar guarda de re-entrada: exigir pullback a EMA55 + continuación antes de nueva entrada
                         try:
                             dir_key = 'BUY' if str(close_ev.get('side')).lower() == 'long' else 'SELL'
@@ -1216,11 +1235,17 @@ class App:
                             pass
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        # Enviar imágenes de trade card después de los mensajes de texto
+        # Enviar imágenes de trade card después (como único mensaje con caption)
         if image_jobs and hasattr(self.notifier, 'create_and_send_trade_card'):
-            for (cid2, thread_key2, close_ev2) in image_jobs:
+            for job in image_jobs:
                 try:
-                    await self.notifier.create_and_send_trade_card(cid2, close_ev2, thread_key2)
+                    # Soportar ambos formatos por compatibilidad: (cid, thread_key, ev) y (cid, thread_key, ev, caption)
+                    if len(job) == 4:
+                        cid2, thread_key2, close_ev2, caption2 = job
+                    else:
+                        cid2, thread_key2, close_ev2 = job
+                        caption2 = self.notifier.fmt_close(close_ev2) if hasattr(self.notifier, 'fmt_close') else str(close_ev2)
+                    await self.notifier.create_and_send_trade_card(cid2, close_ev2, thread_key2, caption=caption2)
                 except Exception:
                     pass
 

@@ -1401,7 +1401,7 @@ class TelegramNotifier:
                     await call.message.edit_text("Cierre ejecutado. Detalles enviados.")
             except Exception:
                 pass
-            # Enviar como mensaje nuevo (en hilo por operación si hay entry_at)
+            # Enviar como foto con el mismo mensaje como caption (en hilo si aplica)
             try:
                 meta = ev.get('meta') or {}
             except Exception:
@@ -1411,14 +1411,15 @@ class TelegramNotifier:
             thread_key = None
             if op_id is not None:
                 thread_key = f"TRADE:{sym}:{tf_eff}:{op_id}"
-            if hasattr(self, 'send_to_chat_thread') and thread_key:
-                await self.send_to_chat_thread(chat_id, thread_key, msg)
-            else:
-                await self.send_to_chat(chat_id, msg)
-            # Imagen al final del hilo
             if hasattr(self, 'create_and_send_trade_card'):
                 with contextlib.suppress(Exception):
-                    await self.create_and_send_trade_card(chat_id, ev, thread_key)
+                    await self.create_and_send_trade_card(chat_id, ev, thread_key, caption=msg)
+            else:
+                # Fallback: enviar texto
+                if hasattr(self, 'send_to_chat_thread') and thread_key:
+                    await self.send_to_chat_thread(chat_id, thread_key, msg)
+                else:
+                    await self.send_to_chat(chat_id, msg)
             with contextlib.suppress(Exception):
                 self.record_trade(chat_id, ev)
             await call.answer("Cerrado")
@@ -2665,6 +2666,12 @@ class TelegramNotifier:
                         last_id = None
                     if last_id is not None and "reply_to_message_id" not in send_kwargs:
                         send_kwargs["reply_to_message_id"] = last_id
+                # Si hay caption y no se especificó parse_mode, usar HTML por defecto
+                try:
+                    if send_kwargs.get("caption") and ("parse_mode" not in send_kwargs):
+                        send_kwargs["parse_mode"] = "HTML"
+                except Exception:
+                    pass
                 msg = await self.bot.send_photo(chat_id, FSInputFile(photo_path), **send_kwargs)
                 self._per_chat_last_send[chat_id] = time.monotonic()
                 if thread_key and msg is not None:
@@ -2677,7 +2684,36 @@ class TelegramNotifier:
                 ra = float(getattr(e, "retry_after", 1.0))
                 logging.warning(f"[Telegram] FloodWait (photo) chat {chat_id}: retry_after={ra}s")
                 await asyncio.sleep(ra + 0.1)
-            except (TelegramForbiddenError, TelegramNetworkError, TelegramBadRequest):
+            except TelegramBadRequest as e:
+                err = str(e)
+                low = err.lower()
+                # Si falla por entidades, reintentar una vez sin formato
+                if ("can't parse entities" in low) or ("can\'t parse entities" in low) or ("parse entities" in low):
+                    try:
+                        retry_kwargs = dict(kwargs or {})
+                        # resolver reply_to nuevamente
+                        if thread_key:
+                            try:
+                                last_id = self._last_msg_by_chat_thread.get(chat_id, {}).get(thread_key)
+                            except Exception:
+                                last_id = None
+                            if last_id is not None and "reply_to_message_id" not in retry_kwargs:
+                                retry_kwargs["reply_to_message_id"] = last_id
+                        retry_kwargs["parse_mode"] = None
+                        msg2 = await self.bot.send_photo(chat_id, FSInputFile(photo_path), **retry_kwargs)
+                        self._per_chat_last_send[chat_id] = time.monotonic()
+                        if thread_key and msg2 is not None:
+                            with contextlib.suppress(Exception):
+                                mid2 = getattr(msg2, "message_id", None)
+                                if isinstance(mid2, int):
+                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid2
+                        return
+                    except Exception:
+                        logging.exception("[Telegram] Fallback foto sin formato falló para %s", chat_id)
+                        return
+                logging.exception("[Telegram] BadRequest enviando foto a %s: %s", chat_id, err)
+                return
+            except (TelegramForbiddenError, TelegramNetworkError):
                 # registrar y salir para no bloquear; fotos no críticas
                 logging.exception("[Telegram] Error enviando foto a %s", chat_id)
                 return
@@ -2697,7 +2733,7 @@ class TelegramNotifier:
             kw["caption"] = caption
         await self._safe_send_photo(chat_id, photo_path, kw)
 
-    async def create_and_send_trade_card(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None):
+    async def create_and_send_trade_card(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None, caption: Optional[str] = None):
         try:
             sym = ev.get('symbol') or "?"
             side_raw = str(ev.get('side') or '').lower()
@@ -2717,6 +2753,9 @@ class TelegramNotifier:
                 cat = str((meta or {}).get('category') or (ev.get('order') or {}).get('category') or '').lower()
             except Exception:
                 cat = None
+            # Si es SPOT, queremos que la tarjeta muestre "SPOT" (sin apalancamiento)
+            if cat and cat != 'linear':
+                side_disp = 'SPOT'
             tf = (meta or {}).get('interval') or 'ALL'
             # ROI (%)
             roi = 0.0
@@ -2782,9 +2821,9 @@ class TelegramNotifier:
             )
             # Enviar foto
             if thread_key:
-                await self.send_photo_to_chat_thread(chat_id, thread_key, path)
+                await self.send_photo_to_chat_thread(chat_id, thread_key, path, caption=caption)
             else:
-                await self.send_photo_to_chat(chat_id, path)
+                await self.send_photo_to_chat(chat_id, path, caption=caption)
             # opcionalmente, limpiar archivo
             with contextlib.suppress(Exception):
                 os.remove(path)
