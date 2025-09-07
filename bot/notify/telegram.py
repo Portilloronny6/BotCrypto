@@ -11,11 +11,13 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, \
-    CallbackQuery
+    CallbackQuery, FSInputFile
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError
 from dataclasses import dataclass, field
 from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable
 import aiohttp
+
+from bot.utils.generate_trade_cards import generate_trade_card_with_icons
 
 
 @dataclass
@@ -1301,7 +1303,6 @@ class TelegramNotifier:
                 try:
                     if not pos_list:
                         return None
-                    # Mostrar botones de cierre solo si la ejecución real (Bybit) está habilitada
                     btns = []
                     for p in pos_list:
                         try:
@@ -1318,10 +1319,14 @@ class TelegramNotifier:
                             meta = {}
                         sym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None) or '?'
                         tf = meta.get('interval') if isinstance(meta, dict) else None
+                        # Fila con dos botones: Card y (si exec habilitado) Cerrar
+                        row: List[InlineKeyboardButton] = []
+                        # Botón de tarjeta
+                        row.append(InlineKeyboardButton(text=f"🖼 Card {sym}{' · ' + tf if tf else ''}", callback_data=f"pos:card:{sym}:{tf or 'ALL'}"))
+                        # Botón de cierre si ejecución real está habilitada
                         if exec_enabled:
-                            label = f"❌ Cerrar {sym}{' · ' + tf if tf else ''}"
-                            data = f"pos:close:{sym}:{tf or 'ALL'}"
-                            btns.append([InlineKeyboardButton(text=label, callback_data=data)])
+                            row.append(InlineKeyboardButton(text=f"❌ Cerrar {sym}{' · ' + tf if tf else ''}", callback_data=f"pos:close:{sym}:{tf or 'ALL'}"))
+                        btns.append(row)
                     # Fila de navegación
                     btns.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
                     return InlineKeyboardMarkup(inline_keyboard=btns)
@@ -1330,8 +1335,9 @@ class TelegramNotifier:
 
             text = self.fmt_positions(positions, indicators=snapshot)
             kb = _build_positions_kb(positions)
-            if exec_enabled and kb:
-                await msg.answer(text + "\n\nSelecciona una posición para cerrarla a mercado:", reply_markup=kb)
+            if kb:
+                # Mostrar siempre los botones de tarjeta; el botón Cerrar solo aparece si la ejecución está habilitada
+                await msg.answer(text, reply_markup=kb)
             else:
                 await msg.answer(text, reply_markup=InlineKeyboardMarkup(
                     inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]))
@@ -1402,14 +1408,99 @@ class TelegramNotifier:
                 meta = {}
             op_id = meta.get('entry_at')
             tf_eff = meta.get('interval') or tf
-            if hasattr(self, 'send_to_chat_thread') and op_id is not None:
+            thread_key = None
+            if op_id is not None:
                 thread_key = f"TRADE:{sym}:{tf_eff}:{op_id}"
+            if hasattr(self, 'send_to_chat_thread') and thread_key:
                 await self.send_to_chat_thread(chat_id, thread_key, msg)
             else:
                 await self.send_to_chat(chat_id, msg)
+            # Imagen al final del hilo
+            if hasattr(self, 'create_and_send_trade_card'):
+                with contextlib.suppress(Exception):
+                    await self.create_and_send_trade_card(chat_id, ev, thread_key)
             with contextlib.suppress(Exception):
                 self.record_trade(chat_id, ev)
             await call.answer("Cerrado")
+
+        @self.dp.callback_query(F.data.startswith("pos:card:"))
+        async def handle_pos_card(call: CallbackQuery):
+            """Genera y envía la trade card de una posición ABIERTA seleccionada."""
+            try:
+                _, _, sym, tf = call.data.split(":", 3)
+            except Exception:
+                return await call.answer("Dato inválido", show_alert=True)
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            # Obtener lista de posiciones abiertas y localizar la solicitada
+            if not self.get_open_positions:
+                return await call.answer("No disponible.")
+            try:
+                positions = self.get_open_positions(chat_id) or []
+            except Exception as e:
+                return await call.answer(f"Error: {e}", show_alert=True)
+            target = None
+            interval = tf if tf else 'ALL'
+            for p in positions:
+                try:
+                    if hasattr(p, 'open') and not getattr(p, 'open'):
+                        continue
+                except Exception:
+                    if isinstance(p, dict) and not p.get('open', True):
+                        continue
+                try:
+                    psym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None)
+                except Exception:
+                    psym = None
+                meta = getattr(p, 'meta', None) if hasattr(p, 'meta') else (p.get('meta') if isinstance(p, dict) else None)
+                iv = (meta or {}).get('interval') if isinstance(meta, dict) else None
+                if str(psym).upper() == str(sym).upper() and str(iv or 'ALL') == str(interval or 'ALL'):
+                    target = p
+                    break
+            if not target:
+                return await call.answer("Posición no encontrada", show_alert=True)
+            # Precio actual
+            last_price = None
+            if hasattr(self, "_get_last_price") and callable(getattr(self, "_get_last_price")):
+                with contextlib.suppress(Exception):
+                    last_price = await getattr(self, "_get_last_price")(sym)
+            if last_price is None:
+                return await call.answer("No se pudo obtener precio actual", show_alert=True)
+            # Construir evento fake de cierre para renderizar la card
+            try:
+                meta = getattr(target, 'meta', None) if hasattr(target, 'meta') else (target.get('meta') if isinstance(target, dict) else {})
+                entry = None
+                with contextlib.suppress(Exception):
+                    entry = float((meta or {}).get('entry'))
+                side = getattr(target, 'side', None) if hasattr(target, 'side') else (target.get('side') if isinstance(target, dict) else None)
+                ev = {
+                    'symbol': str(sym),
+                    'type': 'CLOSE',
+                    'side': side or 'long',
+                    'entry': entry,
+                    'exit': float(last_price),
+                    'pnl': 0.0,
+                    'pnl_net': 0.0,
+                    'outcome': 'POS',
+                    'meta': dict(meta or {}),
+                }
+                # Asegurar timestamps para duración
+                m = ev['meta']
+                now_ts = int(time.time())
+                if m.get('entry_at') is None:
+                    # intentar inferir de creación si existiera
+                    m['entry_at'] = now_ts
+                m['exit_at'] = now_ts
+                if m.get('interval') is None:
+                    m['interval'] = interval or 'ALL'
+                # Construir thread_key (por operación si hay entry_at)
+                op_id = m.get('entry_at')
+                thread_key = f"TRADE:{sym}:{m.get('interval') or 'ALL'}:{op_id}" if op_id is not None else None
+                # Enviar card
+                await self.create_and_send_trade_card(chat_id, ev, thread_key)
+                await call.answer("Tarjeta enviada ✅")
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    await call.answer(f"Error generando tarjeta: {e}", show_alert=True)
 
         @self.dp.message(F.text == "📊 Stats")
         async def handle_stats_button(msg: Message):
@@ -1457,6 +1548,38 @@ class TelegramNotifier:
                 await msg.answer(f"Error obteniendo estadísticas: {e}")
                 return
             await msg.answer(self.fmt_stats(stats))
+
+        # --- Comando para enviar una tarjeta de trade genérica ---
+        @self.dp.message(Command("tradecard"))
+        async def handle_tradecard(msg: Message):
+            try:
+                now = int(time.time())
+                ev_demo = {
+                    "symbol": "BNBUSDT",
+                    "type": "CLOSE",
+                    "side": "long",
+                    "entry": 857.51,
+                    "exit": 871.60,
+                    "pnl": 0.0,
+                    "pnl_net": 0.0,
+                    "outcome": "POS",
+                    "meta": {
+                        "interval": "4h",
+                        "category": "linear",
+                        "leverage": 10,
+                        "entry_at": now - 30 * 60,
+                        "exit_at": now,
+                    },
+                }
+                await self.create_and_send_trade_card(msg.chat.id, ev_demo, None)
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    await msg.answer(f"No se pudo generar la imagen: {e}")
+
+        # Alias más corto
+        @self.dp.message(Command("card"))
+        async def handle_card_alias(msg: Message):
+            await handle_tradecard(msg)
 
         # Comando oculto de auditoría: estado de WebSockets
         @self.dp.message(Command("ws_status"))
@@ -2511,6 +2634,162 @@ class TelegramNotifier:
     async def send_to_chat_thread(self, chat_id: int, thread_key: str, text: str):
         """Envía un mensaje a un chat usando reply threading por clave (SYM+TF, etc.)."""
         await self._enqueue(chat_id, text, {"_thread_key": str(thread_key) if thread_key is not None else ""})
+
+    # ---- Envío de fotos (imágenes) ----
+    async def _safe_send_photo(self, chat_id: int, photo_path: str, kwargs: Optional[Dict[str, Any]] = None):
+        if not self.bot:
+            return
+        attempts = 0
+        if kwargs is None:
+            kwargs = {}
+        # extraer clave de hilo
+        try:
+            thread_key = kwargs.pop("_thread_key", None)
+        except Exception:
+            thread_key = None
+        while True:
+            attempts += 1
+            # rate limit por chat (reutilizar spacing de textos)
+            now = time.monotonic()
+            last = self._per_chat_last_send.get(chat_id, 0.0)
+            wait_chat = self._per_chat_spacing - (now - last)
+            if wait_chat > 0:
+                await asyncio.sleep(wait_chat)
+            await asyncio.sleep(self._global_min_spacing)
+            try:
+                send_kwargs = dict(kwargs or {})
+                if thread_key:
+                    try:
+                        last_id = self._last_msg_by_chat_thread.get(chat_id, {}).get(thread_key)
+                    except Exception:
+                        last_id = None
+                    if last_id is not None and "reply_to_message_id" not in send_kwargs:
+                        send_kwargs["reply_to_message_id"] = last_id
+                msg = await self.bot.send_photo(chat_id, FSInputFile(photo_path), **send_kwargs)
+                self._per_chat_last_send[chat_id] = time.monotonic()
+                if thread_key and msg is not None:
+                    with contextlib.suppress(Exception):
+                        mid = getattr(msg, "message_id", None)
+                        if isinstance(mid, int):
+                            self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                return
+            except TelegramRetryAfter as e:
+                ra = float(getattr(e, "retry_after", 1.0))
+                logging.warning(f"[Telegram] FloodWait (photo) chat {chat_id}: retry_after={ra}s")
+                await asyncio.sleep(ra + 0.1)
+            except (TelegramForbiddenError, TelegramNetworkError, TelegramBadRequest):
+                # registrar y salir para no bloquear; fotos no críticas
+                logging.exception("[Telegram] Error enviando foto a %s", chat_id)
+                return
+            except Exception:
+                logging.exception("[Telegram] Error inesperado enviando foto a %s", chat_id)
+                return
+
+    async def send_photo_to_chat(self, chat_id: int, photo_path: str, caption: Optional[str] = None):
+        kw: Dict[str, Any] = {}
+        if caption:
+            kw["caption"] = caption
+        await self._safe_send_photo(chat_id, photo_path, kw)
+
+    async def send_photo_to_chat_thread(self, chat_id: int, thread_key: str, photo_path: str, caption: Optional[str] = None):
+        kw: Dict[str, Any] = {"_thread_key": str(thread_key) if thread_key is not None else ""}
+        if caption:
+            kw["caption"] = caption
+        await self._safe_send_photo(chat_id, photo_path, kw)
+
+    async def create_and_send_trade_card(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None):
+        try:
+            sym = ev.get('symbol') or "?"
+            side_raw = str(ev.get('side') or '').lower()
+            side_disp = 'Long' if side_raw == 'long' else ('Short' if side_raw == 'short' else str(ev.get('side') or ''))
+            meta = ev.get('meta') or {}
+            entry = float(ev.get('entry')) if ev.get('entry') is not None else None
+            exitp = float(ev.get('exit')) if ev.get('exit') is not None else None
+            lev = None
+            try:
+                lv = (meta or {}).get('leverage')
+                lev = float(lv) if lv is not None else None
+            except Exception:
+                lev = None
+            # detectar categoría del mercado (linear=futuros, spot otherwise)
+            cat = None
+            try:
+                cat = str((meta or {}).get('category') or (ev.get('order') or {}).get('category') or '').lower()
+            except Exception:
+                cat = None
+            tf = (meta or {}).get('interval') or 'ALL'
+            # ROI (%)
+            roi = 0.0
+            try:
+                if entry and exitp and entry > 0 and exitp > 0:
+                    if side_raw == 'short':
+                        roi = (entry - exitp) / entry * 100.0
+                    else:
+                        roi = (exitp - entry) / entry * 100.0
+            except Exception:
+                roi = 0.0
+            # Ajustar ROI por leverage si es futuros (linear)
+            try:
+                if cat == 'linear':
+                    l = float(lev) if lev is not None else 1.0
+                    if l < 1:
+                        l = 1.0
+                    roi = roi * l
+            except Exception:
+                pass
+            # Duración
+            dur_text = None
+            try:
+                ent_t = (meta or {}).get('entry_at')
+                ext_t = (meta or {}).get('exit_at')
+                if ent_t and ext_t:
+                    et = int(ent_t)
+                    xt = int(ext_t)
+                    if et > 10_000_000_000:
+                        et //= 1000
+                    if xt > 10_000_000_000:
+                        xt //= 1000
+                    sec = max(0, xt - et)
+                    # Formato español: "30 minutos" o "HH:MM horas"
+                    m, s = divmod(sec, 60)
+                    h, m = divmod(m, 60)
+                    d, h = divmod(h, 24)
+                    if d > 0:
+                        dur_text = f"{d}d {h:02d}:{m:02d} horas"
+                    elif h > 0:
+                        dur_text = f"{h:02d}:{m:02d} horas"
+                    else:
+                        dur_text = f"{m} minutos"
+            except Exception:
+                dur_text = None
+            # Salida de archivo único por tiempo
+            out_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+            ts = int(time.time())
+            safe_sym = str(sym).replace("/", "_").replace(":", "_")
+            outfile = os.path.join(out_dir, f"trade_card_{safe_sym}_{ts}.png")
+            # Generar
+            path = generate_trade_card_with_icons(
+                symbol=str(sym),
+                side=side_disp or "",
+                leverage=float(lev) if lev is not None else 1.0,
+                roi_pct=float(roi),
+                entry_price=float(entry) if entry is not None else 0.0,
+                current_price=float(exitp) if exitp is not None else 0.0,
+                timeframe=str(tf),
+                bot_msg="Trade 100% automatizado.",
+                outfile=outfile,
+                duration_text=dur_text,
+            )
+            # Enviar foto
+            if thread_key:
+                await self.send_photo_to_chat_thread(chat_id, thread_key, path)
+            else:
+                await self.send_photo_to_chat(chat_id, path)
+            # opcionalmente, limpiar archivo
+            with contextlib.suppress(Exception):
+                os.remove(path)
+        except Exception:
+            logging.exception("No se pudo crear/enviar trade card")
 
     # ==============================
     # Fear & Greed helpers/scheduler

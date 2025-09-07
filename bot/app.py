@@ -361,6 +361,12 @@ class App:
                                 await self.notifier.send_to_chat(cid, msg)
                             else:
                                 await self.notifier.send_text(msg)
+                            # Enviar imagen como último mensaje del hilo
+                            try:
+                                if hasattr(self.notifier, 'create_and_send_trade_card'):
+                                    await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key)
+                            except Exception:
+                                pass
                             # Activar guardado de reentrada para esa dirección
                             try:
                                 dir_key = 'BUY' if str(close_ev.get('side')).lower() == 'long' else 'SELL'
@@ -933,10 +939,10 @@ class App:
         if isinstance(item, (list, tuple)) and len(item) == 7:
             try:
                 _, _, o, h, l, c, t = item
-                o = float(o);
-                h = float(h);
-                l = float(l);
-                c = float(c);
+                o = float(o)
+                h = float(h)
+                l = float(l)
+                c = float(c)
                 t = int(t)
                 return o, h, l, c, t
             except Exception as e:
@@ -1137,6 +1143,7 @@ class App:
             return
         trader = getattr(self, 'trader', None)
         tasks = []
+        image_jobs = []  # (cid, thread_key, close_ev)
         for cid, pmu in list(self.pm_by_user.items()):
             if pmu.has_open(sym, tf):
                 p = pmu.get_open(sym, tf)
@@ -1190,6 +1197,7 @@ class App:
                             thread_key = f"TRADE:{sym}:{tf}"
                         if hasattr(self.notifier, 'send_to_chat_thread'):
                             tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_close))
+                            image_jobs.append((cid, thread_key, close_ev))
                             with contextlib.suppress(Exception):
                                 if hasattr(self.notifier, 'record_trade'):
                                     self.notifier.record_trade(cid, close_ev)
@@ -1208,6 +1216,13 @@ class App:
                             pass
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # Enviar imágenes de trade card después de los mensajes de texto
+        if image_jobs and hasattr(self.notifier, 'create_and_send_trade_card'):
+            for (cid2, thread_key2, close_ev2) in image_jobs:
+                try:
+                    await self.notifier.create_and_send_trade_card(cid2, close_ev2, thread_key2)
+                except Exception:
+                    pass
 
     async def _broadcast_condition_if_needed(self, sym: str, tf: str, strat, has_targets: bool):
         cond = getattr(strat, 'last_condition', None)
