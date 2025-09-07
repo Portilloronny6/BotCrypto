@@ -72,19 +72,9 @@ class PositionManager:
             trail_pct = float((meta or {}).get("trail_pct") or 0.015)
             chand_k = float((meta or {}).get("chandelier_k") or 3.0)
             atr_entry = None
-            # Ajuste por apalancamiento para Futuros (linear): multiplicar porcentajes por leverage
-            try:
-                if market in ("linear", "inverse"):
-                    lev_val = (meta or {}).get("leverage")
-                    if lev_val is not None:
-                        lev = float(lev_val)
-                        if lev > 1:
-                            tp1_pct *= lev
-                            tp2_pct *= lev
-                            if trailing_type == "percent":
-                                trail_pct *= lev
-            except Exception:
-                pass
+            # Importante: los umbrales de TP/Trailing se calculan sobre el cambio de precio base.
+            # No ajustar por leverage aquí; el leverage sólo es para presentación (por ejemplo, en Telegram).
+            # Mantener tp1_pct, tp2_pct y trail_pct como porcentajes base relativos al precio de entrada.
             try:
                 atr_entry = float((meta or {}).get("atr") or (meta or {}).get("atr_entry") or 0.0) or None
             except Exception:

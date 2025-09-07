@@ -3150,11 +3150,14 @@ class TelegramNotifier:
             reg_conf = "?"
         signal = sig.get('type', 'SIGNAL')
 
-        # Cabecera BUY/SELL
+        # Cabecera BUY/SELL (nuevo formato)
+        sym = sig.get('symbol')
+        tf = sig.get('interval')
+        price = sig.get('price')
         head = (
-            f"📣 <b>{'BUY 🟢' if signal == 'BUY' else 'SELL 🔴'}</b>\n"
-            f"• {sig.get('symbol')}  TF={sig.get('interval')}\n"
-            f"• Precio: <b>{sig.get('price')}</b>"
+            f"📣 {'BUY — ' if signal == 'BUY' else 'SELL — '}{sym} {'🟢' if signal == 'BUY' else '🔴'}\n"
+            f"⏱ TF: {tf}\n"
+            f"💵 Precio: {price}"
         )
 
         # Sección de Setup (si viene adjunta por la App)
@@ -3464,31 +3467,33 @@ class TelegramNotifier:
                     (entry - chand_k * atr_entry) if (atr_entry is not None) else None)
         else:
             tp1_price = tp2_price = trail_price = None
-        # Build lines
+        # Build lines (nuevo formato)
+        sgn = '-' if side == 'short' else '+'
         lines = [
-            f"\n🧩 <b>Setup inicial</b>",
+            "\n🧩 Setup inicial",
         ]
         if entry is not None:
-            lines.append(f"• Entrada: <b>{_fmt_num(entry)}</b>")
+            lines.append(f"• Entrada: { _fmt_num(entry) }")
         lines.append(
-            f"• TP1: <b>{disp_tp1_pct * 100:.2f}%</b> x <b>{tp1_frac * 100:.0f}%</b> ⇒ {_fmt_num(tp1_price) if tp1_price else '—'}")
+            f"• 🎯 TP1: {sgn}{disp_tp1_pct * 100:.2f}% × {tp1_frac * 100:.0f}% → {_fmt_num(tp1_price) if tp1_price else '—'}")
         lines.append(
-            f"• TP2: <b>{disp_tp2_pct * 100:.2f}%</b> x <b>{tp2_frac * 100:.0f}%</b> ⇒ {_fmt_num(tp2_price) if tp2_price else '—'}")
+            f"• 🎯 TP2: {sgn}{disp_tp2_pct * 100:.2f}% × {tp2_frac * 100:.0f}% → {_fmt_num(tp2_price) if tp2_price else '—'}")
         if trailing_type == 'percent':
             lines.append(
-                f"• Trailing: <b>percent</b> {disp_trail_pct * 100:.2f}% ⇒ stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
+                f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial { _fmt_num(trail_price) if trail_price else '—' }")
         else:
             if atr_entry is not None:
                 lines.append(
-                    f"• Trailing: <b>chandelier</b> k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} ⇒ stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
+                    f"• 🏹 Trailing: chandelier k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} → Stop inicial { _fmt_num(trail_price) if trail_price else '—' }")
             else:
                 lines.append(
-                    f"• Trailing: <b>chandelier</b> k={chand_k:.2f} ⇒ ATR no disponible en la entrada (stop dinámico al avanzar)")
+                    f"• 🏹 Trailing: chandelier k={chand_k:.2f} → ATR no disponible en la entrada (stop dinámico al avanzar)")
         # Market label
         try:
             mkt = str(meta.get('category') or '').upper()
             if mkt:
-                lines.append(f"• Mercado: <b>{mkt}</b>")
+                mdisp = 'FUTUROS' if mkt == 'LINEAR' else mkt
+                lines.append(f"• 🌐 Mercado: {mdisp}")
         except Exception:
             pass
         return "\n".join(lines)
@@ -3807,11 +3812,33 @@ class TelegramNotifier:
         except Exception:
             pnl_net = None
 
+        # Encabezado según mercado
+        try:
+            category = str((meta or {}).get('category') or '').lower()
+        except Exception:
+            category = ''
+        is_futures = (category == 'linear')
+        side_raw = str(ev.get('side') or '').upper()
+        side_disp = side_raw if is_futures and side_raw in ('LONG', 'SHORT') else 'SPOT'
         lines = [
-            f"{icon} <b>CLOSE</b> — <b>{ev.get('symbol')}</b> ({ev.get('side')}){iv_s}",
-            f"• Entrada: {ev.get('entry')}  →  Salida: <b>{ev.get('exit')}</b>",
-            f"• PnL (bruto): <b>{ev.get('pnl')}</b>  Resultado: <b>{outcome}</b>",
+            f"{icon} CLOSE — {ev.get('symbol')} ({side_disp})"
         ]
+        if interval:
+            lines.append(f"⏱ TF: {interval}")
+        # Cuerpo principal
+        entry_v = ev.get('entry')
+        exit_v = ev.get('exit')
+        pnl_v = ev.get('pnl')
+        lines.append(f"\n💰 Entrada: {entry_v} → Salida: {exit_v}")
+        lines.append(f"📊 PnL (bruto): {pnl_v}")
+        # Resultado humano con icono
+        try:
+            out_up = str(outcome).upper()
+            human_out = {'POS': 'Positivo', 'NEG': 'Negativo', 'EVEN': 'Neutro'}.get(out_up, str(outcome))
+            out_icon = '🔵' if out_up == 'POS' else ('🔴' if out_up == 'NEG' else '⚪️')
+            lines.append(f"{out_icon} Trade: {human_out}")
+        except Exception:
+            pass
         # Tarifas: desglosar si están disponibles
         fees_open = None
         fees_close = None
@@ -3827,15 +3854,13 @@ class TelegramNotifier:
             fo = f"{fees_open:.6f}" if fees_open is not None else "?"
             fc = f"{fees_close:.6f}" if fees_close is not None else "?"
             ft = f"{fees_total:.6f}" if fees_total is not None else "?"
-            lines.append(f"• Tarifas: apertura {fo} USDT\n· cierre {fc} USDT\n· total <b>{ft} USDT</b>")
+            lines.append("\n💸 Tarifas:")
+            lines.append(f"   • Apertura: {fo} USDT")
+            lines.append(f"   • Cierre: {fc} USDT")
+            lines.append(f"   • Total: {ft} USDT")
         if pnl_net is not None:
-            lines.append(f"• PnL neto (después de tarifas): <b>{pnl_net:.6f} USDT</b>")
-        # Etiqueta resultado en español
-        try:
-            human_out = {'POS': 'Positivo', 'NEG': 'Negativo', 'EVEN': 'Neutro'}.get(str(outcome).upper(), str(outcome))
-            lines.append(f"• Trade: <b>{human_out}</b>")
-        except Exception:
-            pass
+            lines.append(f"\n📈 PnL neto (después de tarifas): {pnl_net:.6f} USDT")
+        # A partir de aquí, la Auditoría permanece igual
 
         # Bloque de auditoría: flags de cierre y snapshot de indicadores
         try:
