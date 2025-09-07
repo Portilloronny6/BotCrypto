@@ -982,7 +982,8 @@ class TelegramNotifier:
                 lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
             if pct > 0.10:
                 lines.append("")
-                lines.append("⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
+                lines.append(
+                    "⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
             text = "\n".join(lines)
             await msg.answer(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
 
@@ -1096,7 +1097,8 @@ class TelegramNotifier:
                 lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
             if pct > 0.10:
                 lines.append("")
-                lines.append("⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
+                lines.append(
+                    "⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
             text = "\n".join(lines)
             try:
                 if call.message:
@@ -1151,7 +1153,8 @@ class TelegramNotifier:
                 lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
             if pct > 0.10:
                 lines.append("")
-                lines.append("⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
+                lines.append(
+                    "⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
             text = "\n".join(lines)
             try:
                 if call.message:
@@ -1212,7 +1215,8 @@ class TelegramNotifier:
                 lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
             if pct > 0.10:
                 lines.append("")
-                lines.append("⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
+                lines.append(
+                    "⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
             text = "\n".join(lines)
             try:
                 if call.message:
@@ -3473,18 +3477,18 @@ class TelegramNotifier:
             "\n🧩 Setup inicial",
         ]
         if entry is not None:
-            lines.append(f"• Entrada: { _fmt_num(entry) }")
+            lines.append(f"• Entrada: {_fmt_num(entry)}")
         lines.append(
             f"• 🎯 TP1: {sgn}{disp_tp1_pct * 100:.2f}% × {tp1_frac * 100:.0f}% → {_fmt_num(tp1_price) if tp1_price else '—'}")
         lines.append(
             f"• 🎯 TP2: {sgn}{disp_tp2_pct * 100:.2f}% × {tp2_frac * 100:.0f}% → {_fmt_num(tp2_price) if tp2_price else '—'}")
         if trailing_type == 'percent':
             lines.append(
-                f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial { _fmt_num(trail_price) if trail_price else '—' }")
+                f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
         else:
             if atr_entry is not None:
                 lines.append(
-                    f"• 🏹 Trailing: chandelier k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} → Stop inicial { _fmt_num(trail_price) if trail_price else '—' }")
+                    f"• 🏹 Trailing: chandelier k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} → Stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
             else:
                 lines.append(
                     f"• 🏹 Trailing: chandelier k={chand_k:.2f} → ATR no disponible en la entrada (stop dinámico al avanzar)")
@@ -3998,101 +4002,6 @@ class TelegramNotifier:
         if (executed is False) and reason:
             exec_lines.append(f"• Motivo: {reason}")
 
-        # Unir todo
+        # Unir everything
         lines.extend(exec_lines)
         return "\n".join(lines)
-
-
-if __name__ == "__main__":
-    # CLI para enviar mensajes rápidos por ID de chat/usuario
-    import argparse
-
-    try:
-        # Cargar variables de entorno desde .env si existe
-        from dotenv import load_dotenv  # type: ignore
-
-        load_dotenv()
-    except Exception:
-        pass
-
-    parser = argparse.ArgumentParser(
-        description="Enviar un mensaje vía Telegram Bot a uno o varios IDs de chat/usuario.",
-        epilog=(
-            "Ejemplos:\n"
-            "  python -m bot.notify.telegram --user 123456789 --text 'Hola'\n"
-            "  python bot/notify/telegram.py -u 111 -u 222 -t 'Mensaje <b>en negrita</b>'\n"
-            "  TELEGRAM_BOT_TOKEN=xxxxx python -m bot.notify.telegram -u 111 --file ./mensaje.txt\n"
-        ),
-    )
-    parser.add_argument("-k", "--token", help="Token del bot (por defecto usa TELEGRAM_BOT_TOKEN del entorno)")
-    parser.add_argument(
-        "-u", "--user", dest="users", action="append", type=int, default=[],
-        help="ID de chat/usuario destino. Repetir opción para varios IDs (p.ej. -u 111 -u 222)",
-    )
-    parser.add_argument("-t", "--text", help="Texto del mensaje a enviar (HTML permitido por defecto)")
-    parser.add_argument("-f", "--file", dest="file_path", help="Ruta a archivo cuyo contenido se enviará como mensaje")
-    parser.add_argument("--no-html", action="store_true", help="No usar parse_mode=HTML al enviar")
-    parser.add_argument("-q", "--quiet", action="store_true", help="Silenciar logs/errores por consola")
-
-    args = parser.parse_args()
-
-    token = args.token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    if not token:
-        # Intentar obtener desde la Config del proyecto (opcional)
-        try:
-            from bot.config import Config  # type: ignore
-
-            token = getattr(Config(), "telegram_token", "")
-        except Exception:
-            token = token
-
-    if not token:
-        raise SystemExit("Falta el token. Proporcione --token o defina TELEGRAM_BOT_TOKEN en el entorno o .env")
-
-    chat_ids = [int(x) for x in (args.users or []) if str(x).strip()]
-    if not chat_ids:
-        raise SystemExit("Debe especificar al menos un --user con el ID de chat/usuario")
-
-    text = args.text
-    if not text and args.file_path:
-        try:
-            with open(args.file_path, "r", encoding="utf-8") as fh:
-                text = fh.read()
-        except Exception as e:
-            raise SystemExit(f"No se pudo leer el archivo: {e}")
-
-    if not text:
-        raise SystemExit("Debe proporcionar --text o --file con el contenido del mensaje")
-
-
-    async def _cli_send_message():
-        bot = Bot(token, default=DefaultBotProperties(parse_mode=None if args.no_html else "HTML"))
-        try:
-            tasks = [bot.send_message(cid, text) for cid in chat_ids]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            if not args.quiet:
-                ok = sum(1 for r in results if not isinstance(r, Exception))
-                errs = [r for r in results if isinstance(r, Exception)]
-                print(f"Envíos OK: {ok} / {len(results)}")
-                if errs:
-                    print("Errores:")
-                    for i, e in enumerate(errs, 1):
-                        try:
-                            print(f"  {i}. {type(e).__name__}: {e}")
-                        except Exception:
-                            pass
-        finally:
-            # Cerrar la sesión HTTP del bot
-            session = getattr(bot, 'session', None)
-            if session and hasattr(session, 'close'):
-                try:
-                    await session.close()
-                except Exception:
-                    pass
-
-
-    try:
-        asyncio.run(_cli_send_message())
-    except KeyboardInterrupt:
-        if not args.quiet:
-            print("Cancelado por el usuario.")
