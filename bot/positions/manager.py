@@ -201,20 +201,30 @@ class PositionManager:
             pnl_bruto = float(exit_price) - entry
         else:
             pnl_bruto = entry - float(exit_price)
-        # Comisiones estimadas
+        # Cantidades y comisiones
         try:
             qty = float((meta or {}).get("qty") or 0.0)
         except Exception:
             qty = 0.0
+        # Fallback seguro: usar qty_remain o qty_init si qty<=0
+        try:
+            qty_remain = float((meta or {}).get("qty_remain") or 0.0)
+        except Exception:
+            qty_remain = 0.0
+        try:
+            qty_init = float((meta or {}).get("qty_init") or 0.0)
+        except Exception:
+            qty_init = 0.0
+        qty_effective = qty if qty > 0 else (qty_remain if qty_remain > 0 else (qty_init if qty_init > 0 else 0.0))
         try:
             fee_rate = float((meta or {}).get("fee_rate") or 0.0)
         except Exception:
             fee_rate = 0.0
-        fee_open = float(entry * qty * fee_rate) if (qty > 0 and fee_rate > 0) else 0.0
-        fee_close = float(float(exit_price) * qty * fee_rate) if (qty > 0 and fee_rate > 0) else 0.0
+        fee_open = float(entry * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
+        fee_close = float(float(exit_price) * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
         fees_total = float(fee_open + fee_close)
         # PnL total bruto y neto (teniendo en cuenta la cantidad)
-        pnl_total_bruto = float(pnl_bruto * (qty if qty > 0 else 1.0))
+        pnl_total_bruto = float(pnl_bruto * qty_effective)
         pnl_neto = float(pnl_total_bruto - fees_total)
         # actualizar estadísticas por símbolo/TF/lado (acumular neto para "número real")
         tf = str((meta or {}).get("interval") or interval or "ALL")
