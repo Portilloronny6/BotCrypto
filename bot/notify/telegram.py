@@ -4006,7 +4006,6 @@ class TelegramNotifier:
 if __name__ == "__main__":
     # CLI para enviar mensajes rápidos por ID de chat/usuario
     import argparse
-    import os
 
     try:
         # Cargar variables de entorno desde .env si existe
