@@ -452,7 +452,7 @@ class TelegramNotifier:
             if not prev:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
             await msg.answer(
-                "Bienvenido al <b>BotPortillo</b>\n\n"
+                "Bienvenido a <b>Leo Lomas</b>\n\n"
                 "🔎 <i>Disclaimer:</i> este bot funciona mejor en temporalidades altas (≥ 4h).",
                 reply_markup=keyboard,
             )
