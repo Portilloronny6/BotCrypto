@@ -1,0 +1,289 @@
+import os
+import math
+import time
+from typing import List, Dict, Optional, Tuple
+
+import matplotlib
+matplotlib.use("Agg")  # backend sin display
+import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
+
+from bot.rest.bybit_rest import fetch_ohlcv
+from bot.indicators.ema import EMAState
+from bot.indicators.adx import ADXState
+from bot.indicators.lazybear import LazyBearState
+from bot.config import INTERVAL_MAP
+
+Color = {
+    "bg": "#0b1116",
+    "grid": "#23313e",
+    "up": "#4CAF50",
+    "down": "#F44336",
+    "ema10": "#00BCD4",
+    "ema55": "#FFC107",
+    # LazyBear four tones (brighter, cleaner)
+    "lb_green_light": "#00D66B",  # positive & rising
+    "lb_green_dark": "#06500B",   # positive & falling
+    "lb_red_light": "#FF1010",    # negative & falling (more negative)
+    "lb_red_dark": "#6C0000",     # negative & rising (toward zero)
+    "adx": "#9FA8DA",
+    "title": "#dfe6ee",
+    "ticks": "#9fb3c8",
+}
+
+
+def _build_series(candles: List[Dict]) -> Tuple[list, list, list, list, list]:
+    t = [int(x.get("closed_at") or x.get("start") or 0) for x in candles]
+    o = [float(x["open"]) for x in candles]
+    h = [float(x["high"]) for x in candles]
+    l = [float(x["low"]) for x in candles]
+    c = [float(x["close"]) for x in candles]
+    return t, o, h, l, c
+
+
+def _compute_indicators(h: list, l: list, c: list):
+    ema10 = EMAState(period=10)
+    ema55 = EMAState(period=55)
+    adx = ADXState(period=14)
+    lb = LazyBearState()
+    ema10_s, ema55_s, adx_s, lb_s = [], [], [], []
+    for i in range(len(c)):
+        e10 = ema10.update(c[i])
+        e55 = ema55.update(c[i])
+        a = adx.update(h[i], l[i], c[i])
+        b = lb.update(h[i], l[i], c[i])
+        ema10_s.append(e10 if e10 is not None else float("nan"))
+        ema55_s.append(e55 if e55 is not None else float("nan"))
+        adx_s.append(a if a is not None else 0.0)
+        lb_s.append(b if b is not None else 0.0)
+    return ema10_s, ema55_s, adx_s, lb_s
+
+
+def _draw_candles(ax, t, o, h, l, c):
+    ax.set_facecolor(Color["bg"])
+    ax.grid(True, color=Color["grid"], alpha=0.35, linestyle="--", linewidth=0.5)
+    n = len(c)
+    width = max(0.35, 0.6)
+    for i in range(n):
+        color = Color["up"] if c[i] >= o[i] else Color["down"]
+        # Mecha
+        ax.vlines(i, l[i], h[i], color=color, linewidth=1)
+        # Cuerpo
+        y = min(o[i], c[i])
+        height = abs(c[i] - o[i])
+        if height == 0:
+            height = 1e-9
+        rect = Rectangle((i - width / 2, y), width, height, facecolor=color, edgecolor=color, linewidth=0.8)
+        ax.add_patch(rect)
+    pad = max(1.0, min(10.0, n * 0.05))
+    ax.set_xlim(-1, n + pad)
+
+
+def _annotate_trade(ax, x_idx: Optional[int], price: Optional[float], label: str,
+                    color: str = "#ffffff", xytext: tuple[int, int] = (5, 8)):
+    if x_idx is None or price is None or math.isnan(price):
+        return
+    ax.scatter([x_idx], [price], color=color, s=30, zorder=6, edgecolor="none")
+    ax.annotate(
+        label, (x_idx, price), xytext=xytext, textcoords="offset points",
+        color=color, fontsize=9,
+        bbox=dict(boxstyle="round,pad=0.25", fc="#1f2a33", ec=color, lw=0.6)
+    )
+
+
+def _find_index_by_ts(t_series: list, ts_ms: int) -> Optional[int]:
+    if ts_ms is None:
+        return None
+    best = None
+    for i, tt in enumerate(t_series):
+        if tt <= ts_ms:
+            best = i
+        else:
+            break
+    return best
+
+
+def generate_candle_chart(
+    *,
+    symbol: str,
+    interval: str,
+    category: str = "spot",
+    limit: int = 200,
+    entry: Optional[Tuple[int, float]] = None,   # (ts_ms, price)
+    exit: Optional[Tuple[int, float]] = None,    # (ts_ms, price)
+    side: Optional[str] = None,                  # long/short/spot/None
+    outfile: Optional[str] = None,
+    candles: Optional[List[Dict]] = None,
+    tp1: Optional[float] = None,
+    tp2: Optional[float] = None,
+    trail: Optional[float] = None,
+) -> str:
+    """Genera un PNG con velas+EMA(10/55) y paneles de LazyBear y ADX.
+
+    entry/exit: tupla (timestamp_ms, price) para anotar. side: "long"/"short"/"spot".
+    Retorna la ruta del archivo generado.
+    Si se provee `candles`, se usan directamente y no se hace fetch (útil en contextos async).
+    """
+    import asyncio
+
+    cat = (category or "spot").lower()
+    # 1) Traer velas (si no fueron provistas)
+    data: Optional[List[Dict]] = candles
+    if data is None:
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                data = []  # evitar run_until_complete dentro de un loop activo
+            else:
+                tf_api = INTERVAL_MAP.get(str(interval), str(interval))
+                data = loop.run_until_complete(fetch_ohlcv(cat, symbol, tf_api, limit=limit))
+        except Exception:
+            data = []
+    if not data:
+        raise RuntimeError("No hay velas para graficar")
+
+    t, o, h, l, c = _build_series(data)
+
+    # 2) Indicadores
+    ema10_s, ema55_s, adx_s, lb_s = _compute_indicators(h, l, c)
+
+    # 3) Figura (2 paneles)
+    plt.figure(figsize=(12, 8), dpi=140)
+    gs = plt.GridSpec(6, 1, height_ratios=[4.1, 1.9, 0, 0, 0, 0], hspace=0.18)
+
+    # Panel 1: velas + EMA
+    ax1 = plt.subplot(gs[0])
+    _draw_candles(ax1, t, o, h, l, c)
+    ax1.plot(range(len(c)), ema10_s, color=Color["ema10"], linewidth=1.3, label="EMA10")
+    ax1.plot(range(len(c)), ema55_s, color=Color["ema55"], linewidth=1.3, label="EMA55")
+    leg = ax1.legend(loc="upper left", fontsize=8, facecolor="#15202b", edgecolor="#2b3a48", framealpha=0.9, labelcolor="#ffffff")
+    try:
+        for txt in leg.get_texts():
+            txt.set_color("#ffffff")
+    except Exception:
+        pass
+    title_market = "FUTUROS" if cat == "linear" else "SPOT"
+    ax1.set_title(f"{symbol}  {interval}  ({title_market})", color=Color["title"], fontsize=11, pad=8)
+    ax1.tick_params(colors=Color["ticks"], labelsize=8)
+
+    # Panel 2: ADX (izq) + LazyBear (der) con ejes gemelos
+    ax2 = plt.subplot(gs[1], sharex=ax1)
+    ax2.set_facecolor(Color["bg"]) 
+    ax2.grid(True, color=Color["grid"], alpha=0.35, linestyle="--", linewidth=0.5)
+    # ADX izquierda
+    ax2.plot(range(len(adx_s)), adx_s, color=Color["adx"], linewidth=1.2, label="ADX(14)", zorder=3)
+    ax2.axhline(25, color="#546E7A", linestyle=":", linewidth=0.9)
+    ax2.set_ylabel("ADX", color=Color["ticks"], fontsize=8)
+    ax2.tick_params(colors=Color["ticks"], labelsize=8)
+    # LazyBear derecha
+    ax2r = ax2.twinx()
+    n = len(lb_s)
+    # Renderizar por columnas para evitar "aberturas" negras entre polígonos
+    bar_width = 0.92
+    for i in range(n):
+        cur = float(lb_s[i] if lb_s[i] is not None else 0.0)
+        prev = float(lb_s[i - 1]) if i > 0 else None
+        if cur == 0.0:
+            continue
+        if cur > 0:
+            rising = (prev is not None) and (cur >= prev)
+            col = Color["lb_green_light"] if rising else Color["lb_green_dark"]
+            ax2r.bar(i, cur, width=bar_width, bottom=0, color=col, edgecolor="none", alpha=0.9, zorder=2)
+        else:  # cur < 0
+            more_negative = (prev is not None) and (cur <= prev)
+            col = Color["lb_red_light"] if more_negative else Color["lb_red_dark"]
+            ax2r.bar(i, cur, width=bar_width, bottom=0, color=col, edgecolor="none", alpha=0.9, zorder=2)
+    # Línea base y etiquetas
+    ax2r.axhline(0, color="#99AABB", linewidth=0.8, zorder=3)
+    ax2r.set_ylabel("LazyBear", color=Color["ticks"], fontsize=8)
+    ax2r.tick_params(colors=Color["ticks"], labelsize=8)
+    # Asegurar leve espacio a la derecha para que etiquetas no queden al borde
+    pad2 = max(0.5, min(10.0, n * 0.05))
+    ax2.set_xlim(-0.5, max(n - 0.5 + pad2, 0))
+
+    # 4) Líneas horizontales TP1/TP2/Trailing en panel 1 (si están disponibles)
+    def _fmt_num(x):
+        try:
+            xf = float(x)
+            if xf >= 1:
+                return f"{xf:.2f}"
+            return f"{xf:.6f}".rstrip('0').rstrip('.')
+        except Exception:
+            return str(x)
+    n = len(c)
+    if tp1 is not None and not math.isnan(float(tp1)):
+        y = float(tp1)
+        ax1.axhline(y, color="#66BB6A", linestyle=":", linewidth=1.2, alpha=0.45, zorder=1)
+        ax1.text(n - 0.5, y, f"TP1 {_fmt_num(y)}", color="#A5D6A7", fontsize=8, ha="right", va="bottom", alpha=0.9,
+                 bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#2e7d32", alpha=0.35))
+    if tp2 is not None and not math.isnan(float(tp2)):
+        y = float(tp2)
+        ax1.axhline(y, color="#00BCD4", linestyle=":", linewidth=1.2, alpha=0.45, zorder=1)
+        ax1.text(n - 0.5, y, f"TP2 {_fmt_num(y)}", color="#80DEEA", fontsize=8, ha="right", va="bottom", alpha=0.9,
+                 bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#00838F", alpha=0.35))
+    if trail is not None and not math.isnan(float(trail)):
+        y = float(trail)
+        ax1.axhline(y, color="#FF7043", linestyle=(0, (2, 2)), linewidth=1.2, alpha=0.45, zorder=1)
+        ax1.text(n - 0.5, y, f"TSL {_fmt_num(y)}", color="#FFAB91", fontsize=8, ha="right", va="top", alpha=0.9,
+                 bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#E64A19", alpha=0.35))
+
+    # 5) Anotaciones de entrada/salida en panel 1
+    side_disp = None
+    if side:
+        s = str(side).lower()
+        if s == "spot":
+            side_disp = "SPOT"
+        elif s == "long":
+            side_disp = "LONG"
+        elif s == "short":
+            side_disp = "SHORT"
+
+    x_ent = x_ext = None
+    ent_p = ext_p = None
+    if entry:
+        ent_ts, ent_p = entry
+        if ent_ts is not None and ent_ts < 10_000_000_000:
+            ent_ts *= 1000
+        x_ent = _find_index_by_ts(t, ent_ts) if ent_ts is not None else None
+    if exit:
+        ext_ts, ext_p = exit
+        if ext_ts is not None and ext_ts < 10_000_000_000:
+            ext_ts *= 1000
+        x_ext = _find_index_by_ts(t, ext_ts) if ext_ts is not None else None
+
+    same_bar = (x_ent is not None) and (x_ext is not None) and (x_ent == x_ext)
+
+    if x_ent is not None and ent_p is not None:
+        lab = f"Entrada {side_disp}" if side_disp else "Entrada"
+        _annotate_trade(ax1, x_ent, float(ent_p), lab, color="#00E676", xytext=(5, 18 if same_bar else 10))
+    if x_ext is not None and ext_p is not None:
+        _annotate_trade(ax1, x_ext, float(ext_p), "Salida", color="#FF7043", xytext=(-5, -20 if same_bar else -12))
+
+    # 5) Etiquetas eje X mínimas
+    # Mantener xlim ajustado para barras (-0.5..n-0.5)
+    for ax in (ax1, ax2):
+        ax.set_xticks([])
+
+    # 6) Guardar (añadir marca de agua antes de guardar)
+    if not outfile:
+        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        ts = int(time.time())
+        safe_sym = str(symbol).replace("/", "_").replace(":", "_")
+        outfile = os.path.join(base_dir, f"chart_{safe_sym}_{interval}_{ts}.png")
+
+    # Marca de agua centrada y transparente
+    try:
+        fig = plt.gcf()
+        # Tamaño grande y sutil sobre fondo oscuro
+        fig.text(
+            0.5, 0.5, "Portillos",
+            color="#FFFFFF", alpha=0.08,
+            ha="center", va="center",
+            fontsize=140, weight="bold", rotation=30,
+        )
+    except Exception:
+        pass
+
+    plt.savefig(outfile, facecolor=Color["bg"], bbox_inches="tight")
+    plt.close()
+    return outfile

@@ -7,3 +7,5 @@ pybit>=5
 aiohttp>=3.9
 openai>=1.0.0
 pillow==11.3.0
+
+matplotlib>=3.7

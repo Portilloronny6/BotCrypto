@@ -105,10 +105,21 @@ def generate_trade_card_with_icons(
 
     # Prices
     y = 640
+    def _fmt_price(p):
+        try:
+            x = float(p)
+            if x < 10:
+                return f"{x:.4f}"
+            elif x < 100:
+                return f"{x:.3f}"
+            else:
+                return f"{x:.2f}"
+        except Exception:
+            return str(p)
     draw.text((64, y), "Precio de entrada", font=font_label, fill=(150, 170, 190))
-    draw.text((64, y + 60), f"{entry_price:.2f}", font=font_sym, fill=(255, 255, 255))
+    draw.text((64, y + 60), _fmt_price(entry_price), font=font_sym, fill=(255, 255, 255))
     draw.text((64, y + 180), "Precio actual", font=font_label, fill=(150, 170, 190))
-    draw.text((64, y + 240), f"{current_price:.2f}", font=font_sym, fill=(255, 255, 255))
+    draw.text((64, y + 240), _fmt_price(current_price), font=font_sym, fill=(255, 255, 255))
 
     # Duration
     if duration_text:

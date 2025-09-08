@@ -18,7 +18,9 @@ from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable
 import aiohttp
 
 from bot.utils.generate_trade_cards import generate_trade_card_with_icons
-from bot.config import symbol_to_display
+from bot.utils.generate_candle_chart import generate_candle_chart
+from bot.rest.bybit_rest import fetch_ohlcv
+from bot.config import symbol_to_display, INTERVAL_MAP
 
 
 @dataclass
@@ -80,7 +82,7 @@ class TelegramNotifier:
     allowed_symbols: List[str] = field(
         default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XAUTUSDT", "SOLUSDT", "XRPUSDT"])
     tf_choices: List[Tuple[str, str]] = field(
-        default_factory=lambda: [("1m", "1m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"), ("1w", "1w"),
+        default_factory=lambda: [("1m", "1m"), ("5m", "5m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"), ("1w", "1w"),
                                  ("1M", "1M")])
     # Selección temporal (por chat) durante el flujo de inline buttons
     _pending_symbol: Dict[int, str] = field(default_factory=dict)
@@ -1687,6 +1689,49 @@ class TelegramNotifier:
         async def handle_card_alias(msg: Message):
             await handle_tradecard(msg)
 
+        # Comando para generar gráficos de velas de tus planes activos (suscripciones)
+        @self.dp.message(Command("charts"))
+        async def handle_charts(msg: Message):
+            chat_id = msg.chat.id
+            # Obtener planes activos (suscripciones) del usuario
+            subs = self.subscriptions.get(chat_id, set())
+            if not subs:
+                return await msg.answer("No tienes planes activas. Usa 🎯 Operar para agregarlas.")
+            # Determinar mercado actual para etiquetado SPOT/FUTUROS
+            cat = 'spot'
+            if self.get_current_settings:
+                try:
+                    s = await self.get_current_settings()
+                    cat = str((s or {}).get('market', 'spot')).lower()
+                except Exception:
+                    cat = 'spot'
+            try:
+                await msg.answer(f"📈 Generando {len(subs)} gráfico(s) de tus planes…")
+            except Exception:
+                pass
+            for sym, tf in sorted(list(subs), key=lambda x: (x[0], x[1])):
+                try:
+                    ev = {
+                        'symbol': sym,
+                        'meta': {
+                            'interval': tf,
+                            'category': cat,
+                        },
+                        # Etiqueta de lado solo para mostrar SPOT si aplica
+                        'side': 'spot' if cat != 'linear' else None,
+                    }
+                    caption = f"{sym} {tf} — {'FUTUROS' if cat=='linear' else 'SPOT'}"
+                    await self.create_and_send_candle_chart(chat_id, ev, None, caption=caption)
+                except Exception:
+                    # Continúa con los demás aunque uno falle
+                    with contextlib.suppress(Exception):
+                        await msg.answer(f"No se pudo generar el gráfico para {sym} {tf}.")
+
+        # Alias en español
+        @self.dp.message(Command("graficas"))
+        async def handle_graficas(msg: Message):
+            await handle_charts(msg)
+
         # Comando oculto de auditoría: estado de WebSockets
         @self.dp.message(Command("ws_status"))
         async def handle_ws_status_cmd(msg: Message):
@@ -3223,6 +3268,165 @@ class TelegramNotifier:
         except Exception:
             logging.exception("No se pudo crear/enviar trade card")
 
+    async def create_and_send_candle_chart(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None, caption: Optional[str] = None):
+        try:
+            sym = ev.get('symbol') or "?"
+            meta = ev.get('meta') or {}
+            tf = (meta or {}).get('interval') or ev.get('interval') or 'ALL'
+            # categoría de mercado
+            cat = None
+            try:
+                cat = str((meta or {}).get('category') or (ev.get('order') or {}).get('category') or '').lower()
+            except Exception:
+                cat = None
+            if not cat:
+                cat = 'spot'
+            # timestamps de entrada/salida
+            entry_ts = (meta or {}).get('entry_at')
+            if entry_ts is not None:
+                try:
+                    et = int(entry_ts)
+                    if et < 10_000_000_000:
+                        et *= 1000
+                except Exception:
+                    et = None
+            else:
+                et = None
+            entry_price = ev.get('entry')
+            if entry_price is None:
+                entry_price = (meta or {}).get('entry')
+            try:
+                entry_price = float(entry_price) if entry_price is not None else None
+            except Exception:
+                entry_price = None
+            if entry_price is None:
+                try:
+                    entry_price = float(ev.get('price')) if ev.get('type') in ('BUY','SELL') else None
+                except Exception:
+                    entry_price = None
+
+            exit_ts = (meta or {}).get('exit_at') or ev.get('closed_at')
+            if exit_ts is not None:
+                try:
+                    xt = int(exit_ts)
+                    if xt < 10_000_000_000:
+                        xt *= 1000
+                except Exception:
+                    xt = None
+            else:
+                xt = None
+            exit_price = ev.get('exit') or ev.get('price')
+
+            side_raw = str(ev.get('side') or '').lower()
+            if not side_raw and ev.get('type') in ('BUY','SELL'):
+                side_raw = 'long' if ev.get('type') == 'BUY' else 'short'
+            if cat and cat != 'linear':
+                side_for_label = 'spot'
+            else:
+                side_for_label = side_raw or None
+
+            entry_tuple = (et, float(entry_price)) if (et and entry_price) else None
+            exit_tuple = (int(xt), float(exit_price)) if (xt and exit_price) else None
+
+            # Traer velas de forma asíncrona para evitar bloqueos de event loop
+            candles = None
+            try:
+                tf_api = INTERVAL_MAP.get(str(tf), str(tf))
+            except Exception:
+                tf_api = str(tf)
+            try:
+                candles = await fetch_ohlcv(cat, str(sym), str(tf_api), limit=200)
+            except Exception:
+                candles = None
+
+            # Si el evento es de APERTURA, NO dibujar salida (evitar etiquetas superpuestas)
+            ev_type = str(ev.get('type') or '').upper()
+            if ev_type in ('BUY', 'SELL'):
+                exit_tuple = None
+
+            if not candles:
+                # Responder de forma amable y no bloquear el flujo
+                try:
+                    await self.send_to_chat(chat_id, f"No se encontraron velas para {sym} {tf}. Revisa mercado/TF.")
+                except Exception:
+                    pass
+                return
+
+            # Calcular niveles TP1/TP2/Trailing cuando haya precio de entrada
+            tp1_price = tp2_price = trail_price = None
+            try:
+                ent = float(entry_price) if entry_price is not None else None
+                if ent is not None and ent > 0:
+                    side_l_s = str(side_raw or '').lower()
+                    m = meta or {}
+                    # leer configuración desde meta; si falta, intentar settings globales
+                    s_settings = None
+                    if hasattr(self, 'get_current_settings') and callable(self.get_current_settings):
+                        try:
+                            s_settings = await self.get_current_settings()
+                        except Exception:
+                            s_settings = None
+                    def _get_pct(key: str, dflt: float) -> float:
+                        try:
+                            if key in m and m[key] is not None:
+                                return float(m[key])
+                            if isinstance(s_settings, dict):
+                                v = s_settings.get(key)
+                                if v is not None:
+                                    return float(v)
+                        except Exception:
+                            pass
+                        return dflt
+                    tp1_pct = _get_pct('tp1_pct', 0.02)
+                    tp2_pct = _get_pct('tp2_pct', 0.05)
+                    trailing_type = str(m.get('trailing_type', 'percent')).lower()
+                    trail_pct = _get_pct('trail_pct', 0.015)
+                    chand_k = float(m.get('chandelier_k', 3.0)) if m.get('chandelier_k') is not None else 3.0
+                    atr_entry = m.get('atr') if m.get('atr') is not None else m.get('atr_entry')
+                    try:
+                        atr_entry = float(atr_entry) if atr_entry is not None else None
+                    except Exception:
+                        atr_entry = None
+
+                    if side_l_s == 'short':
+                        tp1_price = ent * (1.0 - tp1_pct)
+                        tp2_price = ent * (1.0 - tp2_pct)
+                        if trailing_type == 'percent':
+                            trail_price = ent * (1.0 + trail_pct)
+                        else:
+                            trail_price = (ent + chand_k * atr_entry) if atr_entry is not None else None
+                    else:  # long (incluye spot)
+                        tp1_price = ent * (1.0 + tp1_pct)
+                        tp2_price = ent * (1.0 + tp2_pct)
+                        if trailing_type == 'percent':
+                            trail_price = ent * (1.0 - trail_pct)
+                        else:
+                            trail_price = (ent - chand_k * atr_entry) if atr_entry is not None else None
+            except Exception:
+                tp1_price = tp2_price = trail_price = None
+
+            path = generate_candle_chart(
+                symbol=str(sym),
+                interval=str(tf),
+                category=str(cat or 'spot'),
+                limit=50,
+                entry=entry_tuple,
+                exit=exit_tuple,
+                side=side_for_label,
+                candles=candles,
+                tp1=tp1_price,
+                tp2=tp2_price,
+                trail=trail_price,
+            )
+            if thread_key:
+                await self.send_photo_to_chat_thread(chat_id, thread_key, path, caption=caption)
+            else:
+                await self.send_photo_to_chat(chat_id, path, caption=caption)
+            with contextlib.suppress(Exception):
+                os.remove(path)
+        except Exception:
+            logging.exception("No se pudo crear/enviar candle chart")
+
     # ==============================
     # Fear & Greed helpers/scheduler
     # ==============================
@@ -4044,7 +4248,10 @@ class TelegramNotifier:
             if qrem is not None:
                 lines.append(f"• Remanente: <b>{qrem}</b>")
             if market:
-                lines.append(f"• Mercado: <b>{market.upper()}</b>")
+                try:
+                    lines.append(f"• Mercado: <b>{str(market).upper()}</b>")
+                except Exception:
+                    pass
             return "\n".join(lines)
         if t == 'TRAIL_STOP':
             qty = ev.get('qty')
@@ -4564,25 +4771,27 @@ class TelegramNotifier:
             lines.append(f"{out_icon} Trade: {human_out}")
         except Exception:
             pass
-        # Tarifas: desglosar si están disponibles
+        # Tarifas: desglosar si están disponibles (omitidas si modo offline)
+        is_offline = bool(ev.get('offline') or (isinstance(meta, dict) and meta.get('offline')))
         fees_open = None
         fees_close = None
-        try:
-            if isinstance(meta, dict):
-                if meta.get('fees_open') is not None:
-                    fees_open = float(meta.get('fees_open'))
-                if meta.get('fees_close') is not None:
-                    fees_close = float(meta.get('fees_close'))
-        except Exception:
-            pass
-        if (fees_open is not None) or (fees_close is not None) or (fees_total is not None):
-            fo = f"{fees_open:.6f}" if fees_open is not None else "?"
-            fc = f"{fees_close:.6f}" if fees_close is not None else "?"
-            ft = f"{fees_total:.6f}" if fees_total is not None else "?"
-            lines.append("\n💸 Tarifas:")
-            lines.append(f"   • Apertura: {fo} USDT")
-            lines.append(f"   • Cierre: {fc} USDT")
-            lines.append(f"   • Total: {ft} USDT")
+        if not is_offline:
+            try:
+                if isinstance(meta, dict):
+                    if meta.get('fees_open') is not None:
+                        fees_open = float(meta.get('fees_open'))
+                    if meta.get('fees_close') is not None:
+                        fees_close = float(meta.get('fees_close'))
+            except Exception:
+                pass
+            if (fees_open is not None) or (fees_close is not None) or (fees_total is not None):
+                fo = f"{fees_open:.6f}" if fees_open is not None else "?"
+                fc = f"{fees_close:.6f}" if fees_close is not None else "?"
+                ft = f"{fees_total:.6f}" if fees_total is not None else "?"
+                lines.append("\n💸 Tarifas:")
+                lines.append(f"   • Apertura: {fo} USDT")
+                lines.append(f"   • Cierre: {fc} USDT")
+                lines.append(f"   • Total: {ft} USDT")
         if pnl_net is not None:
             lines.append(f"\n📈 PnL neto (después de tarifas): {pnl_net:.6f} USDT")
         # A partir de aquí, la Auditoría permanece igual

@@ -335,7 +335,6 @@ def is_production_env(app_env: Optional[str]) -> bool:
 # === Alias y helpers de símbolos para presentación ===
 # Mapea símbolos internos a nombres amigables para UI
 SYMBOL_DISPLAY_MAP: Dict[str, str] = {
-    "XAUTUSDT": "Oro",
 }
 # Mapa inverso (minúsculas) para resolver entradas de usuario si fuese necesario
 DISPLAY_TO_SYMBOL: Dict[str, str] = {v.lower(): k for k, v in SYMBOL_DISPLAY_MAP.items()}
@@ -349,7 +348,7 @@ def symbol_to_display(sym: Optional[str]) -> str:
 
 
 def normalize_symbol(inp: Optional[str]) -> str:
-    """Convierte entradas de usuario a símbolo interno (p.ej., 'oro' -> 'XAUTUSDT').
+    """Convierte entradas de usuario a símbolo interno si existe un alias definido.
     Si no se reconoce, devuelve el upper() de la cadena original.
     """
     try:

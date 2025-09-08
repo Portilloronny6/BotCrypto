@@ -216,9 +216,16 @@ class PositionManager:
         except Exception:
             qty_init = 0.0
         qty_effective = qty if qty > 0 else (qty_remain if qty_remain > 0 else (qty_init if qty_init > 0 else 0.0))
+        # Offline fallback: si no hay qty conocida, asumir 1 unidad y no aplicar comisiones
+        offline = False
+        if qty_effective <= 0.0:
+            qty_effective = 1.0
+            offline = True
         try:
             fee_rate = float((meta or {}).get("fee_rate") or 0.0)
         except Exception:
+            fee_rate = 0.0
+        if offline:
             fee_rate = 0.0
         fee_open = float(entry * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
         fee_close = float(float(exit_price) * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
@@ -254,6 +261,8 @@ class PositionManager:
         meta["fees_open"] = round(fee_open, 8)
         meta["fees_close"] = round(fee_close, 8)
         meta["fees_total"] = round(fees_total, 8)
+        if offline:
+            meta["offline"] = True
         # evento de salida
         event = {
             "symbol": symbol,
@@ -268,6 +277,8 @@ class PositionManager:
             "outcome": outcome,
             "meta": meta,
         }
+        if offline:
+            event["offline"] = True
         p.meta = meta
         return event
 
