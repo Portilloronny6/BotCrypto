@@ -306,7 +306,7 @@ class TelegramNotifier:
             except Exception:
                 return "UNKNOWN"
 
-        def _render_subs_view(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
+        def _render_subs_view(chat_id: int, market: Optional[str] = None) -> Tuple[str, InlineKeyboardMarkup]:
             subs = self.subscriptions.get(chat_id, set())
             if not subs:
                 text = "No tienes planes activas. Usa 🎯 operar para agregarlas."
@@ -314,7 +314,12 @@ class TelegramNotifier:
                     inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
                 return text, kb
             items = sorted(list(subs), key=lambda x: (x[0], x[1]))
-            lines = ["🧾 <b>Planes</b>:"]
+            # Encabezado con mercado (si disponible)
+            if market:
+                mkt_h = "FUTUROS" if str(market) == "linear" else "SPOT"
+                lines = [f"🧾 <b>Planes</b> — Mercado actual: <b>{mkt_h}</b>"]
+            else:
+                lines = ["🧾 <b>Planes</b>:"]
             btn_rows: List[List[InlineKeyboardButton]] = []
             row: List[InlineKeyboardButton] = []
             for i, (sym, tf) in enumerate(items, start=1):
@@ -628,6 +633,30 @@ class TelegramNotifier:
                 return await call.answer("Formato inválido", show_alert=True)
             if cat not in ("spot", "linear"):
                 return await call.answer("Mercado inválido", show_alert=True)
+            # Si hay planes activos, solicitar confirmación antes de cerrar conexiones/posiciones
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            try:
+                existing = list(self.subscriptions.get(chat_id, set()) or [])
+            except Exception:
+                existing = []
+            if existing:
+                n = len(existing)
+                target_h = "FUTUROS" if cat == "linear" else "SPOT"
+                lines = [
+                    f"⚠️ Tienes {n} plan{'es' if n != 1 else ''} activos.",
+                    f"Para cambiar a <b>{target_h}</b> se cerrarán conexiones actuales y posiciones ligadas a esos planes.",
+                    "¿Deseas continuar?",
+                ]
+                kb = InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="✅ Confirmar y cerrar", callback_data=f"MARKETCONFIRM:{cat}")],
+                    [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")],
+                ])
+                try:
+                    if call.message:
+                        await call.message.edit_text("\n".join(lines), reply_markup=kb)
+                except Exception:
+                    pass
+                return await call.answer("Confirma para continuar")
             # Aplicar cambio de mercado
             if self.set_market_and_leverage:
                 try:
@@ -658,6 +687,81 @@ class TelegramNotifier:
             except Exception:
                 pass
             await call.answer("Mercado: Spot")
+
+        @self.dp.callback_query(F.data.startswith("MARKETCONFIRM:"))
+        async def handle_market_confirm(call: CallbackQuery):
+            # Confirmación para cerrar conexiones/posiciones y volver al menú
+            try:
+                cat = call.data.split(":", 1)[1]
+            except Exception:
+                return await call.answer("Formato inválido", show_alert=True)
+            if cat not in ("spot", "linear"):
+                return await call.answer("Mercado inválido", show_alert=True)
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            # Remover todas las suscripciones del chat
+            removed = list(self.subscriptions.pop(chat_id, set()))
+            # Detener streams
+            if self.on_unsubscribe:
+                for sym, tf in removed:
+                    with contextlib.suppress(Exception):
+                        await self.on_unsubscribe(sym, tf)
+            # Cerrar posiciones activas asociadas a los planes removidos
+            try:
+                if self.close_user_position and self.get_open_positions and removed:
+                    positions = []
+                    with contextlib.suppress(Exception):
+                        positions = self.get_open_positions(chat_id) or []
+                    removed_set = {(s.upper(), tf) for (s, tf) in removed}
+                    for p in list(positions):
+                        try:
+                            is_open = getattr(p, 'open', True)
+                            psym = getattr(p, 'symbol', None)
+                            pmeta = getattr(p, 'meta', {}) or {}
+                            ptf = pmeta.get('interval') if isinstance(pmeta, dict) else None
+                        except Exception:
+                            is_open = bool(p.get('open', True)) if isinstance(p, dict) else True
+                            psym = p.get('symbol') if isinstance(p, dict) else None
+                            pmeta = p.get('meta') if isinstance(p, dict) else {}
+                            ptf = pmeta.get('interval') if isinstance(pmeta, dict) else None
+                        if not is_open:
+                            continue
+                        key = (str(psym).upper(), str(ptf))
+                        if key not in removed_set:
+                            continue
+                        # Determinar precio actual por símbolo
+                        exit_price = None
+                        if hasattr(self, "_get_last_price") and callable(getattr(self, "_get_last_price")):
+                            with contextlib.suppress(Exception):
+                                exit_price = await getattr(self, "_get_last_price")(psym)
+                        if exit_price is None:
+                            continue
+                        with contextlib.suppress(Exception):
+                            await self.close_user_position(chat_id, key[0], key[1], float(exit_price), int(time.time()))
+            except Exception:
+                logging.exception("No se pudieron cerrar posiciones al confirmar cambio de mercado")
+            # Informar y devolver al menú/teclado de modo sin cambiar el mercado aún
+            try:
+                cur_mode = str(self.user_modes.get(chat_id, "BUY")).upper()
+            except Exception:
+                cur_mode = "BUY"
+            # Obtener mercado actual (aún no cambiado)
+            mkt = "spot"
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+                    mkt = str((s or {}).get("market", "spot"))
+            # Avisar resultado y renderizar teclado
+            try:
+                n = len(removed)
+                msg = (
+                    f"✅ Limpieza realizada. Se cancelaron {n} plan{'es' if n != 1 else ''}.\n"
+                    f"Ahora puedes cambiar a <b>{'FUTUROS' if cat == 'linear' else 'SPOT'}</b> sin problemas."
+                )
+                if call.message:
+                    await call.message.edit_text(msg, reply_markup=_build_mode_kb(cur_mode, mkt))
+            except Exception:
+                pass
+            return await call.answer("Listo")
 
         # ==============================
         # Trailing Stop: ver/ajustar tipo
@@ -1890,7 +1994,12 @@ class TelegramNotifier:
         @self.dp.message(F.text == "🧾 Planes")
         async def handle_list_subscriptions(msg: Message):
             chat_id = msg.chat.id
-            text, kb = _render_subs_view(chat_id)
+            mkt = "spot"
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+                    mkt = str((s or {}).get("market", "spot"))
+            text, kb = _render_subs_view(chat_id, mkt)
             await msg.answer(text, reply_markup=kb)
 
         # Navegación hacia atrás y cancelación de suscripciones
@@ -1967,7 +2076,12 @@ class TelegramNotifier:
                                                                    int(time.time()))
                 except Exception:
                     logging.exception("No se pudieron cerrar posiciones al cancelar plan %s %s", sym, tf)
-            text, kb = _render_subs_view(chat_id)
+            mkt = "spot"
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+                    mkt = str((s or {}).get("market", "spot"))
+            text, kb = _render_subs_view(chat_id, mkt)
             try:
                 if call.message:
                     await call.message.edit_text(text, reply_markup=kb)
@@ -2032,7 +2146,12 @@ class TelegramNotifier:
                             await self.close_user_position(chat_id, key[0], key[1], float(exit_price), int(time.time()))
             except Exception:
                 logging.exception("No se pudieron cerrar posiciones al cancelar todos los planes")
-            text, kb = _render_subs_view(chat_id)
+            mkt = "spot"
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+                    mkt = str((s or {}).get("market", "spot"))
+            text, kb = _render_subs_view(chat_id, mkt)
             try:
                 if call.message:
                     await call.message.edit_text(text, reply_markup=kb)
