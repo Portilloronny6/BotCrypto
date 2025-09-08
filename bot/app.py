@@ -1310,20 +1310,42 @@ class App:
                 # Gateo multi-timeframe y reentrada antes de ejecutar
                 if sig:
                     stype = str(sig.get('type', '')).upper()
-                    # Reentrada: bloquear si corresponde
+                    # Reentrada: bloquear si corresponde y anotar motivo
                     if self._is_reentry_blocked(sym, tf, stype):
-                        sig = None
-                    # Multi-timeframe: verificar dependencias
-                    if sig and not self._mtf_gate_ok(sym, tf, stype):
-                        # Si el superior está extendido, permitir solo si hay pullback a EMA55 en TF operativo
                         try:
                             cond_cur = getattr(strat, 'last_condition', {}) or {}
-                            ema55_cur = float(cond_cur.get('ema_slow') or 0.0)
-                            near = ema55_cur > 0 and (abs(float(c) - ema55_cur) / ema55_cur <= 0.005)
-                            if not near:
-                                sig = None
+                            reasons = list(cond_cur.get('waiting_reasons') or [])
+                            reasons.append("Reentrada: esperando pullback a EMA55 y continuación")
+                            cond_cur['waiting_reasons'] = reasons
+                            strat.last_condition = cond_cur
                         except Exception:
-                            sig = None
+                            pass
+                        sig = None
+                    # Multi-timeframe: verificar dependencias con razones
+                    if sig:
+                        ok_mtf, reasons = self._mtf_gate_check(sym, tf, stype)
+                        if not ok_mtf:
+                            # Si el superior está extendido, permitir solo si hay pullback a EMA55 en TF operativo
+                            try:
+                                cond_cur = getattr(strat, 'last_condition', {}) or {}
+                                ema55_cur = float(cond_cur.get('ema_slow') or 0.0)
+                                near = ema55_cur > 0 and (abs(float(c) - ema55_cur) / ema55_cur <= 0.005)
+                                if not near:
+                                    # anotar motivos + posible pullback local
+                                    reasons2 = list(reasons)
+                                    reasons2.append(f"Pullback en {tf}: esperar test a EMA55")
+                                    cond_cur['waiting_reasons'] = reasons2
+                                    strat.last_condition = cond_cur
+                                    sig = None
+                                else:
+                                    # si está cerca de EMA55 local, permitimos continuar; limpiar motivos previos
+                                    with contextlib.suppress(Exception):
+                                        cond_cur = getattr(strat, 'last_condition', {}) or {}
+                                        if 'waiting_reasons' in cond_cur:
+                                            cond_cur.pop('waiting_reasons', None)
+                                            strat.last_condition = cond_cur
+                            except Exception:
+                                sig = None
 
                 # 1) Ejecutar orden si hay señal
                 if sig and cfg.execute_orders and trader:
@@ -1413,11 +1435,50 @@ class App:
                 if price_h > 0 and ema55_h > 0:
                     ext = abs(price_h - ema55_h) / ema55_h
                     if ext >= 0.03:  # 3% extendido
-                        # Guardar flag para TF operativo (se verificará fuera con su condición actual)
                         return False
             except Exception:
                 pass
         return True
+
+    def _mtf_gate_check(self, sym: str, tf: str, sig_dir: str):
+        """Como _mtf_gate_ok pero devolviendo razones de bloqueo para el usuario.
+        Returns: (ok: bool, reasons: List[str])
+        """
+        reasons = []
+        deps = {
+            '1h': ['4h', '1d'],
+            '4h': ['1d'],
+            '1d': ['1w'],
+        }
+        need = deps.get(str(tf), [])
+        if not need:
+            return True, reasons
+        for htf in need:
+            strat = self.strategies.get((sym, htf))
+            if not strat:
+                reasons.append(f"Activar TF superior {htf}")
+                continue
+            cond = getattr(strat, 'last_condition', None)
+            if not cond:
+                reasons.append(f"Esperando datos en {htf} (warmup)")
+                continue
+            dir_reg = (cond or {}).get('regime_direction') or (getattr(strat, 'regime', {}) or {}).get('direction')
+            conf = float((cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
+            if sig_dir == 'BUY' and dir_reg == 'DOWN' and conf >= 0.3:
+                reasons.append(f"Alineación con {htf}: régimen {dir_reg} (conf={conf:.2f})")
+            if sig_dir == 'SELL' and dir_reg == 'UP' and conf >= 0.3:
+                reasons.append(f"Alineación con {htf}: régimen {dir_reg} (conf={conf:.2f})")
+            try:
+                price_h = float((cond or {}).get('price') or 0.0)
+                ema55_h = float((cond or {}).get('ema_slow') or 0.0)
+                if price_h > 0 and ema55_h > 0:
+                    ext = abs(price_h - ema55_h) / ema55_h
+                    if ext >= 0.03:
+                        reasons.append(f"Pullback por extensión en {htf}: |precio-EMA55| ≈ {ext*100:.1f}%")
+            except Exception:
+                pass
+        ok = len(reasons) == 0
+        return ok, reasons
 
     async def start_stream(self, sym: str, tf: str):
         """Arranca WS para (sym, tf) y asegura ticker/trade por símbolo bajo demanda."""
@@ -1530,6 +1591,26 @@ class App:
             except Exception:
                 pass
         return out
+
+    def get_last_condition(self, sym: str, tf: str) -> Dict[str, Any] | None:
+        """Devuelve la última condición de mercado calculada por la estrategia para (sym, tf).
+        Requiere que el stream para ese símbolo/TF esté activo.
+        """
+        try:
+            key = (str(sym).upper(), str(tf))
+            strat = self.strategies.get(key)
+            if strat is None:
+                return None
+            cond = getattr(strat, 'last_condition', None)
+            if isinstance(cond, dict):
+                # Asegurar interval presente
+                if cond.get('interval') is None:
+                    cond = dict(cond)
+                    cond['interval'] = str(tf)
+                return cond
+        except Exception:
+            pass
+        return None
 
     def get_ws_statuses(self) -> Dict[str, Any]:
         """Resumen del estado de los WebSockets (kline/ticker/trade/liquidations)."""

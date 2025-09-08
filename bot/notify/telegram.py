@@ -18,6 +18,7 @@ from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable
 import aiohttp
 
 from bot.utils.generate_trade_cards import generate_trade_card_with_icons
+from bot.config import symbol_to_display
 
 
 @dataclass
@@ -77,7 +78,7 @@ class TelegramNotifier:
     user_market_updates_enabled: Dict[int, bool] = field(default_factory=dict)
     # Símbolos y TF disponibles en el flujo de configuración (se sobreescriben desde App)
     allowed_symbols: List[str] = field(
-        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "ADAUSDT", "SOLUSDT", "XRPUSDT"])
+        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XAUTUSDT", "SOLUSDT", "XRPUSDT"])
     tf_choices: List[Tuple[str, str]] = field(
         default_factory=lambda: [("1m", "1m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"), ("1w", "1w"),
                                  ("1M", "1M")])
@@ -1614,6 +1615,278 @@ class TelegramNotifier:
                 with contextlib.suppress(Exception):
                     await msg.answer(f"No se pudo publicar F&G: {e}")
 
+        # Comando on-demand para obtener la condición de mercado actual
+        @self.dp.message(Command("cond"))
+        async def handle_cond_now(msg: Message):
+            try:
+                text = (msg.text or "").strip()
+                # Quitar "/cond" o "/cond@Bot" del inicio
+                args_part = text.split(maxsplit=1)[1] if " " in text else ""
+                tokens = [t for t in args_part.replace("\n", " ").split(" ") if t]
+                if len(tokens) < 2:
+                    # Nuevo comportamiento: listar condiciones para planes activos del usuario
+                    chat_id = msg.chat.id
+                    subs = self.subscriptions.get(chat_id, set())
+                    if not subs:
+                        return await msg.answer("No tienes planes activas. Usa 🎯 Operar para agregarlas.")
+                    try:
+                        await msg.answer(f"📊 Condiciones actuales de tus planes ({len(subs)}):")
+                    except Exception:
+                        pass
+                    # Iterar por cada suscripción activa y enviar su condición
+                    for sym, tf in sorted(list(subs), key=lambda x: (x[0], x[1])):
+                        try:
+                            # 1) Intentar condición viva desde la estrategia (si el stream está activo)
+                            cond = None
+                            getter = getattr(self, 'get_last_condition', None)
+                            try:
+                                if callable(getter):
+                                    cond = getter(sym, tf)
+                            except Exception:
+                                cond = None
+                            if isinstance(cond, dict):
+                                try:
+                                    await msg.answer(self.fmt_market_condition(cond))
+                                except Exception:
+                                    await msg.answer(f"{sym} {tf}: No se pudo formatear la condición actual.")
+                                await asyncio.sleep(0.2)
+                                continue
+
+                            # 2) Fallback: usar snapshot de indicadores si existe
+                            snap = None
+                            if getattr(self, 'get_indicators', None):
+                                try:
+                                    snap = self.get_indicators() or None
+                                except Exception:
+                                    snap = None
+                            data = (snap or {}).get(sym, {}).get(tf, {}) if isinstance(snap, dict) else {}
+                            price = data.get('price')
+                            ema_f = data.get('ema_fast')
+                            ema_s = data.get('ema_slow')
+                            adx_v = data.get('adx')
+                            lb_v = data.get('lazybear')
+                            # Intentar obtener precio fresco si falta
+                            if price is None and hasattr(self, '_get_last_price') and callable(getattr(self, '_get_last_price')):
+                                with contextlib.suppress(Exception):
+                                    price = await getattr(self, '_get_last_price')(sym)
+
+                            if price is None and (ema_f is None or ema_s is None) and adx_v is None and lb_v is None:
+                                await msg.answer(
+                                    f"{sym} {tf}: Aún no hay datos para ese símbolo/TF. Suscríbete a un plan para activar el stream y vuelve a intentar en unos segundos.")
+                                await asyncio.sleep(0.2)
+                                continue
+
+                            # Construir condición simplificada
+                            section = "ENTRE"
+                            if price is not None and (ema_f is not None) and (ema_s is not None):
+                                try:
+                                    if float(price) > float(ema_f) and float(price) > float(ema_s):
+                                        section = "ARRIBA"
+                                    elif float(price) < float(ema_f) and float(price) < float(ema_s):
+                                        section = "DEBAJO"
+                                    else:
+                                        section = "ENTRE"
+                                except Exception:
+                                    section = "ENTRE"
+
+                            # Color LazyBear simplificado por signo
+                            lb_color = "Neutro"
+                            try:
+                                if lb_v is not None:
+                                    lb_f = float(lb_v)
+                                    if lb_f > 0:
+                                        lb_color = "Verde claro"
+                                    elif lb_f < 0:
+                                        lb_color = "Rojo claro"
+                            except Exception:
+                                lb_color = "Neutro"
+
+                            # Tendencia ADX no determinable sin histórico -> neutra
+                            adx_trend = "≈"
+
+                            # Diagnóstico base según sección + signo LB
+                            desc = "Rango"
+                            try:
+                                if section == "ARRIBA":
+                                    if lb_color.startswith("Verde"):
+                                        desc = "Acumulación alcista → posible continuación"
+                                    elif lb_color.startswith("Rojo"):
+                                        desc = "Pullback en tramo alcista"
+                                    else:
+                                        desc = "Alcista sobre EMAs"
+                                elif section == "DEBAJO":
+                                    if lb_color.startswith("Rojo"):
+                                        desc = "Distribución bajista → posible continuación"
+                                    elif lb_color.startswith("Verde"):
+                                        desc = "Rebote en tendencia bajista"
+                                    else:
+                                        desc = "Bajista bajo EMAs"
+                                else:
+                                    if lb_color.startswith("Verde"):
+                                        desc = "Rango con sesgo alcista → rebotes frecuentes"
+                                    elif lb_color.startswith("Rojo"):
+                                        desc = "Rango con sesgo bajista → rebotes frecuentes"
+                                    else:
+                                        desc = "Rango"
+                            except Exception:
+                                desc = "Rango"
+
+                            cond2 = {
+                                "symbol": sym,
+                                "interval": tf,
+                                "price": price,
+                                "ema_fast": ema_f,
+                                "ema_slow": ema_s,
+                                "adx": adx_v,
+                                "lazybear": lb_v,
+                                "closed_at": int(time.time()),
+                                "section": section,
+                                "lb_color": lb_color,
+                                "adx_trend": adx_trend,
+                                "description": desc,
+                            }
+                            try:
+                                await msg.answer(self.fmt_market_condition(cond2))
+                            except Exception:
+                                await msg.answer(f"{sym} {tf}: No se pudo generar la condición en este momento.")
+                            await asyncio.sleep(0.2)
+                        except Exception as _e:
+                            with contextlib.suppress(Exception):
+                                await msg.answer(f"{sym} {tf}: Error obteniendo condición: {_e}")
+                            await asyncio.sleep(0.2)
+                    return
+
+                sym_in, tf_in = tokens[0], tokens[1]
+                sym = str(sym_in).upper()
+                # Validar símbolo
+                if getattr(self, 'allowed_symbols', None):
+                    if sym not in self.allowed_symbols:
+                        return await msg.answer(f"Símbolo no permitido: {sym}. Elige uno de: {', '.join(self.allowed_symbols)}")
+                # Normalizar y validar TF
+                tf = str(tf_in).lower()
+                try:
+                    tf_allowed = [b for (a, b) in (self.tf_choices or [])]
+                except Exception:
+                    tf_allowed = []
+                if tf_allowed and tf not in tf_allowed:
+                    return await msg.answer(f"TF no permitido: {tf}. Elige uno de: {', '.join(tf_allowed)}")
+
+                # 1) Intentar condición viva desde la estrategia (si el stream está activo)
+                cond = None
+                getter = getattr(self, 'get_last_condition', None)
+                try:
+                    if callable(getter):
+                        cond = getter(sym, tf)
+                except Exception:
+                    cond = None
+                if isinstance(cond, dict):
+                    try:
+                        await msg.answer(self.fmt_market_condition(cond))
+                    except Exception:
+                        await msg.answer("No se pudo formatear la condición actual.")
+                    return
+
+                # 2) Fallback: usar snapshot de indicadores si existe
+                snap = None
+                if getattr(self, 'get_indicators', None):
+                    try:
+                        snap = self.get_indicators() or None
+                    except Exception:
+                        snap = None
+                data = (snap or {}).get(sym, {}).get(tf, {}) if isinstance(snap, dict) else {}
+                price = data.get('price')
+                ema_f = data.get('ema_fast')
+                ema_s = data.get('ema_slow')
+                adx_v = data.get('adx')
+                lb_v = data.get('lazybear')
+                # Intentar obtener precio fresco si falta
+                if price is None and hasattr(self, '_get_last_price') and callable(getattr(self, '_get_last_price')):
+                    with contextlib.suppress(Exception):
+                        price = await getattr(self, '_get_last_price')(sym)
+
+                if price is None and (ema_f is None or ema_s is None) and adx_v is None and lb_v is None:
+                    # No hay datos de ese par/TF
+                    return await msg.answer(
+                        "Aún no hay datos para ese símbolo/TF. Suscríbete a un plan para activar el stream y vuelve a intentar en unos segundos.")
+
+                # Construir condición simplificada
+                # Sección basada en precio vs EMAs si ambos están disponibles
+                section = "ENTRE"
+                if price is not None and (ema_f is not None) and (ema_s is not None):
+                    try:
+                        if float(price) > float(ema_f) and float(price) > float(ema_s):
+                            section = "ARRIBA"
+                        elif float(price) < float(ema_f) and float(price) < float(ema_s):
+                            section = "DEBAJO"
+                        else:
+                            section = "ENTRE"
+                    except Exception:
+                        section = "ENTRE"
+
+                # Color LazyBear simplificado por signo
+                lb_color = "Neutro"
+                try:
+                    if lb_v is not None:
+                        lb_f = float(lb_v)
+                        if lb_f > 0:
+                            lb_color = "Verde claro"
+                        elif lb_f < 0:
+                            lb_color = "Rojo claro"
+                except Exception:
+                    lb_color = "Neutro"
+
+                # Tendencia ADX no determinable sin histórico -> neutra
+                adx_trend = "≈"
+
+                # Diagnóstico base según sección + signo LB
+                desc = "Rango"
+                try:
+                    if section == "ARRIBA":
+                        if lb_color.startswith("Verde"):
+                            desc = "Acumulación alcista → posible continuación"
+                        elif lb_color.startswith("Rojo"):
+                            desc = "Pullback en tramo alcista"
+                        else:
+                            desc = "Alcista sobre EMAs"
+                    elif section == "DEBAJO":
+                        if lb_color.startswith("Rojo"):
+                            desc = "Distribución bajista → posible continuación"
+                        elif lb_color.startswith("Verde"):
+                            desc = "Rebote en tendencia bajista"
+                        else:
+                            desc = "Bajista bajo EMAs"
+                    else:
+                        if lb_color.startswith("Verde"):
+                            desc = "Rango con sesgo alcista → rebotes frecuentes"
+                        elif lb_color.startswith("Rojo"):
+                            desc = "Rango con sesgo bajista → rebotes frecuentes"
+                        else:
+                            desc = "Rango"
+                except Exception:
+                    desc = "Rango"
+
+                cond2 = {
+                    "symbol": sym,
+                    "interval": tf,
+                    "price": price,
+                    "ema_fast": ema_f,
+                    "ema_slow": ema_s,
+                    "adx": adx_v,
+                    "lazybear": lb_v,
+                    "closed_at": int(time.time()),
+                    "section": section,
+                    "lb_color": lb_color,
+                    "adx_trend": adx_trend,
+                    "description": desc,
+                }
+                try:
+                    await msg.answer(self.fmt_market_condition(cond2))
+                except Exception:
+                    await msg.answer("No se pudo generar la condición en este momento.")
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    await msg.answer(f"Error: {e}")
+
         @self.dp.message(F.text == "🧾 Planes")
         async def handle_list_subscriptions(msg: Message):
             chat_id = msg.chat.id
@@ -1830,14 +2103,14 @@ class TelegramNotifier:
         # UI de Alertas (mínimo viable)
         # ==============================
         syms_alerts = [s for s in self.allowed_symbols if
-                       s in {"BTCUSDT", "ETHUSDT", "BNBUSDT", "ADAUSDT", "SOLUSDT", "XRPUSDT"}]
+                       s in {"BTCUSDT", "ETHUSDT", "BNBUSDT", "XAUTUSDT", "SOLUSDT", "XRPUSDT"}]
         _pending_alert: Dict[int, Dict[str, str]] = {}
 
         def _build_alerts_symbols_kb() -> InlineKeyboardMarkup:
             rows: List[List[InlineKeyboardButton]] = []
             row: List[InlineKeyboardButton] = []
             for i, s in enumerate(syms_alerts, start=1):
-                row.append(InlineKeyboardButton(text=s, callback_data=f"ALP_PICK:{s}"))
+                row.append(InlineKeyboardButton(text=symbol_to_display(s), callback_data=f"ALP_PICK:{s}"))
                 if i % 2 == 0:
                     rows.append(row)
                     row = []
@@ -1881,7 +2154,7 @@ class TelegramNotifier:
             ])
             try:
                 if call.message:
-                    await call.message.edit_text(f"Símbolo: <b>{sym}</b>\nSelecciona el tipo de alerta:",
+                    await call.message.edit_text(f"Símbolo: <b>{symbol_to_display(sym)}</b>\nSelecciona el tipo de alerta:",
                                                  reply_markup=kb)
             except Exception:
                 pass
@@ -1915,7 +2188,7 @@ class TelegramNotifier:
             # Mostramos los mismos símbolos soportados en alertas simples
             for i, s in enumerate(syms_alerts, start=1):
                 # Sin estado aquí; se actualizará en el handler con el set real
-                row.append(InlineKeyboardButton(text=s, callback_data=f"LQ_TOGGLE:{s}"))
+                row.append(InlineKeyboardButton(text=symbol_to_display(s), callback_data=f"LQ_TOGGLE:{s}"))
                 if i % 2 == 0:
                     rows.append(row)
                     row = []
@@ -1945,8 +2218,9 @@ class TelegramNotifier:
             row: List[InlineKeyboardButton] = []
             for i, s in enumerate(syms_alerts, start=1):
                 mark = "✅" if s.upper() in subs_set else ""  # pequeño indicador
+                label = symbol_to_display(s) + (" " + mark if mark else "")
                 row.append(
-                    InlineKeyboardButton(text=(s + (" " + mark if mark else "")), callback_data=f"LQ_TOGGLE:{s}"))
+                    InlineKeyboardButton(text=label, callback_data=f"LQ_TOGGLE:{s}"))
                 if i % 2 == 0:
                     rows.append(row)
                     row = []
@@ -2146,7 +2420,7 @@ class TelegramNotifier:
         async def _alerts_add_pct_cmd(msg: Message):
             if not syms_alerts:
                 return await msg.answer("No hay símbolos soportados para alertas.")
-            buttons = [InlineKeyboardButton(text=s, callback_data=f"ALP_SYM:{s}:pct") for s in syms_alerts]
+            buttons = [InlineKeyboardButton(text=symbol_to_display(s), callback_data=f"ALP_SYM:{s}:pct") for s in syms_alerts]
             kb = InlineKeyboardMarkup(inline_keyboard=[buttons[i:i + 3] for i in range(0, len(buttons), 3)])
             await msg.answer("Elige símbolo para alerta por %:", reply_markup=kb)
 
@@ -3476,8 +3750,9 @@ class TelegramNotifier:
         sym = sig.get('symbol')
         tf = sig.get('interval')
         price = sig.get('price')
+        disp = symbol_to_display(sym)
         head = (
-            f"📣 {'BUY — ' if signal == 'BUY' else 'SELL — '}{sym} {'🟢' if signal == 'BUY' else '🔴'}\n"
+            f"📣 {'BUY — ' if signal == 'BUY' else 'SELL — '}{disp} {'🟢' if signal == 'BUY' else '🔴'}\n"
             f"⏱ TF: {tf}\n"
             f"💵 Precio: {price}"
         )
@@ -3567,7 +3842,16 @@ class TelegramNotifier:
             f"• EMAs: {cond.get('ema_slow')}\n"
             f"• Diagnóstico: {desc}"
         )
-        return base + f"\n\n{MARKET_CONDITION_DISCLAIMER_HTML}"
+        # Bloque opcional de espera (razones)
+        waiting = cond.get('waiting_reasons') or []
+        waiting_block = ''
+        try:
+            if isinstance(waiting, (list, tuple)) and waiting:
+                items = "\n".join(f"• {html.escape(str(r))}" for r in waiting)
+                waiting_block = f"\n\n⏳ <b>Esperando</b>\n{items}"
+        except Exception:
+            waiting_block = ''
+        return base + waiting_block + f"\n\n{MARKET_CONDITION_DISCLAIMER_HTML}"
 
     @staticmethod
     def fmt_liquidation(ev: Dict[str, Any]) -> str:

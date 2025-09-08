@@ -40,7 +40,7 @@ class AlertManager:
     ):
         # Limitar a los símbolos soportados explícitamente
         base_allowed = set(s.upper() for s in (allowed_symbols or []))
-        supported = {"BTCUSDT", "ETHUSDT", "BNBUSDT", "ADAUSDT", "SOLUSDT", "XRPUSDT"}
+        supported = {"BTCUSDT", "ETHUSDT", "BNBUSDT", "XAUTUSDT", "SOLUSDT", "XRPUSDT"}
         self.allowed = base_allowed & supported if base_allowed else supported
 
         self._send_to_chat = send_to_chat
