@@ -3307,7 +3307,10 @@ class TelegramNotifier:
             dur_text = None
             try:
                 ent_t = (meta or {}).get('entry_at')
-                ext_t = (meta or {}).get('exit_at')
+                ext_t = (meta or {}).get('exit_at') or ev.get('closed_at')
+                # Fallback a ahora si no hay salida (p. ej., TP parcial)
+                if ent_t and not ext_t:
+                    ext_t = int(time.time())
                 if ent_t and ext_t:
                     et = int(ent_t)
                     xt = int(ext_t)
@@ -3333,6 +3336,29 @@ class TelegramNotifier:
             ts = int(time.time())
             safe_sym = str(sym).replace("/", "_").replace(":", "_")
             outfile = os.path.join(out_dir, f"trade_card_{safe_sym}_{ts}.png")
+            # Definir mensaje del card con motivo si aplica
+            try:
+                reason_key = str((ev.get('reason') or '')).upper()
+                reason_h = {
+                    'TRAIL_STOP': 'Trailing stop',
+                    'OPPOSITE_CONDITION': 'Condición contraria',
+                    'CLOSE_CONDITION': 'Condición de cierre',
+                }.get(reason_key)
+                if not reason_h:
+                    side_ev = str(ev.get('side') or '').lower()
+                    if side_ev == 'long':
+                        if bool(ev.get('cond_short')):
+                            reason_h = 'Condición contraria'
+                        elif bool(ev.get('close_long')):
+                            reason_h = 'Condición de cierre'
+                    elif side_ev == 'short':
+                        if bool(ev.get('cond_long')):
+                            reason_h = 'Condición contraria'
+                        elif bool(ev.get('close_short')):
+                            reason_h = 'Condición de cierre'
+                card_msg = f"Cierre: {reason_h}" if reason_h else "Trade 100% automatizado."
+            except Exception:
+                card_msg = "Trade 100% automatizado."
             # Generar
             path = generate_trade_card_with_icons(
                 symbol=str(sym),
@@ -3342,7 +3368,7 @@ class TelegramNotifier:
                 entry_price=float(entry) if entry is not None else 0.0,
                 current_price=float(exitp) if exitp is not None else 0.0,
                 timeframe=str(tf),
-                bot_msg="Trade 100% automatizado.",
+                bot_msg=card_msg,
                 outfile=outfile,
                 duration_text=dur_text,
             )
@@ -3697,6 +3723,9 @@ class TelegramNotifier:
                 try:
                     ent_t = (meta or {}).get('entry_at')
                     ext_t = (meta or {}).get('exit_at') or ev.get('closed_at')
+                    # Fallback a ahora si no hay salida (p. ej., TP parcial)
+                    if ent_t and not ext_t:
+                        ext_t = int(time.time())
                     if ent_t and ext_t:
                         et = int(ent_t)
                         xt = int(ext_t)
@@ -3720,6 +3749,29 @@ class TelegramNotifier:
                 ts = int(time.time())
                 safe_sym = str(sym2).replace("/", "_").replace(":", "_")
                 card_path = os.path.join(out_dir, f"trade_card_{safe_sym}_{ts}.png")
+                # Definir mensaje del card con motivo si aplica
+                try:
+                    reason_key = str((ev.get('reason') or '')).upper()
+                    reason_h = {
+                        'TRAIL_STOP': 'Trailing stop',
+                        'OPPOSITE_CONDITION': 'Condición contraria',
+                        'CLOSE_CONDITION': 'Condición de cierre',
+                    }.get(reason_key)
+                    if not reason_h:
+                        side_ev = str(ev.get('side') or '').lower()
+                        if side_ev == 'long':
+                            if bool(ev.get('cond_short')):
+                                reason_h = 'Condición contraria'
+                            elif bool(ev.get('close_long')):
+                                reason_h = 'Condición de cierre'
+                        elif side_ev == 'short':
+                            if bool(ev.get('cond_long')):
+                                reason_h = 'Condición contraria'
+                            elif bool(ev.get('close_short')):
+                                reason_h = 'Condición de cierre'
+                    card_msg = f"Cierre: {reason_h}" if reason_h else "Trade 100% automatizado."
+                except Exception:
+                    card_msg = "Trade 100% automatizado."
                 card_path = generate_trade_card_with_icons(
                     symbol=str(sym2),
                     side=side_disp or "",
@@ -3728,7 +3780,7 @@ class TelegramNotifier:
                     entry_price=float(entry_price) if entry_price is not None else 0.0,
                     current_price=float((ev.get('exit') if ev.get('exit') is not None else (ev.get('price') if ev.get('price') is not None else 0.0))),
                     timeframe=str(tf2),
-                    bot_msg="Trade 100% automatizado.",
+                    bot_msg=card_msg,
                     outfile=card_path,
                     duration_text=dur_text,
                 )
@@ -5152,6 +5204,31 @@ class TelegramNotifier:
         lines = [
             f"{icon} CLOSE — {ev.get('symbol')} ({side_disp})"
         ]
+        # Motivo de cierre (si está disponible), antes del TF
+        try:
+            reason_key = str((ev.get('reason') or '')).upper()
+            reason_h = {
+                'TRAIL_STOP': 'Trailing stop',
+                'OPPOSITE_CONDITION': 'Condición contraria',
+                'CLOSE_CONDITION': 'Condición de cierre',
+            }.get(reason_key)
+            # Fallback: inferir si no viene
+            if not reason_h:
+                side_ev = str(ev.get('side') or '').lower()
+                if side_ev == 'long':
+                    if bool(ev.get('cond_short')):
+                        reason_h = 'Condición contraria'
+                    elif bool(ev.get('close_long')):
+                        reason_h = 'Condición de cierre'
+                elif side_ev == 'short':
+                    if bool(ev.get('cond_long')):
+                        reason_h = 'Condición contraria'
+                    elif bool(ev.get('close_short')):
+                        reason_h = 'Condición de cierre'
+            if reason_h:
+                lines.append(f"🔖 Motivo: {reason_h}")
+        except Exception:
+            pass
         if interval:
             lines.append(f"⏱ TF: {interval}")
         # Cuerpo principal

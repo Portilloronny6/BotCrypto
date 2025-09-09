@@ -341,6 +341,11 @@ class App:
                         interval = str(((ev.get('meta') or {}).get('interval')) or 'ALL')
                         close_ev = pmu.close(symbol.upper(), interval, exit_price=float(last), closed_at=int(time.time()))
                         if close_ev:
+                            # Marcar motivo de cierre por trailing stop
+                            try:
+                                close_ev['reason'] = 'TRAIL_STOP'
+                            except Exception:
+                                pass
                             # Adjuntar orden ejecutada si hay
                             if ev.get('order'):
                                 close_ev['order'] = ev['order']
@@ -1308,6 +1313,23 @@ class App:
                                     close_ev["order"] = self._build_order_msg(od)
                             except Exception:
                                 logging.exception("Error ejecutando cierre real para %s %s", sym, tf)
+
+                        # Determinar motivo de cierre si no viene marcado (opuesto vs condición de cierre)
+                        try:
+                            if not close_ev.get('reason'):
+                                side_ev = str(close_ev.get('side') or '').lower()
+                                if side_ev == 'long':
+                                    if bool(close_ev.get('cond_short')):
+                                        close_ev['reason'] = 'OPPOSITE_CONDITION'
+                                    elif bool(close_ev.get('close_long')):
+                                        close_ev['reason'] = 'CLOSE_CONDITION'
+                                elif side_ev == 'short':
+                                    if bool(close_ev.get('cond_long')):
+                                        close_ev['reason'] = 'OPPOSITE_CONDITION'
+                                    elif bool(close_ev.get('close_short')):
+                                        close_ev['reason'] = 'CLOSE_CONDITION'
+                        except Exception:
+                            pass
 
                         msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
                         # Thread por operación (usar entry_at si está disponible)

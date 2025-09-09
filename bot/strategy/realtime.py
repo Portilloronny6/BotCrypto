@@ -442,7 +442,6 @@ class StrategyRT:
 
     def update_only(self, ohlc: dict) -> None:
         """Actualiza todos los indicadores sin evaluar condiciones de señal."""
-        o = float(ohlc["open"])
         h = float(ohlc["high"])
         l = float(ohlc["low"])
         c = float(ohlc["close"])
