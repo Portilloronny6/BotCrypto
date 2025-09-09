@@ -131,20 +131,42 @@ class PositionManager:
                 elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
                     # Chandelier largo: highest_since_entry - k*ATR_entry
                     trail_stop = peak - float(chand_k) * float(atr_entry)
-                # Disparo del trailing
-                if trail_stop is not None and last <= trail_stop:
-                    ev = {
-                        "symbol": p.symbol,
-                        "type": "TRAIL_STOP",
-                        "side": side,
-                        "price": float(last),
-                        "qty": float(qty_remain),
-                        "qty_remain": 0.0,
-                        "market": market,
-                        "meta": meta,
-                    }
-                    qty_remain = 0.0
-                    events.append(ev)
+                # Evaluar disparo del trailing STOP o actualización del nivel
+                if trail_stop is not None:
+                    # STOP (tiene prioridad)
+                    if last <= trail_stop:
+                        ev = {
+                            "symbol": p.symbol,
+                            "type": "TRAIL_STOP",
+                            "side": side,
+                            "price": float(last),
+                            "qty": float(qty_remain),
+                            "qty_remain": 0.0,
+                            "market": market,
+                            "meta": meta,
+                        }
+                        qty_remain = 0.0
+                        events.append(ev)
+                    else:
+                        # UPDATE: emitir cuando el nivel sube respecto al previo
+                        prev_trail = None
+                        try:
+                            prev_trail = float((meta or {}).get("trail_stop"))
+                        except Exception:
+                            prev_trail = None
+                        eps = 1e-9
+                        if prev_trail is not None and (trail_stop - prev_trail) > eps:
+                            evu = {
+                                "symbol": p.symbol,
+                                "type": "TRAIL_UPDATE",
+                                "side": side,
+                                "price": float(last),
+                                "trail": float(trail_stop),
+                                "prev_trail": float(prev_trail),
+                                "market": market,
+                                "meta": meta,
+                            }
+                            events.append(evu)
             else:  # short
                 if last < trough:
                     trough = last
@@ -154,19 +176,39 @@ class PositionManager:
                 elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
                     # Chandelier corto: lowest_since_entry + k*ATR_entry
                     trail_stop = trough + float(chand_k) * float(atr_entry)
-                if trail_stop is not None and last >= trail_stop:
-                    ev = {
-                        "symbol": p.symbol,
-                        "type": "TRAIL_STOP",
-                        "side": side,
-                        "price": float(last),
-                        "qty": float(qty_remain),
-                        "qty_remain": 0.0,
-                        "market": market,
-                        "meta": meta,
-                    }
-                    qty_remain = 0.0
-                    events.append(ev)
+                if trail_stop is not None:
+                    if last >= trail_stop:
+                        ev = {
+                            "symbol": p.symbol,
+                            "type": "TRAIL_STOP",
+                            "side": side,
+                            "price": float(last),
+                            "qty": float(qty_remain),
+                            "qty_remain": 0.0,
+                            "market": market,
+                            "meta": meta,
+                        }
+                        qty_remain = 0.0
+                        events.append(ev)
+                    else:
+                        prev_trail = None
+                        try:
+                            prev_trail = float((meta or {}).get("trail_stop"))
+                        except Exception:
+                            prev_trail = None
+                        eps = 1e-9
+                        if prev_trail is not None and (prev_trail - trail_stop) > eps:
+                            evu = {
+                                "symbol": p.symbol,
+                                "type": "TRAIL_UPDATE",
+                                "side": side,
+                                "price": float(last),
+                                "trail": float(trail_stop),
+                                "prev_trail": float(prev_trail),
+                                "market": market,
+                                "meta": meta,
+                            }
+                            events.append(evu)
 
             # Persistir estado en meta
             meta = dict(meta)
@@ -174,6 +216,8 @@ class PositionManager:
             meta["tp2_done"] = tp2_done
             meta["peak"] = peak
             meta["trough"] = trough
+            if trail_stop is not None:
+                meta["trail_stop"] = float(trail_stop)
             if qty_init > 0:
                 meta["qty_init"] = qty_init
                 meta["qty_remain"] = qty_remain

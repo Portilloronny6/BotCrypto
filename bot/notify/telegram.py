@@ -3529,6 +3529,18 @@ class TelegramNotifier:
             except Exception:
                 tp1_price = tp2_price = trail_price = None
 
+            # Si es un update de trailing, usar el nivel dinámico del evento y etiqueta especial
+            trail_label = None
+            try:
+                t_ev2 = str((ev or {}).get('type') or '').upper()
+                if t_ev2 == 'TRAIL_UPDATE':
+                    trv = ev.get('trail')
+                    if trv is not None:
+                        trail_price = float(trv)
+                        trail_label = 'Nuevo trailing!'
+            except Exception:
+                pass
+
             path = generate_candle_chart(
                 symbol=str(sym),
                 interval=str(tf),
@@ -3541,6 +3553,7 @@ class TelegramNotifier:
                 tp1=tp1_price,
                 tp2=tp2_price,
                 trail=trail_price,
+                trail_label=trail_label,
             )
             if thread_key:
                 await self.send_photo_to_chat_thread(chat_id, thread_key, path, caption=caption)
@@ -4720,6 +4733,28 @@ class TelegramNotifier:
             ]
             if qty is not None:
                 lines.append(f"• Cantidad: <b>{qty}</b>")
+            if market:
+                lines.append(f"• Mercado: <b>{market.upper()}</b>")
+            return "\n".join(lines)
+        if t == 'TRAIL_UPDATE':
+            market = ev.get('market')
+            trail = ev.get('trail')
+            prev_trail = ev.get('prev_trail')
+            lines = [
+                f"🔄 ¡Nuevo trailing! — <b>{sym}</b> ({side})",
+            ]
+            if trail is not None:
+                try:
+                    lines.append(f"• Trailing actualizado: <b>{_fmt_num(float(trail))}</b>")
+                except Exception:
+                    lines.append(f"• Trailing actualizado: <b>{trail}</b>")
+            if prev_trail is not None:
+                try:
+                    lines.append(f"• Anterior: <b>{_fmt_num(float(prev_trail))}</b>")
+                except Exception:
+                    lines.append(f"• Anterior: <b>{prev_trail}</b>")
+            if price is not None:
+                lines.append(f"• Precio actual: <b>{price}</b>")
             if market:
                 lines.append(f"• Mercado: <b>{market.upper()}</b>")
             return "\n".join(lines)

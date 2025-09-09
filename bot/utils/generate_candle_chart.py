@@ -124,6 +124,7 @@ def generate_candle_chart(
     tp1: Optional[float] = None,
     tp2: Optional[float] = None,
     trail: Optional[float] = None,
+    trail_label: Optional[str] = None,
 ) -> str:
     """Genera un PNG con velas+EMA(10/55) y paneles de LazyBear y ADX.
 
@@ -215,11 +216,15 @@ def generate_candle_chart(
         ax1.axhline(y, color="#00BCD4", linestyle=":", linewidth=1.2, alpha=0.45, zorder=1)
         ax1.text(n - 0.5, y, f"TP2 {_fmt_num(y)}", color="#80DEEA", fontsize=8, ha="right", va="bottom", alpha=0.9,
                  bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#00838F", alpha=0.35))
+    trail_line_handle = None
+    trail_legend_label = None
     if trail is not None and not math.isnan(float(trail)):
         y = float(trail)
-        ax1.axhline(y, color="#FF7043", linestyle=(0, (2, 2)), linewidth=1.2, alpha=0.45, zorder=1)
-        ax1.text(n - 0.5, y, f"TSL {_fmt_num(y)}", color="#FFAB91", fontsize=8, ha="right", va="top", alpha=0.9,
+        trail_line_handle = ax1.axhline(y, color="#FF7043", linestyle=(0, (2, 2)), linewidth=1.2, alpha=0.45, zorder=1)
+        right_label = f"{trail_label} {_fmt_num(y)}" if (trail_label is not None and len(str(trail_label)) > 0) else f"TSL {_fmt_num(y)}"
+        ax1.text(n - 0.5, y, right_label, color="#FFAB91", fontsize=8, ha="right", va="top", alpha=0.9,
                  bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#E64A19", alpha=0.35))
+        trail_legend_label = f"{trail_label} @ {_fmt_num(y)}" if (trail_label is not None and len(str(trail_label)) > 0) else f"TSL @ {_fmt_num(y)}"
 
     # 5) Anotaciones de entrada/salida en panel 1
     side_disp = None
@@ -259,6 +264,9 @@ def generate_candle_chart(
     # Construir leyenda con EMA y (opcional) Entrada/Salida
     handles = [ema10_line, ema55_line]
     labels = ["EMA10", "EMA55"]
+    if trail_line_handle is not None and trail_legend_label:
+        handles.append(Line2D([0], [0], color="#FF7043", linestyle=(0, (2, 2))))
+        labels.append(trail_legend_label)
     if entry_label:
         handles.append(Line2D([0], [0], color="#00E676", marker="o", linestyle="None"))
         entry_label_full = f"{entry_label} @ {_fmt_num(ent_p)}" if ent_p is not None else entry_label
