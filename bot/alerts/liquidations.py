@@ -1,6 +1,7 @@
 import asyncio
 from typing import Dict, Set, Callable, Awaitable, Optional, List, Any
 
+from bot.utils.helpers import _fmt_num
 from bot.ws.pybit_mux import get_mux
 
 SendToChat = Callable[[int, str], Awaitable[None]]
@@ -132,14 +133,7 @@ class LiquidationManager:
         sym = ev.get("s")
 
         side_h = "LONG" if side == "BUY" else ("SHORT" if side == "SELL" else side)
-        def _fmt_num(x):
-            try:
-                xf = float(x)
-                if xf >= 1:
-                    return f"{xf:,.2f}"
-                return (f"{xf:.6f}").rstrip("0").rstrip(".")
-            except Exception:
-                return str(x)
+
         lines = [
             f"💥 <b>Liquidación</b> — <b>{sym}</b>",
             f"• Lado: <b>{side_h}</b>",

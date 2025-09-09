@@ -4,9 +4,13 @@ import time
 from typing import List, Dict, Optional, Tuple
 
 import matplotlib
+
+from bot.utils.helpers import _fmt_num
+
 matplotlib.use("Agg")  # backend sin display
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
+from matplotlib.lines import Line2D
 
 from bot.rest.bybit_rest import fetch_ohlcv
 from bot.indicators.ema import EMAState
@@ -80,15 +84,18 @@ def _draw_candles(ax, t, o, h, l, c):
 
 
 def _annotate_trade(ax, x_idx: Optional[int], price: Optional[float], label: str,
-                    color: str = "#ffffff", xytext: tuple[int, int] = (5, 8)):
+                    color: str = "#ffffff", xytext: tuple[int, int] = (5, 8), show_label: bool = True):
     if x_idx is None or price is None or math.isnan(price):
         return
+    # Punto indicativo en el gráfico
     ax.scatter([x_idx], [price], color=color, s=30, zorder=6, edgecolor="none")
-    ax.annotate(
-        label, (x_idx, price), xytext=xytext, textcoords="offset points",
-        color=color, fontsize=9,
-        bbox=dict(boxstyle="round,pad=0.25", fc="#1f2a33", ec=color, lw=0.6)
-    )
+    # Etiqueta opcional (por defecto True); podremos desactivarla para evitar que tape precios
+    if show_label:
+        ax.annotate(
+            label, (x_idx, price), xytext=xytext, textcoords="offset points",
+            color=color, fontsize=9,
+            bbox=dict(boxstyle="round,pad=0.25", fc="#1f2a33", ec=color, lw=0.6)
+        )
 
 
 def _find_index_by_ts(t_series: list, ts_ms: int) -> Optional[int]:
@@ -154,14 +161,9 @@ def generate_candle_chart(
     # Panel 1: velas + EMA
     ax1 = plt.subplot(gs[0])
     _draw_candles(ax1, t, o, h, l, c)
-    ax1.plot(range(len(c)), ema10_s, color=Color["ema10"], linewidth=1.3, label="EMA10")
-    ax1.plot(range(len(c)), ema55_s, color=Color["ema55"], linewidth=1.3, label="EMA55")
-    leg = ax1.legend(loc="upper left", fontsize=8, facecolor="#15202b", edgecolor="#2b3a48", framealpha=0.9, labelcolor="#ffffff")
-    try:
-        for txt in leg.get_texts():
-            txt.set_color("#ffffff")
-    except Exception:
-        pass
+    ema10_line, = ax1.plot(range(len(c)), ema10_s, color=Color["ema10"], linewidth=1.3, label="EMA10")
+    ema55_line, = ax1.plot(range(len(c)), ema55_s, color=Color["ema55"], linewidth=1.3, label="EMA55")
+    # La leyenda se construirá más abajo para incluir Entrada/Salida
     title_market = "FUTUROS" if cat == "linear" else "SPOT"
     ax1.set_title(f"{symbol}  {interval}  ({title_market})", color=Color["title"], fontsize=11, pad=8)
     ax1.tick_params(colors=Color["ticks"], labelsize=8)
@@ -202,14 +204,6 @@ def generate_candle_chart(
     ax2.set_xlim(-0.5, max(n - 0.5 + pad2, 0))
 
     # 4) Líneas horizontales TP1/TP2/Trailing en panel 1 (si están disponibles)
-    def _fmt_num(x):
-        try:
-            xf = float(x)
-            if xf >= 1:
-                return f"{xf:.2f}"
-            return f"{xf:.6f}".rstrip('0').rstrip('.')
-        except Exception:
-            return str(x)
     n = len(c)
     if tp1 is not None and not math.isnan(float(tp1)):
         y = float(tp1)
@@ -253,11 +247,32 @@ def generate_candle_chart(
 
     same_bar = (x_ent is not None) and (x_ext is not None) and (x_ent == x_ext)
 
+    entry_label = None
     if x_ent is not None and ent_p is not None:
-        lab = f"Entrada {side_disp}" if side_disp else "Entrada"
-        _annotate_trade(ax1, x_ent, float(ent_p), lab, color="#00E676", xytext=(5, 18 if same_bar else 10))
+        entry_label = f"Entrada {side_disp}" if side_disp else "Entrada"
+        _annotate_trade(ax1, x_ent, float(ent_p), entry_label, color="#00E676", xytext=(5, 18 if same_bar else 10), show_label=False)
+    exit_label = None
     if x_ext is not None and ext_p is not None:
-        _annotate_trade(ax1, x_ext, float(ext_p), "Salida", color="#FF7043", xytext=(-5, -20 if same_bar else -12))
+        exit_label = "Salida"
+        _annotate_trade(ax1, x_ext, float(ext_p), exit_label, color="#FF7043", xytext=(-5, -20 if same_bar else -12), show_label=False)
+
+    # Construir leyenda con EMA y (opcional) Entrada/Salida
+    handles = [ema10_line, ema55_line]
+    labels = ["EMA10", "EMA55"]
+    if entry_label:
+        handles.append(Line2D([0], [0], color="#00E676", marker="o", linestyle="None"))
+        entry_label_full = f"{entry_label} @ {_fmt_num(ent_p)}" if ent_p is not None else entry_label
+        labels.append(entry_label_full)
+    if exit_label:
+        handles.append(Line2D([0], [0], color="#FF7043", marker="o", linestyle="None"))
+        exit_label_full = f"{exit_label} @ {_fmt_num(ext_p)}" if ext_p is not None else exit_label
+        labels.append(exit_label_full)
+    leg = ax1.legend(handles=handles, labels=labels, loc="upper left", fontsize=8, facecolor="#15202b", edgecolor="#2b3a48", framealpha=0.9, labelcolor="#ffffff")
+    try:
+        for txt in leg.get_texts():
+            txt.set_color("#ffffff")
+    except Exception:
+        pass
 
     # 5) Etiquetas eje X mínimas
     # Mantener xlim ajustado para barras (-0.5..n-0.5)

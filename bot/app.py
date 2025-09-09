@@ -355,18 +355,14 @@ class App:
                                 thread_key = f"TRADE:{symbol.upper()}:{interval}:{op_id}"
                             else:
                                 thread_key = f"TRADE:{symbol.upper()}:{interval}"
-                            # Enviar gráfico de velas del trailing stop con su mensaje como caption, luego la tarjeta de cierre
-                            # 1) Gráfico (caption = mensaje de Trailing Stop)
+                            # Enviar álbum de cierre (gráfica + card) con la descripción del cierre
                             try:
-                                tp_caption = (self.notifier.fmt_tp_sl(ev) if hasattr(self.notifier, 'fmt_tp_sl') else str(ev))
-                                if hasattr(self.notifier, 'create_and_send_candle_chart'):
-                                    await self.notifier.create_and_send_candle_chart(cid, close_ev, thread_key, caption=tp_caption)
-                            except Exception:
-                                pass
-                            # 2) Tarjeta de cierre (caption = mensaje de cierre)
-                            try:
-                                if hasattr(self.notifier, 'create_and_send_trade_card'):
-                                    await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key, caption=msg)
+                                if hasattr(self.notifier, 'create_and_send_close_album'):
+                                    await self.notifier.create_and_send_close_album(cid, close_ev, thread_key, caption=msg)
+                                elif hasattr(self.notifier, 'create_and_send_trade_card') and hasattr(self.notifier, 'create_and_send_candle_chart'):
+                                    # Fallback: enviar ambas imágenes por separado, usando el mensaje de cierre solo en la primera
+                                    await self.notifier.create_and_send_candle_chart(cid, close_ev, thread_key, caption=msg)
+                                    await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key, caption=None)
                                 else:
                                     # Fallback: enviar texto si no hay soporte de imagen
                                     if hasattr(self.notifier, 'send_to_chat_thread'):
@@ -1323,38 +1319,48 @@ class App:
                             thread_key = f"TRADE:{sym}:{tf}:{op_id}"
                         else:
                             thread_key = f"TRADE:{sym}:{tf}"
-                        has_card = hasattr(self.notifier, 'create_and_send_trade_card')
-                        if has_card:
-                            # Solo enviar imagen con caption; no enviar texto aparte
-                            image_jobs.append((cid, thread_key, close_ev, msg_close))
-                            with contextlib.suppress(Exception):
-                                if hasattr(self.notifier, 'record_trade'):
-                                    self.notifier.record_trade(cid, close_ev)
-                        else:
-                            # Fallback: enviar texto
-                            if hasattr(self.notifier, 'send_to_chat_thread'):
-                                tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_close))
+                        has_album = hasattr(self.notifier, 'create_and_send_close_album')
+                        if has_album:
+                            try:
+                                await self.notifier.create_and_send_close_album(cid, close_ev, thread_key, caption=msg_close)
                                 with contextlib.suppress(Exception):
                                     if hasattr(self.notifier, 'record_trade'):
                                         self.notifier.record_trade(cid, close_ev)
-                            elif hasattr(self.notifier, 'send_to_chat'):
-                                tasks.append(self.notifier.send_to_chat(cid, msg_close))
+                            except Exception:
+                                pass
+                        else:
+                            has_card = hasattr(self.notifier, 'create_and_send_trade_card')
+                            if has_card:
+                                # Solo enviar imagen con caption; no enviar texto aparte
+                                image_jobs.append((cid, thread_key, close_ev, msg_close))
                                 with contextlib.suppress(Exception):
                                     if hasattr(self.notifier, 'record_trade'):
                                         self.notifier.record_trade(cid, close_ev)
                             else:
-                                tasks.append(self.notifier.send_text(msg_close))
-                        # Enviar gráfico de velas al cerrar si está habilitado
-                        if getattr(self.cfg, 'send_candle_chart_on_close', True) and hasattr(self.notifier, 'create_and_send_candle_chart'):
-                            try:
-                                ev_close = dict(close_ev)
-                                m = ev_close.get('meta') or {}
-                                if 'interval' not in m:
-                                    m['interval'] = tf
-                                ev_close['meta'] = m
-                                await self.notifier.create_and_send_candle_chart(cid, ev_close, thread_key, caption=msg_close)
-                            except Exception:
-                                pass
+                                # Fallback: enviar texto
+                                if hasattr(self.notifier, 'send_to_chat_thread'):
+                                    tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, msg_close))
+                                    with contextlib.suppress(Exception):
+                                        if hasattr(self.notifier, 'record_trade'):
+                                            self.notifier.record_trade(cid, close_ev)
+                                elif hasattr(self.notifier, 'send_to_chat'):
+                                    tasks.append(self.notifier.send_to_chat(cid, msg_close))
+                                    with contextlib.suppress(Exception):
+                                        if hasattr(self.notifier, 'record_trade'):
+                                            self.notifier.record_trade(cid, close_ev)
+                                else:
+                                    tasks.append(self.notifier.send_text(msg_close))
+                            # Enviar gráfico de velas al cerrar si está habilitado
+                            if getattr(self.cfg, 'send_candle_chart_on_close', True) and hasattr(self.notifier, 'create_and_send_candle_chart'):
+                                try:
+                                    ev_close = dict(close_ev)
+                                    m = ev_close.get('meta') or {}
+                                    if 'interval' not in m:
+                                        m['interval'] = tf
+                                    ev_close['meta'] = m
+                                    await self.notifier.create_and_send_candle_chart(cid, ev_close, thread_key, caption=msg_close)
+                                except Exception:
+                                    pass
                         # Activar guarda de re-entrada: exigir pullback a EMA55 + continuación antes de nueva entrada
                         try:
                             dir_key = 'BUY' if str(close_ev.get('side')).lower() == 'long' else 'SELL'

@@ -11,7 +11,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, \
-    CallbackQuery, FSInputFile
+    CallbackQuery, FSInputFile, InputMediaPhoto
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError
 from dataclasses import dataclass, field
 from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable
@@ -21,6 +21,7 @@ from bot.utils.generate_trade_cards import generate_trade_card_with_icons
 from bot.utils.generate_candle_chart import generate_candle_chart
 from bot.rest.bybit_rest import fetch_ohlcv
 from bot.config import symbol_to_display, INTERVAL_MAP
+from bot.utils.helpers import _fmt_num
 
 
 @dataclass
@@ -82,7 +83,8 @@ class TelegramNotifier:
     allowed_symbols: List[str] = field(
         default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XAUTUSDT", "SOLUSDT", "XRPUSDT"])
     tf_choices: List[Tuple[str, str]] = field(
-        default_factory=lambda: [("1m", "1m"), ("5m", "5m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"), ("1w", "1w"),
+        default_factory=lambda: [("1m", "1m"), ("5m", "5m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"),
+                                 ("1w", "1w"),
                                  ("1M", "1M")])
     # Selección temporal (por chat) durante el flujo de inline buttons
     _pending_symbol: Dict[int, str] = field(default_factory=dict)
@@ -1429,10 +1431,12 @@ class TelegramNotifier:
                         # Fila con dos botones: Card y (si exec habilitado) Cerrar
                         row: List[InlineKeyboardButton] = []
                         # Botón de tarjeta
-                        row.append(InlineKeyboardButton(text=f"🖼 Card {sym}{' · ' + tf if tf else ''}", callback_data=f"pos:card:{sym}:{tf or 'ALL'}"))
+                        row.append(InlineKeyboardButton(text=f"🖼 Card {sym}{' · ' + tf if tf else ''}",
+                                                        callback_data=f"pos:card:{sym}:{tf or 'ALL'}"))
                         # Botón de cierre si ejecución real está habilitada
                         if exec_enabled:
-                            row.append(InlineKeyboardButton(text=f"❌ Cerrar {sym}{' · ' + tf if tf else ''}", callback_data=f"pos:close:{sym}:{tf or 'ALL'}"))
+                            row.append(InlineKeyboardButton(text=f"❌ Cerrar {sym}{' · ' + tf if tf else ''}",
+                                                            callback_data=f"pos:close:{sym}:{tf or 'ALL'}"))
                         btns.append(row)
                     # Fila de navegación
                     btns.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
@@ -1518,7 +1522,10 @@ class TelegramNotifier:
             thread_key = None
             if op_id is not None:
                 thread_key = f"TRADE:{sym}:{tf_eff}:{op_id}"
-            if hasattr(self, 'create_and_send_trade_card'):
+            if hasattr(self, 'create_and_send_close_album'):
+                with contextlib.suppress(Exception):
+                    await self.create_and_send_close_album(chat_id, ev, thread_key, caption=msg)
+            elif hasattr(self, 'create_and_send_trade_card'):
                 with contextlib.suppress(Exception):
                     await self.create_and_send_trade_card(chat_id, ev, thread_key, caption=msg)
             else:
@@ -1559,7 +1566,8 @@ class TelegramNotifier:
                     psym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None)
                 except Exception:
                     psym = None
-                meta = getattr(p, 'meta', None) if hasattr(p, 'meta') else (p.get('meta') if isinstance(p, dict) else None)
+                meta = getattr(p, 'meta', None) if hasattr(p, 'meta') else (
+                    p.get('meta') if isinstance(p, dict) else None)
                 iv = (meta or {}).get('interval') if isinstance(meta, dict) else None
                 if str(psym).upper() == str(sym).upper() and str(iv or 'ALL') == str(interval or 'ALL'):
                     target = p
@@ -1575,11 +1583,13 @@ class TelegramNotifier:
                 return await call.answer("No se pudo obtener precio actual", show_alert=True)
             # Construir evento fake de cierre para renderizar la card
             try:
-                meta = getattr(target, 'meta', None) if hasattr(target, 'meta') else (target.get('meta') if isinstance(target, dict) else {})
+                meta = getattr(target, 'meta', None) if hasattr(target, 'meta') else (
+                    target.get('meta') if isinstance(target, dict) else {})
                 entry = None
                 with contextlib.suppress(Exception):
                     entry = float((meta or {}).get('entry'))
-                side = getattr(target, 'side', None) if hasattr(target, 'side') else (target.get('side') if isinstance(target, dict) else None)
+                side = getattr(target, 'side', None) if hasattr(target, 'side') else (
+                    target.get('side') if isinstance(target, dict) else None)
                 ev = {
                     'symbol': str(sym),
                     'type': 'CLOSE',
@@ -1720,7 +1730,7 @@ class TelegramNotifier:
                         # Etiqueta de lado solo para mostrar SPOT si aplica
                         'side': 'spot' if cat != 'linear' else None,
                     }
-                    caption = f"{sym} {tf} — {'FUTUROS' if cat=='linear' else 'SPOT'}"
+                    caption = f"{sym} {tf} — {'FUTUROS' if cat == 'linear' else 'SPOT'}"
                     await self.create_and_send_candle_chart(chat_id, ev, None, caption=caption)
                 except Exception:
                     # Continúa con los demás aunque uno falle
@@ -1815,7 +1825,8 @@ class TelegramNotifier:
                             adx_v = data.get('adx')
                             lb_v = data.get('lazybear')
                             # Intentar obtener precio fresco si falta
-                            if price is None and hasattr(self, '_get_last_price') and callable(getattr(self, '_get_last_price')):
+                            if price is None and hasattr(self, '_get_last_price') and callable(
+                                    getattr(self, '_get_last_price')):
                                 with contextlib.suppress(Exception):
                                     price = await getattr(self, '_get_last_price')(sym)
 
@@ -1910,7 +1921,8 @@ class TelegramNotifier:
                 # Validar símbolo
                 if getattr(self, 'allowed_symbols', None):
                     if sym not in self.allowed_symbols:
-                        return await msg.answer(f"Símbolo no permitido: {sym}. Elige uno de: {', '.join(self.allowed_symbols)}")
+                        return await msg.answer(
+                            f"Símbolo no permitido: {sym}. Elige uno de: {', '.join(self.allowed_symbols)}")
                 # Normalizar y validar TF
                 tf = str(tf_in).lower()
                 try:
@@ -2318,8 +2330,9 @@ class TelegramNotifier:
             ])
             try:
                 if call.message:
-                    await call.message.edit_text(f"Símbolo: <b>{symbol_to_display(sym)}</b>\nSelecciona el tipo de alerta:",
-                                                 reply_markup=kb)
+                    await call.message.edit_text(
+                        f"Símbolo: <b>{symbol_to_display(sym)}</b>\nSelecciona el tipo de alerta:",
+                        reply_markup=kb)
             except Exception:
                 pass
             await call.answer()
@@ -2584,7 +2597,8 @@ class TelegramNotifier:
         async def _alerts_add_pct_cmd(msg: Message):
             if not syms_alerts:
                 return await msg.answer("No hay símbolos soportados para alertas.")
-            buttons = [InlineKeyboardButton(text=symbol_to_display(s), callback_data=f"ALP_SYM:{s}:pct") for s in syms_alerts]
+            buttons = [InlineKeyboardButton(text=symbol_to_display(s), callback_data=f"ALP_SYM:{s}:pct") for s in
+                       syms_alerts]
             kb = InlineKeyboardMarkup(inline_keyboard=[buttons[i:i + 3] for i in range(0, len(buttons), 3)])
             await msg.answer("Elige símbolo para alerta por %:", reply_markup=kb)
 
@@ -3165,20 +3179,95 @@ class TelegramNotifier:
             kw["caption"] = caption
         await self._safe_send_photo(chat_id, photo_path, kw)
 
-    async def send_photo_to_chat_thread(self, chat_id: int, thread_key: str, photo_path: str, caption: Optional[str] = None):
+    async def send_photo_to_chat_thread(self, chat_id: int, thread_key: str, photo_path: str,
+                                        caption: Optional[str] = None):
         kw: Dict[str, Any] = {"_thread_key": str(thread_key) if thread_key is not None else ""}
         if caption:
             kw["caption"] = caption
         await self._safe_send_photo(chat_id, photo_path, kw)
 
-    async def create_and_send_trade_card(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None, caption: Optional[str] = None):
+    async def _safe_send_media_group(self, chat_id: int, media: List[InputMediaPhoto],
+                                     kwargs: Optional[Dict[str, Any]] = None):
+        if not self.bot:
+            return
+        attempts = 0
+        if kwargs is None:
+            kwargs = {}
+        # extraer clave de hilo
+        try:
+            thread_key = kwargs.pop("_thread_key", None)
+        except Exception:
+            thread_key = None
+        while True:
+            attempts += 1
+            now = time.monotonic()
+            last = self._per_chat_last_send.get(chat_id, 0.0)
+            wait_chat = self._per_chat_spacing - (now - last)
+            if wait_chat > 0:
+                await asyncio.sleep(wait_chat)
+            await asyncio.sleep(self._global_min_spacing)
+            try:
+                send_kwargs = dict(kwargs or {})
+                if thread_key:
+                    try:
+                        last_id = self._last_msg_by_chat_thread.get(chat_id, {}).get(thread_key)
+                    except Exception:
+                        last_id = None
+                    if last_id is not None and "reply_to_message_id" not in send_kwargs:
+                        send_kwargs["reply_to_message_id"] = last_id
+                msgs = await self.bot.send_media_group(chat_id, media, **send_kwargs)
+                self._per_chat_last_send[chat_id] = time.monotonic()
+                if thread_key and msgs:
+                    with contextlib.suppress(Exception):
+                        mid = getattr(msgs[-1], "message_id", None)
+                        if isinstance(mid, int):
+                            self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                return
+            except TelegramRetryAfter as e:
+                ra = float(getattr(e, "retry_after", 1.0))
+                logging.warning(f"[Telegram] FloodWait (album) chat {chat_id}: retry_after={ra}s")
+                await asyncio.sleep(ra + 0.1)
+            except TelegramBadRequest as e:
+                err = str(e)
+                low = err.lower()
+                # Si falla por entities/HTML, volver a intentar sin parse_mode
+                if ("can't parse entities" in low) or ("can\'t parse entities" in low) or ("parse entities" in low):
+                    try:
+                        retry_kwargs = dict(kwargs or {})
+                        if thread_key:
+                            try:
+                                last_id = self._last_msg_by_chat_thread.get(chat_id, {}).get(thread_key)
+                            except Exception:
+                                last_id = None
+                            if last_id is not None and "reply_to_message_id" not in retry_kwargs:
+                                retry_kwargs["reply_to_message_id"] = last_id
+                        retry_kwargs["parse_mode"] = None
+                        await self.bot.send_media_group(chat_id, media, **retry_kwargs)
+                        self._per_chat_last_send[chat_id] = time.monotonic()
+                        return
+                    except Exception:
+                        logging.exception("[Telegram] Fallback album sin formato falló para %s", chat_id)
+                        return
+                logging.exception("[Telegram] BadRequest enviando album a %s: %s", chat_id, err)
+                return
+            except (TelegramForbiddenError, TelegramNetworkError):
+                logging.exception("[Telegram] Error enviando album a %s", chat_id)
+                return
+            except Exception:
+                logging.exception("[Telegram] Error inesperado enviando album a %s", chat_id)
+                return
+
+    async def create_and_send_trade_card(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None,
+                                         caption: Optional[str] = None):
         try:
             sym = ev.get('symbol') or "?"
             side_raw = str(ev.get('side') or '').lower()
-            side_disp = 'Long' if side_raw == 'long' else ('Short' if side_raw == 'short' else str(ev.get('side') or ''))
+            side_disp = 'Long' if side_raw == 'long' else (
+                'Short' if side_raw == 'short' else str(ev.get('side') or ''))
             meta = ev.get('meta') or {}
             entry = float(ev.get('entry')) if ev.get('entry') is not None else None
-            exitp = float(ev.get('exit')) if ev.get('exit') is not None else None
+            _exit_or_price = ev.get('exit') if ev.get('exit') is not None else ev.get('price')
+            exitp = float(_exit_or_price) if _exit_or_price is not None else None
             lev = None
             try:
                 lv = (meta or {}).get('leverage')
@@ -3268,8 +3357,15 @@ class TelegramNotifier:
         except Exception:
             logging.exception("No se pudo crear/enviar trade card")
 
-    async def create_and_send_candle_chart(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None, caption: Optional[str] = None):
+    async def create_and_send_candle_chart(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None,
+                                           caption: Optional[str] = None):
         try:
+            t_ev = str((ev or {}).get('type') or '').upper()
+            if t_ev in ('TP_PARTIAL', 'TRAIL_STOP'):
+                # Para TP/Trailing, enviar álbum (gráfica + card) en un solo mensaje
+                if hasattr(self, 'create_and_send_close_album'):
+                    await self.create_and_send_close_album(chat_id, ev, thread_key, caption=caption)
+                    return
             sym = ev.get('symbol') or "?"
             meta = ev.get('meta') or {}
             tf = (meta or {}).get('interval') or ev.get('interval') or 'ALL'
@@ -3301,7 +3397,7 @@ class TelegramNotifier:
                 entry_price = None
             if entry_price is None:
                 try:
-                    entry_price = float(ev.get('price')) if ev.get('type') in ('BUY','SELL') else None
+                    entry_price = float(ev.get('price')) if ev.get('type') in ('BUY', 'SELL') else None
                 except Exception:
                     entry_price = None
 
@@ -3318,7 +3414,7 @@ class TelegramNotifier:
             exit_price = ev.get('exit') or ev.get('price')
 
             side_raw = str(ev.get('side') or '').lower()
-            if not side_raw and ev.get('type') in ('BUY','SELL'):
+            if not side_raw and ev.get('type') in ('BUY', 'SELL'):
                 side_raw = 'long' if ev.get('type') == 'BUY' else 'short'
             if cat and cat != 'linear':
                 side_for_label = 'spot'
@@ -3366,6 +3462,7 @@ class TelegramNotifier:
                             s_settings = await self.get_current_settings()
                         except Exception:
                             s_settings = None
+
                     def _get_pct(key: str, dflt: float) -> float:
                         try:
                             if key in m and m[key] is not None:
@@ -3377,6 +3474,7 @@ class TelegramNotifier:
                         except Exception:
                             pass
                         return dflt
+
                     tp1_pct = _get_pct('tp1_pct', 0.02)
                     tp2_pct = _get_pct('tp2_pct', 0.05)
                     trailing_type = str(m.get('trailing_type', 'percent')).lower()
@@ -3426,6 +3524,250 @@ class TelegramNotifier:
                 os.remove(path)
         except Exception:
             logging.exception("No se pudo crear/enviar candle chart")
+
+    async def create_and_send_close_album(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None,
+                                          caption: Optional[str] = None):
+        """Genera la gráfica de velas y la trade card y las envía juntas como un álbum con una sola descripción.
+        - La caption (mensaje de cierre) se adjunta solo al primer elemento del álbum.
+        - Usa reply threading si se proporciona thread_key.
+        - Limpia archivos temporales al finalizar.
+        """
+        chart_path = None
+        card_path = None
+        try:
+            # 1) Construir gráfica (reutiliza la lógica de create_and_send_candle_chart, pero solo obtiene la ruta)
+            sym = ev.get('symbol') or "?"
+            meta = ev.get('meta') or {}
+            tf = (meta or {}).get('interval') or ev.get('interval') or 'ALL'
+            cat = None
+            try:
+                cat = str((meta or {}).get('category') or (ev.get('order') or {}).get('category') or '').lower()
+            except Exception:
+                cat = None
+            if not cat:
+                cat = 'spot'
+            entry_ts = (meta or {}).get('entry_at')
+            if entry_ts is not None:
+                try:
+                    et = int(entry_ts)
+                    if et < 10_000_000_000:
+                        et *= 1000
+                except Exception:
+                    et = None
+            else:
+                et = None
+            entry_price = ev.get('entry') if ev.get('entry') is not None else (meta or {}).get('entry')
+            try:
+                entry_price = float(entry_price) if entry_price is not None else None
+            except Exception:
+                entry_price = None
+            exit_ts = (meta or {}).get('exit_at') or ev.get('closed_at')
+            if exit_ts is not None:
+                try:
+                    xt = int(exit_ts)
+                    if xt < 10_000_000_000:
+                        xt *= 1000
+                except Exception:
+                    xt = None
+            else:
+                xt = None
+            exit_price = ev.get('exit') or ev.get('price')
+            side_raw = str(ev.get('side') or '').lower()
+            if not side_raw and ev.get('type') in ('BUY', 'SELL'):
+                side_raw = 'long' if ev.get('type') == 'BUY' else 'short'
+            side_for_label = 'spot' if (cat and cat != 'linear') else (side_raw or None)
+            entry_tuple = (et, float(entry_price)) if (et and entry_price) else None
+            exit_tuple = (int(xt), float(exit_price)) if (xt and exit_price) else None
+            # Traer velas
+            candles = None
+            try:
+                tf_api = INTERVAL_MAP.get(str(tf), str(tf))
+            except Exception:
+                tf_api = str(tf)
+            try:
+                candles = await fetch_ohlcv(cat, str(sym), str(tf_api), limit=200)
+            except Exception:
+                candles = None
+            if candles:
+                # Calcular niveles TP/Trailing si aplica
+                tp1_price = tp2_price = trail_price = None
+                try:
+                    ent = float(entry_price) if entry_price is not None else None
+                    if ent is not None and ent > 0:
+                        side_l_s = str(side_raw or '').lower()
+                        m = meta or {}
+                        s_settings = None
+                        if hasattr(self, 'get_current_settings') and callable(self.get_current_settings):
+                            try:
+                                s_settings = await self.get_current_settings()
+                            except Exception:
+                                s_settings = None
+
+                        def _get_pct(key: str, dflt: float) -> float:
+                            try:
+                                if key in m and m[key] is not None:
+                                    return float(m[key])
+                                if isinstance(s_settings, dict):
+                                    v = s_settings.get(key)
+                                    if v is not None:
+                                        return float(v)
+                            except Exception:
+                                pass
+                            return dflt
+
+                        tp1_pct = _get_pct('tp1_pct', 0.02)
+                        tp2_pct = _get_pct('tp2_pct', 0.05)
+                        trailing_type = str(m.get('trailing_type', 'percent')).lower()
+                        trail_pct = _get_pct('trail_pct', 0.015)
+                        chand_k = float(m.get('chandelier_k', 3.0)) if m.get('chandelier_k') is not None else 3.0
+                        atr_entry = m.get('atr') if m.get('atr') is not None else m.get('atr_entry')
+                        try:
+                            atr_entry = float(atr_entry) if atr_entry is not None else None
+                        except Exception:
+                            atr_entry = None
+                        if side_l_s == 'short':
+                            tp1_price = ent * (1.0 - tp1_pct)
+                            tp2_price = ent * (1.0 - tp2_pct)
+                            if trailing_type == 'percent':
+                                trail_price = ent * (1.0 + trail_pct)
+                            else:
+                                trail_price = (ent + chand_k * atr_entry) if atr_entry is not None else None
+                        else:
+                            tp1_price = ent * (1.0 + tp1_pct)
+                            tp2_price = ent * (1.0 + tp2_pct)
+                            if trailing_type == 'percent':
+                                trail_price = ent * (1.0 - trail_pct)
+                            else:
+                                trail_price = (ent - chand_k * atr_entry) if atr_entry is not None else None
+                except Exception:
+                    tp1_price = tp2_price = trail_price = None
+                chart_path = generate_candle_chart(
+                    symbol=str(sym),
+                    interval=str(tf),
+                    category=str(cat or 'spot'),
+                    limit=50,
+                    entry=entry_tuple,
+                    exit=exit_tuple,
+                    side=side_for_label,
+                    candles=candles,
+                    tp1=tp1_price,
+                    tp2=tp2_price,
+                    trail=trail_price,
+                )
+            # 2) Construir trade card
+            try:
+                sym2 = sym
+                side_raw2 = side_raw
+                side_disp = 'Long' if side_raw2 == 'long' else (
+                    'Short' if side_raw2 == 'short' else str(ev.get('side') or ''))
+                lev = None
+                try:
+                    lv = (meta or {}).get('leverage')
+                    lev = float(lv) if lv is not None else None
+                except Exception:
+                    lev = None
+                cat2 = str(cat)
+                if cat2 and cat2 != 'linear':
+                    side_disp = 'SPOT'
+                tf2 = tf
+                # ROI
+                roi = 0.0
+                try:
+                    entp = float(entry_price) if entry_price is not None else None
+                    # Usar exit si existe; si no, usar price (TP parcial/updates)
+                    _exit_or_price = ev.get('exit') if ev.get('exit') is not None else ev.get('price')
+                    extp = float(_exit_or_price) if _exit_or_price is not None else None
+                    if entp and extp and entp > 0 and extp > 0:
+                        if side_raw2 == 'short':
+                            roi = (entp - extp) / entp * 100.0
+                        else:
+                            roi = (extp - entp) / entp * 100.0
+                except Exception:
+                    roi = 0.0
+                try:
+                    if cat2 == 'linear':
+                        l = float(lev) if lev is not None else 1.0
+                        if l < 1:
+                            l = 1.0
+                        roi = roi * l
+                except Exception:
+                    pass
+                # Duración
+                dur_text = None
+                try:
+                    ent_t = (meta or {}).get('entry_at')
+                    ext_t = (meta or {}).get('exit_at') or ev.get('closed_at')
+                    if ent_t and ext_t:
+                        et = int(ent_t)
+                        xt = int(ext_t)
+                        if et > 10_000_000_000:
+                            et //= 1000
+                        if xt > 10_000_000_000:
+                            xt //= 1000
+                        sec = max(0, xt - et)
+                        m, s = divmod(sec, 60)
+                        h, m = divmod(m, 60)
+                        d, h = divmod(h, 24)
+                        if d > 0:
+                            dur_text = f"{d}d {h:02d}:{m:02d} horas"
+                        elif h > 0:
+                            dur_text = f"{h:02d}:{m:02d} horas"
+                        else:
+                            dur_text = f"{m} minutos"
+                except Exception:
+                    dur_text = None
+                out_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+                ts = int(time.time())
+                safe_sym = str(sym2).replace("/", "_").replace(":", "_")
+                card_path = os.path.join(out_dir, f"trade_card_{safe_sym}_{ts}.png")
+                card_path = generate_trade_card_with_icons(
+                    symbol=str(sym2),
+                    side=side_disp or "",
+                    leverage=float(lev) if lev is not None else 1.0,
+                    roi_pct=float(roi),
+                    entry_price=float(entry_price) if entry_price is not None else 0.0,
+                    current_price=float((ev.get('exit') if ev.get('exit') is not None else (ev.get('price') if ev.get('price') is not None else 0.0))),
+                    timeframe=str(tf2),
+                    bot_msg="Trade 100% automatizado.",
+                    outfile=card_path,
+                    duration_text=dur_text,
+                )
+            except Exception:
+                pass
+            # 3) Enviar como álbum
+            media: List[InputMediaPhoto] = []
+            if chart_path and os.path.exists(chart_path):
+                media.append(InputMediaPhoto(media=FSInputFile(chart_path), caption=caption))
+            if card_path and os.path.exists(card_path):
+                # segunda sin caption
+                media.append(InputMediaPhoto(media=FSInputFile(card_path)))
+            if not media:
+                # Fallback: enviar solo texto si nada se generó
+                if thread_key:
+                    await self.send_to_chat_thread(chat_id, thread_key, caption or "")
+                else:
+                    await self.send_to_chat(chat_id, caption or "")
+                return
+            # Si solo hay una imagen, enviarla como foto única respetando caption
+            if len(media) == 1:
+                if thread_key:
+                    await self._safe_send_photo(chat_id, chart_path or card_path,
+                                                {"_thread_key": str(thread_key), "caption": caption or None})
+                else:
+                    await self._safe_send_photo(chat_id, chart_path or card_path, {"caption": caption or None})
+            else:
+                kw: Dict[str, Any] = {}
+                if thread_key:
+                    kw["_thread_key"] = str(thread_key)
+                await self._safe_send_media_group(chat_id, media, kw)
+        finally:
+            # limpiar archivos
+            with contextlib.suppress(Exception):
+                if chart_path and os.path.exists(chart_path):
+                    os.remove(chart_path)
+            with contextlib.suppress(Exception):
+                if card_path and os.path.exists(card_path):
+                    os.remove(card_path)
 
     # ==============================
     # Fear & Greed helpers/scheduler
@@ -4188,7 +4530,7 @@ class TelegramNotifier:
                 xf = float(x)
                 if xf >= 1:
                     return f"{xf:,.2f}"
-                return (f"{xf:.6f}").rstrip("0").rstrip(".")
+                return f"{xf:.6f}".rstrip("0").rstrip(".")
             except Exception:
                 return str(x)
 
@@ -4238,7 +4580,42 @@ class TelegramNotifier:
             label = ev.get('label') or 'TP'
             qty = ev.get('qty')
             qrem = ev.get('qty_remain')
-            market = ev.get('market')
+            meta = ev.get('meta') or {}
+
+            def _to_float(x):
+                try:
+                    return float(x)
+                except Exception:
+                    return None
+
+            def _num(x):
+                try:
+                    xf = float(x)
+                    if abs(xf) >= 1:
+                        return f"{xf:,.2f}"
+                    return f"{xf:.6f}".rstrip("0").rstrip(".")
+                except Exception:
+                    return str(x)
+
+            price_f = _to_float(ev.get('price'))
+            entry_f = _to_float((meta or {}).get('entry'))
+            qty_f = _to_float(qty)
+            qrem_f = _to_float(qrem)
+            qinit_f = _to_float((meta or {}).get('qty_init'))
+
+            # Calcular % ejecutado
+            pct_exec = None
+            denom = None
+            if qty_f is not None and qrem_f is not None and (qty_f + qrem_f) > 0:
+                denom = qty_f + qrem_f
+            elif qinit_f is not None and qinit_f > 0 and qty_f is not None:
+                denom = qinit_f
+            if denom:
+                try:
+                    pct_exec = max(0.0, min(100.0, (qty_f or 0.0) / denom * 100.0))
+                except Exception:
+                    pct_exec = None
+
             lines = [
                 f"🎯 TP Parcial ({label}) — <b>{sym}</b> ({side})",
                 f"• Precio: <b>{price}</b>",
@@ -4247,11 +4624,40 @@ class TelegramNotifier:
                 lines.append(f"• Cantidad ejecutada: <b>{qty}</b>")
             if qrem is not None:
                 lines.append(f"• Remanente: <b>{qrem}</b>")
-            if market:
+            if pct_exec is not None:
+                lines.append(f"• Ejecutado: <b>{pct_exec:.2f}%</b>")
+
+            # Calcular PnL (bruto y neto si corresponde)
+            pnl_bruto = None
+            pnl_neto = None
+            if entry_f is not None and price_f is not None and (qty_f is not None):
                 try:
-                    lines.append(f"• Mercado: <b>{str(market).upper()}</b>")
+                    if str(side).lower() == 'long':
+                        pnl_bruto = (price_f - entry_f) * qty_f
+                    else:
+                        pnl_bruto = (entry_f - price_f) * qty_f
                 except Exception:
-                    pass
+                    pnl_bruto = None
+                # Solo aplicar tarifas si hay evidencia de ejecución real en el exchange
+                order = ev.get('order') or {}
+                executed_real = bool(order.get('executed'))
+                fee_rate = _to_float((meta or {}).get('fee_rate'))
+                if executed_real and fee_rate and fee_rate > 0:
+                    try:
+                        fee_open = (entry_f * (qty_f or 0.0)) * fee_rate
+                        fee_close = (price_f * (qty_f or 0.0)) * fee_rate
+                        fees_total = fee_open + fee_close
+                        if pnl_bruto is not None:
+                            pnl_neto = pnl_bruto - fees_total
+                    except Exception:
+                        pnl_neto = None
+
+            if pnl_bruto is not None and pnl_neto is not None:
+                lines.append(f"• PnL bruto: <b>{_num(pnl_bruto)}</b>")
+                lines.append(f"• PnL neto: <b>{_num(pnl_neto)}</b>")
+            elif pnl_bruto is not None:
+                lines.append(f"• PnL: <b>{_num(pnl_bruto)}</b>")
+
             return "\n".join(lines)
         if t == 'TRAIL_STOP':
             qty = ev.get('qty')
@@ -4377,15 +4783,6 @@ class TelegramNotifier:
         disp_trail_pct = trail_pct * lev_mult
 
         # Compute prices (no apalancado)
-        def _fmt_num(x):
-            try:
-                xf = float(x)
-                if xf >= 1:
-                    return f"{xf:.2f}"
-                return f"{xf:.6f}".rstrip('0').rstrip('.')
-            except Exception:
-                return str(x)
-
         if entry and entry > 0:
             if side == 'short':
                 tp1_price = entry * (1.0 - tp1_pct)
@@ -4407,9 +4804,9 @@ class TelegramNotifier:
         if entry is not None:
             lines.append(f"• Entrada: {_fmt_num(entry)}")
         lines.append(
-            f"• 🎯 TP1: {sgn}{disp_tp1_pct * 100:.2f}% × {tp1_frac * 100:.0f}% → {_fmt_num(tp1_price) if tp1_price else '—'}")
+            f"• 🎯 TP1: al {sgn}{disp_tp1_pct * 100:.4f}% el {tp1_frac * 100:.0f}% → {_fmt_num(tp1_price) if tp1_price else '—'}")
         lines.append(
-            f"• 🎯 TP2: {sgn}{disp_tp2_pct * 100:.2f}% × {tp2_frac * 100:.0f}% → {_fmt_num(tp2_price) if tp2_price else '—'}")
+            f"• 🎯 TP2: al {sgn}{disp_tp2_pct * 100:.4f}% el {tp2_frac * 100:.0f}% → {_fmt_num(tp2_price) if tp2_price else '—'}")
         if trailing_type == 'percent':
             lines.append(
                 f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
@@ -4670,13 +5067,13 @@ class TelegramNotifier:
                             if isinstance(d, dict):
                                 tf_pnl += float(d.get("pnl", 0.0))
                     if tf != "ALL":
-                        tf_pnls_lines.append(f"  {tf}: {tf_pnl:.2f}")
+                        tf_pnls_lines.append(f"  {tf}: {tf_pnl:.4f}")
                     sym_pnl += tf_pnl if tf != "ALL" else 0.0
                 if tf_pnls_lines:
                     lines.append("💰 PnL por TF:")
                     lines.extend(tf_pnls_lines)
                 # Agregar PnL del símbolo y acumular global
-                lines.append(f"Σ PnL {sym}: <b>{sym_pnl:.2f}</b>")
+                lines.append(f"Σ PnL {sym}: <b>{sym_pnl:.4f}</b>")
                 grand_pnl += sym_pnl
             except Exception:
                 pass
