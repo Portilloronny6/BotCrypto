@@ -1458,27 +1458,13 @@ class App:
                     if sig:
                         ok_mtf, reasons = self._mtf_gate_check(sym, tf, stype)
                         if not ok_mtf:
-                            # Si el superior está extendido, permitir solo si hay pullback a EMA55 en TF operativo
                             try:
                                 cond_cur = getattr(strat, 'last_condition', {}) or {}
-                                ema55_cur = float(cond_cur.get('ema_slow') or 0.0)
-                                near = ema55_cur > 0 and (abs(float(c) - ema55_cur) / ema55_cur <= 0.005)
-                                if not near:
-                                    # anotar motivos + posible pullback local
-                                    reasons2 = list(reasons)
-                                    reasons2.append(f"Pullback en {tf}: esperar test a EMA55")
-                                    cond_cur['waiting_reasons'] = reasons2
-                                    strat.last_condition = cond_cur
-                                    sig = None
-                                else:
-                                    # si está cerca de EMA55 local, permitimos continuar; limpiar motivos previos
-                                    with contextlib.suppress(Exception):
-                                        cond_cur = getattr(strat, 'last_condition', {}) or {}
-                                        if 'waiting_reasons' in cond_cur:
-                                            cond_cur.pop('waiting_reasons', None)
-                                            strat.last_condition = cond_cur
+                                cond_cur['waiting_reasons'] = list(reasons)
+                                strat.last_condition = cond_cur
                             except Exception:
-                                sig = None
+                                pass
+                            sig = None
 
                 # 1) Ejecutar orden si hay señal
                 if sig and cfg.execute_orders and trader:
@@ -1538,6 +1524,7 @@ class App:
     def _mtf_gate_ok(self, sym: str, tf: str, sig_dir: str) -> bool:
         # Reglas de dependencias
         deps = {
+            '5m': ['15m', '1h'],
             '15m': ['1h'],
             '1h': ['4h', '1d'],
             '4h': ['1d'],
@@ -1546,7 +1533,7 @@ class App:
         need = deps.get(str(tf), [])
         if not need:
             return True
-        # Todas las dependencias deben tener estrategia activa y condición no contradictoria
+        # Todas las dependencias deben tener estrategia activa y estar alineadas con la dirección de la señal
         for htf in need:
             strat = self.strategies.get((sym, htf))
             if not strat:
@@ -1555,23 +1542,16 @@ class App:
             # Si no hay condición aún (warmup), bloquear
             if not cond:
                 return False
-            # Alineación simple usando régimen
+            # Alineación estricta usando régimen: BUY exige UP, SELL exige DOWN, con confianza mínima
             dir_reg = (cond or {}).get('regime_direction') or (getattr(strat, 'regime', {}) or {}).get('direction')
             conf = float((cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
-            if sig_dir == 'BUY' and dir_reg == 'DOWN' and conf >= 0.3:
-                return False
-            if sig_dir == 'SELL' and dir_reg == 'UP' and conf >= 0.3:
-                return False
-            # Extensión: si precio está extendido vs EMA55 en TF superior, exigir pullback en TF operativo
-            try:
-                price_h = float(cond.get('price') or 0.0)
-                ema55_h = float(cond.get('ema_slow') or 0.0)
-                if price_h > 0 and ema55_h > 0:
-                    ext = abs(price_h - ema55_h) / ema55_h
-                    if ext >= 0.03:  # 3% extendido
-                        return False
-            except Exception:
-                pass
+            thr = 0.3  # umbral de confianza mínima (ajustable)
+            if sig_dir == 'BUY':
+                if dir_reg != 'UP' or conf < thr:
+                    return False
+            elif sig_dir == 'SELL':
+                if dir_reg != 'DOWN' or conf < thr:
+                    return False
         return True
 
     def _mtf_gate_check(self, sym: str, tf: str, sig_dir: str):
@@ -1580,6 +1560,7 @@ class App:
         """
         reasons = []
         deps = {
+            '5m': ['15m', '1h'],
             '15m': ['1h'],
             '1h': ['4h', '1d'],
             '4h': ['1d'],
@@ -1599,19 +1580,13 @@ class App:
                 continue
             dir_reg = (cond or {}).get('regime_direction') or (getattr(strat, 'regime', {}) or {}).get('direction')
             conf = float((cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
-            if sig_dir == 'BUY' and dir_reg == 'DOWN' and conf >= 0.3:
-                reasons.append(f"Alineación con {htf}: régimen {dir_reg} (conf={conf:.2f})")
-            if sig_dir == 'SELL' and dir_reg == 'UP' and conf >= 0.3:
-                reasons.append(f"Alineación con {htf}: régimen {dir_reg} (conf={conf:.2f})")
-            try:
-                price_h = float((cond or {}).get('price') or 0.0)
-                ema55_h = float((cond or {}).get('ema_slow') or 0.0)
-                if price_h > 0 and ema55_h > 0:
-                    ext = abs(price_h - ema55_h) / ema55_h
-                    if ext >= 0.03:
-                        reasons.append(f"Pullback por extensión en {htf}: |precio-EMA55| ≈ {ext*100:.1f}%")
-            except Exception:
-                pass
+            thr = 0.3
+            if sig_dir == 'BUY':
+                if dir_reg != 'UP' or conf < thr:
+                    reasons.append(f"Alineación con {htf}: se requiere UP (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
+            elif sig_dir == 'SELL':
+                if dir_reg != 'DOWN' or conf < thr:
+                    reasons.append(f"Alineación con {htf}: se requiere DOWN (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
         ok = len(reasons) == 0
         return ok, reasons
 

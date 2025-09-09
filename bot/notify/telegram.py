@@ -4804,9 +4804,9 @@ class TelegramNotifier:
         if entry is not None:
             lines.append(f"• Entrada: {_fmt_num(entry)}")
         lines.append(
-            f"• 🎯 TP1: al {sgn}{disp_tp1_pct * 100:.4f}% el {tp1_frac * 100:.0f}% → {_fmt_num(tp1_price) if tp1_price else '—'}")
+            f"• 🎯 TP1: al {sgn}{disp_tp1_pct * 100:.2f}% el {tp1_frac * 100:.0f}% → {_fmt_num(tp1_price) if tp1_price else '—'}")
         lines.append(
-            f"• 🎯 TP2: al {sgn}{disp_tp2_pct * 100:.4f}% el {tp2_frac * 100:.0f}% → {_fmt_num(tp2_price) if tp2_price else '—'}")
+            f"• 🎯 TP2: al {sgn}{disp_tp2_pct * 100:.2f}% el {tp2_frac * 100:.0f}% → {_fmt_num(tp2_price) if tp2_price else '—'}")
         if trailing_type == 'percent':
             lines.append(
                 f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
