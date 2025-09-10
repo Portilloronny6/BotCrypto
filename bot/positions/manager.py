@@ -1,4 +1,5 @@
 from typing import Dict, List, Optional
+import time
 from .models import Position
 
 
@@ -120,20 +121,49 @@ class PositionManager:
                 tp2_done = True
                 _do_partial(tp2_frac, "TP2")
 
-            # 2) Actualizar picos para trailing y calcular stop
+            # 2) Actualizar picos para trailing y calcular stop según régimen solicitado
+            had_tp1 = bool((meta or {}).get("tp1_done", False))
+            prev_trail = None
+            try:
+                prev_trail = float((meta or {}).get("trail_stop"))
+            except Exception:
+                prev_trail = None
+            ema55_entry = None
+            try:
+                ema55_entry = float((meta or {}).get("ema55_entry") or 0.0) or None
+            except Exception:
+                ema55_entry = None
+            be_locked = bool((meta or {}).get("be_locked", False))
+            be_level = None
+            try:
+                be_level = float((meta or {}).get("be_level") or 0.0) or None
+            except Exception:
+                be_level = None
+
             if side == 'long':
                 if last > peak:
                     peak = last
-                # trailing percent
                 trail_stop = None
-                if trailing_type == 'percent':
-                    trail_stop = peak * (1.0 - float(trail_pct))
-                elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
-                    # Chandelier largo: highest_since_entry - k*ATR_entry
-                    trail_stop = peak - float(chand_k) * float(atr_entry)
-                # Evaluar disparo del trailing STOP o actualización del nivel
+                # Pre-TP1: TSL fijo desde EMA55 - 1.5%
+                if (not had_tp1) and (not tp1_done) and (ema55_entry is not None):
+                    trail_stop = float(ema55_entry) * (1.0 - 0.015)
+                else:
+                    # Post-TP1 (o sin ema55 disponible): usar trailing por % y anclar a BE
+                    be_lvl = float(entry) * (1.0 + 0.003) if tp1_done else (be_level if be_level is not None else None)
+                    if trailing_type == 'percent':
+                        trail_stop = peak * (1.0 - float(trail_pct))
+                    elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
+                        trail_stop = peak - float(chand_k) * float(atr_entry)
+                    # Clamp al BE para no aflojar
+                    if be_lvl is not None:
+                        trail_stop = max(float(trail_stop), float(be_lvl)) if trail_stop is not None else float(be_lvl)
+                    # Si acabamos de alcanzar TP1, forzar BE exacto
+                    if (not had_tp1) and tp1_done:
+                        trail_stop = float(entry) * (1.0 + 0.003)
+                        be_lvl = float(trail_stop)
+                # Evaluar STOP/UPDATE
                 if trail_stop is not None:
-                    # STOP (tiene prioridad)
+                    # STOP
                     if last <= trail_stop:
                         ev = {
                             "symbol": p.symbol,
@@ -148,14 +178,22 @@ class PositionManager:
                         qty_remain = 0.0
                         events.append(ev)
                     else:
-                        # UPDATE: emitir cuando el nivel sube respecto al previo
-                        prev_trail = None
-                        try:
-                            prev_trail = float((meta or {}).get("trail_stop"))
-                        except Exception:
-                            prev_trail = None
                         eps = 1e-9
                         if prev_trail is not None and (trail_stop - prev_trail) > eps:
+                            # Si justo se alcanzó TP1, marcar BE
+                            if (not had_tp1) and tp1_done:
+                                try:
+                                    meta = dict(meta)
+                                    meta["be_locked"] = True
+                                    meta["be_level"] = float(entry) * (1.0 + 0.003)
+                                except Exception:
+                                    pass
+                            # timestamp
+                            try:
+                                meta = dict(meta)
+                                meta["trail_updated_at"] = int(time.time())
+                            except Exception:
+                                pass
                             evu = {
                                 "symbol": p.symbol,
                                 "type": "TRAIL_UPDATE",
@@ -171,11 +209,23 @@ class PositionManager:
                 if last < trough:
                     trough = last
                 trail_stop = None
-                if trailing_type == 'percent':
-                    trail_stop = trough * (1.0 + float(trail_pct))
-                elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
-                    # Chandelier corto: lowest_since_entry + k*ATR_entry
-                    trail_stop = trough + float(chand_k) * float(atr_entry)
+                if (not had_tp1) and (not tp1_done) and (ema55_entry is not None):
+                    # Pre-TP1: TSL fijo desde EMA55 + 1.5%
+                    trail_stop = float(ema55_entry) * (1.0 + 0.015)
+                else:
+                    # Post-TP1: trailing % anclado a BE (no aflojar por encima de BE)
+                    be_lvl = float(entry) * (1.0 - 0.003) if tp1_done else (be_level if be_level is not None else None)
+                    if trailing_type == 'percent':
+                        trail_stop = trough * (1.0 + float(trail_pct))
+                    elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
+                        trail_stop = trough + float(chand_k) * float(atr_entry)
+                    # Para short, no permitir aflojar por encima de BE; mantener el mínimo con BE
+                    if be_lvl is not None:
+                        trail_stop = min(float(trail_stop), float(be_lvl)) if trail_stop is not None else float(be_lvl)
+                    # Si acabamos de alcanzar TP1, forzar BE exacto
+                    if (not had_tp1) and tp1_done:
+                        trail_stop = float(entry) * (1.0 - 0.003)
+                        be_lvl = float(trail_stop)
                 if trail_stop is not None:
                     if last >= trail_stop:
                         ev = {
@@ -191,13 +241,21 @@ class PositionManager:
                         qty_remain = 0.0
                         events.append(ev)
                     else:
-                        prev_trail = None
-                        try:
-                            prev_trail = float((meta or {}).get("trail_stop"))
-                        except Exception:
-                            prev_trail = None
                         eps = 1e-9
                         if prev_trail is not None and (prev_trail - trail_stop) > eps:
+                            # Si justo se alcanzó TP1, marcar BE
+                            if (not had_tp1) and tp1_done:
+                                try:
+                                    meta = dict(meta)
+                                    meta["be_locked"] = True
+                                    meta["be_level"] = float(entry) * (1.0 - 0.003)
+                                except Exception:
+                                    pass
+                            try:
+                                meta = dict(meta)
+                                meta["trail_updated_at"] = int(time.time())
+                            except Exception:
+                                pass
                             evu = {
                                 "symbol": p.symbol,
                                 "type": "TRAIL_UPDATE",
@@ -209,6 +267,19 @@ class PositionManager:
                                 "meta": meta,
                             }
                             events.append(evu)
+
+            # Si se cruzó TP1 en este tick y aún no marcamos BE, establecer flags BE
+            if (not had_tp1) and tp1_done:
+                try:
+                    if side == 'long':
+                        be_val = float(entry) * (1.0 + 0.003)
+                    else:
+                        be_val = float(entry) * (1.0 - 0.003)
+                    meta = dict(meta)
+                    meta["be_locked"] = True
+                    meta["be_level"] = float(be_val)
+                except Exception:
+                    pass
 
             # Persistir estado en meta
             meta = dict(meta)

@@ -303,6 +303,13 @@ class App:
         for cid, pmu in list(self.pm_by_user.items()):
             events = pmu.on_price(symbol, last, bid, ask)
             for ev in events:
+                # Filtrar TRAIL_UPDATE para evitar spam; mantener solo TP parciales y cierres
+                try:
+                    if str(ev.get('type') or '').upper() == 'TRAIL_UPDATE':
+                        # solo actualizar meta/UI bajo demanda
+                        continue
+                except Exception:
+                    pass
                 # Ejecutar parcial/close reales si procede
                 try:
                     market = str(self.cfg.market).lower()
@@ -364,10 +371,16 @@ class App:
                             try:
                                 if hasattr(self.notifier, 'create_and_send_close_album'):
                                     await self.notifier.create_and_send_close_album(cid, close_ev, thread_key, caption=msg)
+                                    with contextlib.suppress(Exception):
+                                        if hasattr(self.notifier, 'record_trade'):
+                                            self.notifier.record_trade(cid, close_ev)
                                 elif hasattr(self.notifier, 'create_and_send_trade_card') and hasattr(self.notifier, 'create_and_send_candle_chart'):
                                     # Fallback: enviar ambas imágenes por separado, usando el mensaje de cierre solo en la primera
                                     await self.notifier.create_and_send_candle_chart(cid, close_ev, thread_key, caption=msg)
                                     await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key, caption=None)
+                                    with contextlib.suppress(Exception):
+                                        if hasattr(self.notifier, 'record_trade'):
+                                            self.notifier.record_trade(cid, close_ev)
                                 else:
                                     # Fallback: enviar texto si no hay soporte de imagen
                                     if hasattr(self.notifier, 'send_to_chat_thread'):
@@ -376,6 +389,9 @@ class App:
                                         await self.notifier.send_to_chat(cid, msg)
                                     else:
                                         await self.notifier.send_text(msg)
+                                    with contextlib.suppress(Exception):
+                                        if hasattr(self.notifier, 'record_trade'):
+                                            self.notifier.record_trade(cid, close_ev)
                             except Exception:
                                 # En error al crear/enviar imagen, enviar texto como respaldo
                                 try:
@@ -475,6 +491,12 @@ class App:
         for cid, pmu in list(self.pm_by_user.items()):
             events = pmu.on_price(symbol, last, bid=None, ask=None)
             for ev in events:
+                # Filtrar TRAIL_UPDATE para evitar spam; mantener solo TP parciales y cierres
+                try:
+                    if str(ev.get('type') or '').upper() == 'TRAIL_UPDATE':
+                        continue
+                except Exception:
+                    pass
                 # Fallback offline: si ejecución real no está activa y qty no conocida, asumir 1 unidad
                 try:
                     if not self.cfg.execute_orders:
@@ -1179,6 +1201,30 @@ class App:
                     meta_open = {"interval": tf, "entry": price, "entry_at": op_id}
                     market = str(self.cfg.market).lower()
                     meta_open["category"] = market
+                    # Capturar EMA55 (ema_slow) en la entrada para TSL inicial basado en EMA55
+                    try:
+                        ema55_val = None
+                        if sig.get('ema_slow') is not None:
+                            ema55_val = float(sig.get('ema_slow'))
+                        else:
+                            cond_last = getattr(strat, 'last_condition', None)
+                            if isinstance(cond_last, dict) and cond_last.get('ema_slow') is not None:
+                                ema55_val = float(cond_last.get('ema_slow'))
+                    except Exception:
+                        ema55_val = None
+                    if ema55_val is not None and ema55_val > 0:
+                        meta_open["ema55_entry"] = float(ema55_val)
+                        # TSL inicial: 1.5% respecto a EMA55 según lado
+                        try:
+                            side_tmp = 'long' if stype == 'BUY' else 'short'
+                            if side_tmp == 'long':
+                                meta_open["trail_stop"] = float(ema55_val) * (1.0 - 0.015)
+                            else:
+                                meta_open["trail_stop"] = float(ema55_val) * (1.0 + 0.015)
+                            meta_open["trail_updated_at"] = int(time.time())
+                            meta_open["trail_init_source"] = "ema55_1.5pct"
+                        except Exception:
+                            pass
                     # Trailing/TP params from config
                     try:
                         meta_open["tp1_pct"] = float(getattr(self.cfg, 'tp1_pct', 0.02))

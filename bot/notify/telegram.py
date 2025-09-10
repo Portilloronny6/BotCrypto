@@ -434,6 +434,49 @@ class TelegramNotifier:
                         parts.append(f"Duración: {dur_s}")
                     lines.append("\n".join(parts))
                 lines.append(f"Entrada: {entry}  →  Salida: <b>{exitp}</b>")
+                # TPs y Trailing final
+                try:
+                    tp1_pct = float((meta or {}).get('tp1_pct') or (meta or {}).get('TP1_PCT') or 0.02)
+                    tp2_pct = float((meta or {}).get('tp2_pct') or (meta or {}).get('TP2_PCT') or 0.05)
+                    trailing_type = str((meta or {}).get('trailing_type') or 'percent').lower()
+                    trail_pct = float((meta or {}).get('trail_pct') or 0.015)
+                    chand_k = float((meta or {}).get('chandelier_k') or 3.0)
+                    atr_entry = (meta or {}).get('atr') or (meta or {}).get('atr_entry')
+                    try:
+                        atr_entry = float(atr_entry) if atr_entry is not None else None
+                    except Exception:
+                        atr_entry = None
+                    tp1_done = bool((meta or {}).get('tp1_done', False))
+                    tp2_done = bool((meta or {}).get('tp2_done', False))
+                    e = float(entry) if entry is not None else None
+                    if e and e > 0:
+                        if str(side).lower() in ('short', 'sell'):
+                            tp1_price = e * (1.0 - tp1_pct)
+                            tp2_price = e * (1.0 - tp2_pct)
+                        else:
+                            tp1_price = e * (1.0 + tp1_pct)
+                            tp2_price = e * (1.0 + tp2_pct)
+                        lines.append(f"🎯 TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '❌'}  |  🎯 TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '❌'}")
+                    trail_final = (meta or {}).get('trail_stop')
+                    if trail_final is not None:
+                        try:
+                            lines.append(f"🏹 TSL final: <b>{_fmt_num(float(trail_final))}</b>")
+                        except Exception:
+                            lines.append(f"🏹 TSL final: <b>{trail_final}</b>")
+                except Exception:
+                    pass
+                # Motivo de cierre (si disponible)
+                try:
+                    reason_key = str((ev.get('reason') or '')).upper()
+                    reason_h = {
+                        'TRAIL_STOP': 'Trailing stop',
+                        'OPPOSITE_CONDITION': 'Condición contraria',
+                        'CLOSE_CONDITION': 'Condición de cierre',
+                    }.get(reason_key)
+                    if reason_h:
+                        lines.append(f"📕 Motivo: <b>{reason_h}</b>")
+                except Exception:
+                    pass
                 if pnl_pct is not None:
                     sign = "+" if float(pnl) > 0 else ("" if float(pnl) == 0 else "")
                     lines.append(f"PnL: <b>{pnl} USDT</b>  ({pnl_pct:.2f}%)\nResultado: <b>{outcome}</b>")
@@ -3529,6 +3572,14 @@ class TelegramNotifier:
             except Exception:
                 tp1_price = tp2_price = trail_price = None
 
+            # Si meta ya tiene un trail_stop (p. ej., inicial desde EMA55), preferirlo para graficar
+            try:
+                tr_meta = (meta or {}).get('trail_stop')
+                if tr_meta is not None:
+                    trail_price = float(tr_meta)
+            except Exception:
+                pass
+
             # Si es un update de trailing, usar el nivel dinámico del evento y etiqueta especial
             trail_label = None
             try:
@@ -4965,6 +5016,17 @@ class TelegramNotifier:
             except Exception:
                 return None
 
+        def _ts_str(ts: Optional[int]) -> Optional[str]:
+            try:
+                if ts is None:
+                    return None
+                t = int(ts)
+                if t > 10_000_000_000:
+                    t //= 1000
+                return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+            except Exception:
+                return None
+
         lines = ["📂 <b>Trades</b>:\n"]
         for p in positions:
             if not _get(p, "open", True):
@@ -5021,7 +5083,60 @@ class TelegramNotifier:
                     delta_s = f"\nΔ={pct:+.2f}%"
             except Exception:
                 pass
+
+            # Cálculo de TP1/TP2 y Trailing Stop
+            tp1_line = tp2_line = tsl_line = ""
+            try:
+                e = float(entry) if entry is not None else None
+                tp1_pct = float((meta or {}).get("tp1_pct") or (meta or {}).get("TP1_PCT") or 0.02)
+                tp2_pct = float((meta or {}).get("tp2_pct") or (meta or {}).get("TP2_PCT") or 0.05)
+                trailing_type = str((meta or {}).get("trailing_type") or "percent").lower()
+                trail_pct = float((meta or {}).get("trail_pct") or 0.015)
+                chand_k = float((meta or {}).get("chandelier_k") or 3.0)
+                atr_entry = (meta or {}).get("atr") or (meta or {}).get("atr_entry")
+                try:
+                    atr_entry = float(atr_entry) if atr_entry is not None else None
+                except Exception:
+                    atr_entry = None
+                tp1_done = bool((meta or {}).get("tp1_done", False))
+                tp2_done = bool((meta or {}).get("tp2_done", False))
+                trail_cur = (meta or {}).get("trail_stop")
+                trail_updated = (meta or {}).get("trail_updated_at")
+                if e and e > 0:
+                    if str(side).lower() == 'short':
+                        tp1_price = e * (1.0 - tp1_pct)
+                        tp2_price = e * (1.0 - tp2_pct)
+                        trail_init = e * (1.0 + trail_pct) if trailing_type == 'percent' else (
+                            (e + chand_k * atr_entry) if atr_entry is not None else None)
+                    else:
+                        tp1_price = e * (1.0 + tp1_pct)
+                        tp2_price = e * (1.0 + tp2_pct)
+                        trail_init = e * (1.0 - trail_pct) if trailing_type == 'percent' else (
+                            (e - chand_k * atr_entry) if atr_entry is not None else None)
+                    tp1_line = f"TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '❌'}"
+                    tp2_line = f"TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '❌'}"
+                # Trailing actual
+                if trail_cur is not None:
+                    try:
+                        tsl_val = float(trail_cur)
+                        tsl_s = _fmt_num(tsl_val)
+                    except Exception:
+                        tsl_s = str(trail_cur)
+                    ts_s = _ts_str(trail_updated)
+                    tsl_line = f"TSL: {tsl_s}" + (f"  ·  Últ. act.: {ts_s}" if ts_s else "")
+                elif e and e > 0:
+                    # mostrar stop inicial si no hay trailing actual
+                    if 'trail_init' in locals() and (trail_init is not None):
+                        tsl_line = f"TSL inicial: {_fmt_num(trail_init)}"
+            except Exception:
+                pass
+
+            # Render
             lines.append(f"• <b>{sym}</b> ({side}){iv_s}{en_s}{delta_s}\n")
+            if tp1_line or tp2_line:
+                lines.append(f"   {tp1_line}  |  {tp2_line}")
+            if tsl_line:
+                lines.append(f"   {tsl_line}")
         return "\n".join(lines)
 
     @staticmethod
