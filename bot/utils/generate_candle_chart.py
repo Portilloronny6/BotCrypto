@@ -26,8 +26,8 @@ Color = {
     "ema10": "#00BCD4",
     "ema55": "#FFC107",
     # Color destacado para Entrada/Salida
-    "open": "#FF00FF",
-    "close": "#860009",
+    "open": "#04ff00",
+    "close": "#f70718",
     # LazyBear four tones (brighter, cleaner)
     "lb_green_light": "#00D66B",  # positive & rising
     "lb_green_dark": "#06500B",  # positive & falling
