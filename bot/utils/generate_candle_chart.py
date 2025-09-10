@@ -255,7 +255,7 @@ def generate_candle_chart(
     entry_label = None
     if x_ent is not None and ent_p is not None:
         entry_label = f"Entrada {side_disp}" if side_disp else "Entrada"
-        _annotate_trade(ax1, x_ent, float(ent_p), entry_label, color="#00E676", xytext=(5, 18 if same_bar else 10), show_label=False)
+        _annotate_trade(ax1, x_ent, float(ent_p), entry_label, color="#f5bb00", xytext=(5, 18 if same_bar else 10), show_label=False)
     exit_label = None
     if x_ext is not None and ext_p is not None:
         exit_label = "Salida"
