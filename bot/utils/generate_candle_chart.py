@@ -25,11 +25,14 @@ Color = {
     "down": "#F44336",
     "ema10": "#00BCD4",
     "ema55": "#FFC107",
+    # Color destacado para Entrada/Salida
+    "open": "#FF00FF",
+    "close": "#860009",
     # LazyBear four tones (brighter, cleaner)
     "lb_green_light": "#00D66B",  # positive & rising
-    "lb_green_dark": "#06500B",   # positive & falling
-    "lb_red_light": "#FF1010",    # negative & falling (more negative)
-    "lb_red_dark": "#6C0000",     # negative & rising (toward zero)
+    "lb_green_dark": "#06500B",  # positive & falling
+    "lb_red_light": "#FF1010",  # negative & falling (more negative)
+    "lb_red_dark": "#6C0000",  # negative & rising (toward zero)
     "adx": "#9FA8DA",
     "title": "#dfe6ee",
     "ticks": "#9fb3c8",
@@ -87,15 +90,15 @@ def _annotate_trade(ax, x_idx: Optional[int], price: Optional[float], label: str
                     color: str = "#ffffff", xytext: tuple[int, int] = (5, 8), show_label: bool = True):
     if x_idx is None or price is None or math.isnan(price):
         return
-    # Punto indicativo en el gráfico
-    ax.scatter([x_idx], [price], color=color, s=30, zorder=6, edgecolor="none")
-    # Etiqueta opcional (por defecto True); podremos desactivarla para evitar que tape precios
-    if show_label:
-        ax.annotate(
-            label, (x_idx, price), xytext=xytext, textcoords="offset points",
-            color=color, fontsize=9,
-            bbox=dict(boxstyle="round,pad=0.25", fc="#1f2a33", ec=color, lw=0.6)
-        )
+    # Punto indicativo en el gráfico (más grande y con borde para resaltar)
+    ax.scatter([x_idx], [price], color=color, s=52, zorder=7, edgecolor="#000000", linewidths=0.6)
+
+    ax.annotate(
+        (label if show_label else ""), (x_idx, price), xytext=xytext, textcoords="offset points",
+        color=color if show_label else color,
+        fontsize=9,
+        bbox=(dict(boxstyle="round,pad=0.25", fc="#1f2a33", ec=color, lw=0.6) if show_label else None),
+    )
 
 
 def _find_index_by_ts(t_series: list, ts_ms: int) -> Optional[int]:
@@ -111,20 +114,20 @@ def _find_index_by_ts(t_series: list, ts_ms: int) -> Optional[int]:
 
 
 def generate_candle_chart(
-    *,
-    symbol: str,
-    interval: str,
-    category: str = "spot",
-    limit: int = 200,
-    entry: Optional[Tuple[int, float]] = None,   # (ts_ms, price)
-    exit: Optional[Tuple[int, float]] = None,    # (ts_ms, price)
-    side: Optional[str] = None,                  # long/short/spot/None
-    outfile: Optional[str] = None,
-    candles: Optional[List[Dict]] = None,
-    tp1: Optional[float] = None,
-    tp2: Optional[float] = None,
-    trail: Optional[float] = None,
-    trail_label: Optional[str] = None,
+        *,
+        symbol: str,
+        interval: str,
+        category: str = "spot",
+        limit: int = 200,
+        entry: Optional[Tuple[int, float]] = None,  # (ts_ms, price)
+        exit: Optional[Tuple[int, float]] = None,  # (ts_ms, price)
+        side: Optional[str] = None,  # long/short/spot/None
+        outfile: Optional[str] = None,
+        candles: Optional[List[Dict]] = None,
+        tp1: Optional[float] = None,
+        tp2: Optional[float] = None,
+        trail: Optional[float] = None,
+        trail_label: Optional[str] = None,
 ) -> str:
     """Genera un PNG con velas+EMA(10/55) y paneles de LazyBear y ADX.
 
@@ -171,7 +174,7 @@ def generate_candle_chart(
 
     # Panel 2: ADX (izq) + LazyBear (der) con ejes gemelos
     ax2 = plt.subplot(gs[1], sharex=ax1)
-    ax2.set_facecolor(Color["bg"]) 
+    ax2.set_facecolor(Color["bg"])
     ax2.grid(True, color=Color["grid"], alpha=0.35, linestyle="--", linewidth=0.5)
     # ADX izquierda
     ax2.plot(range(len(adx_s)), adx_s, color=Color["adx"], linewidth=1.2, label="ADX(14)", zorder=3)
@@ -221,10 +224,12 @@ def generate_candle_chart(
     if trail is not None and not math.isnan(float(trail)):
         y = float(trail)
         trail_line_handle = ax1.axhline(y, color="#FF7043", linestyle=(0, (2, 2)), linewidth=1.2, alpha=0.45, zorder=1)
-        right_label = f"{trail_label} {_fmt_num(y)}" if (trail_label is not None and len(str(trail_label)) > 0) else f"TSL {_fmt_num(y)}"
+        right_label = f"{trail_label} {_fmt_num(y)}" if (
+                    trail_label is not None and len(str(trail_label)) > 0) else f"TSL {_fmt_num(y)}"
         ax1.text(n - 0.5, y, right_label, color="#FFAB91", fontsize=8, ha="right", va="top", alpha=0.9,
                  bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#E64A19", alpha=0.35))
-        trail_legend_label = f"{trail_label} @ {_fmt_num(y)}" if (trail_label is not None and len(str(trail_label)) > 0) else f"TSL @ {_fmt_num(y)}"
+        trail_legend_label = f"{trail_label} @ {_fmt_num(y)}" if (
+                    trail_label is not None and len(str(trail_label)) > 0) else f"TSL @ {_fmt_num(y)}"
 
     # 5) Anotaciones de entrada/salida en panel 1
     side_disp = None
@@ -255,11 +260,13 @@ def generate_candle_chart(
     entry_label = None
     if x_ent is not None and ent_p is not None:
         entry_label = f"Entrada {side_disp}" if side_disp else "Entrada"
-        _annotate_trade(ax1, x_ent, float(ent_p), entry_label, color="#f5bb00", xytext=(5, 18 if same_bar else 10), show_label=False)
+        _annotate_trade(ax1, x_ent, float(ent_p), entry_label, color=Color["open"], xytext=(5, 18 if same_bar else 10),
+                        show_label=False)
     exit_label = None
     if x_ext is not None and ext_p is not None:
         exit_label = "Salida"
-        _annotate_trade(ax1, x_ext, float(ext_p), exit_label, color="#FF7043", xytext=(-5, -20 if same_bar else -12), show_label=False)
+        _annotate_trade(ax1, x_ext, float(ext_p), exit_label, color=Color["close"],
+                        xytext=(-5, -20 if same_bar else -12), show_label=False)
 
     # Construir leyenda con EMA y (opcional) Entrada/Salida
     handles = [ema10_line, ema55_line]
@@ -268,14 +275,15 @@ def generate_candle_chart(
         handles.append(Line2D([0], [0], color="#FF7043", linestyle=(0, (2, 2))))
         labels.append(trail_legend_label)
     if entry_label:
-        handles.append(Line2D([0], [0], color="#00E676", marker="o", linestyle="None"))
+        handles.append(Line2D([0], [0], color=Color["open"], marker="o", linestyle="None"))
         entry_label_full = f"{entry_label} @ {_fmt_num(ent_p)}" if ent_p is not None else entry_label
         labels.append(entry_label_full)
     if exit_label:
-        handles.append(Line2D([0], [0], color="#FF7043", marker="o", linestyle="None"))
+        handles.append(Line2D([0], [0], color=Color["close"], marker="o", linestyle="None"))
         exit_label_full = f"{exit_label} @ {_fmt_num(ext_p)}" if ext_p is not None else exit_label
         labels.append(exit_label_full)
-    leg = ax1.legend(handles=handles, labels=labels, loc="upper left", fontsize=8, facecolor="#15202b", edgecolor="#2b3a48", framealpha=0.9, labelcolor="#ffffff")
+    leg = ax1.legend(handles=handles, labels=labels, loc="upper left", fontsize=8, facecolor="#15202b",
+                     edgecolor="#2b3a48", framealpha=0.9, labelcolor="#ffffff")
     try:
         for txt in leg.get_texts():
             txt.set_color("#ffffff")
