@@ -295,6 +295,13 @@ class PositionManager:
                 # Mantener qty alineada al remanente para cálculos de fees/pnl en cierre
                 meta["qty"] = qty_remain
             p.meta = meta
+            # Ensure TP partial events carry freshest meta (e.g., updated trail_stop)
+            try:
+                for _ev in events:
+                    if (_ev.get("type") == "TP_PARTIAL") and (_ev.get("symbol") == p.symbol):
+                        _ev["meta"] = meta
+            except Exception:
+                pass
         return events
 
     def close(self, symbol: str, interval: str, exit_price: float, closed_at: Optional[int] = None) -> Optional[dict]:

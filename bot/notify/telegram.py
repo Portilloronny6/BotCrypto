@@ -456,7 +456,8 @@ class TelegramNotifier:
                         else:
                             tp1_price = e * (1.0 + tp1_pct)
                             tp2_price = e * (1.0 + tp2_pct)
-                        lines.append(f"🎯 TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '❌'}  |  🎯 TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '❌'}")
+                        lines.append(
+                            f"🎯 TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '❌'}  |  🎯 TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '❌'}")
                     trail_final = (meta or {}).get('trail_stop')
                     if trail_final is not None:
                         try:
@@ -3842,7 +3843,8 @@ class TelegramNotifier:
                     leverage=float(lev) if lev is not None else 1.0,
                     roi_pct=float(roi),
                     entry_price=float(entry_price) if entry_price is not None else 0.0,
-                    current_price=float((ev.get('exit') if ev.get('exit') is not None else (ev.get('price') if ev.get('price') is not None else 0.0))),
+                    current_price=float((ev.get('exit') if ev.get('exit') is not None else (
+                        ev.get('price') if ev.get('price') is not None else 0.0))),
                     timeframe=str(tf2),
                     bot_msg=card_msg,
                     outfile=card_path,
@@ -4743,6 +4745,18 @@ class TelegramNotifier:
             if pct_exec is not None:
                 lines.append(f"• Ejecutado: <b>{pct_exec:.2f}%</b>")
 
+            # Añadir Trailing Stop actual si está disponible en meta
+            try:
+                trail_cur = (meta or {}).get('trail_stop')
+                if trail_cur is not None:
+                    try:
+                        tsl_val = float(trail_cur)
+                        lines.append(f"• TSL actual: <b>{_fmt_num(tsl_val)}</b>")
+                    except Exception:
+                        lines.append(f"• TSL actual: <b>{trail_cur}</b>")
+            except Exception:
+                pass
+
             # Calcular PnL (bruto y neto si corresponde)
             pnl_bruto = None
             pnl_neto = None
@@ -5080,7 +5094,7 @@ class TelegramNotifier:
                     except Exception:
                         lev_mult = 1.0
                     pct = pct * lev_mult
-                    delta_s = f"\nΔ={pct:+.2f}%"
+                    delta_s = f"\nROI={pct:+.2f}%"
             except Exception:
                 pass
 
@@ -5113,8 +5127,8 @@ class TelegramNotifier:
                         tp2_price = e * (1.0 + tp2_pct)
                         trail_init = e * (1.0 - trail_pct) if trailing_type == 'percent' else (
                             (e - chand_k * atr_entry) if atr_entry is not None else None)
-                    tp1_line = f"TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '❌'}"
-                    tp2_line = f"TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '❌'}"
+                    tp1_line = f"TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '➖'}"
+                    tp2_line = f"TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '➖'}"
                 # Trailing actual
                 if trail_cur is not None:
                     try:
@@ -5123,7 +5137,7 @@ class TelegramNotifier:
                     except Exception:
                         tsl_s = str(trail_cur)
                     ts_s = _ts_str(trail_updated)
-                    tsl_line = f"TSL: {tsl_s}" + (f"  ·  Últ. act.: {ts_s}" if ts_s else "")
+                    tsl_line = f"TSL: {tsl_s}" + (f"  ·  Últ. act.: {ts_s}\n" if ts_s else "\n")
                 elif e and e > 0:
                     # mostrar stop inicial si no hay trailing actual
                     if 'trail_init' in locals() and (trail_init is not None):
@@ -5132,11 +5146,11 @@ class TelegramNotifier:
                 pass
 
             # Render
-            lines.append(f"• <b>{sym}</b> ({side}){iv_s}{en_s}{delta_s}\n")
+            lines.append(f"• <b>{sym}</b> ({side}){iv_s}{en_s}{delta_s}")
             if tp1_line or tp2_line:
-                lines.append(f"   {tp1_line}  |  {tp2_line}")
+                lines.append(f"{tp1_line}\n{tp2_line}")
             if tsl_line:
-                lines.append(f"   {tsl_line}")
+                lines.append(f"{tsl_line}")
         return "\n".join(lines)
 
     @staticmethod
