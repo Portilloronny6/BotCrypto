@@ -7,7 +7,7 @@ class PositionManager:
     def __init__(self):
         self.positions: Dict[str, List[Position]] = {}
         # Estadísticas: {symbol: {tf: {side: {pos, neg, even}}}}
-        # side ∈ {"long","short"}; tf es la temporalidad (p.ej. "1m").
+        # side ∈ {"long","short"}; tf es la temporalidad (p.ej. "1m")
         self.stats: Dict[str, Dict[str, Dict[str, Dict[str, int]]]] = {}
 
     def add(self, symbol: str, side: str, tp: Optional[float], sl: Optional[float],
