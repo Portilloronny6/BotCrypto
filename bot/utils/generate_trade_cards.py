@@ -8,12 +8,14 @@ BG2 = (14, 18, 24)
 
 
 def try_font(size):
-    for name in ["DejaVuSans.ttf", "Arial.ttf", "FreeSans.ttf"]:
-        try:
-            return ImageFont.truetype(name, size)
-        except:
-            continue
-    return ImageFont.load_default()
+    here = os.path.dirname(os.path.abspath(__file__))
+    base_dir = os.path.abspath(os.path.join(here, ".."))
+    font_path = os.path.join(base_dir, "assets", "fonts", "FreeSans.otf")
+    try:
+        return ImageFont.truetype(font_path, size)
+    except Exception as e:
+        print(f"[font] Error al cargar {font_path}: {e}")
+        return ImageFont.load_default()
 
 
 def draw_grid(draw, spacing=60, color=(24, 32, 40), alpha=80):
@@ -27,13 +29,20 @@ def rounded_rectangle(draw, xy, radius, fill, outline=None, width=1):
     draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
 
 
-def draw_chip(draw, text, xy, fill=(24, 36, 48), fg=(180, 255, 200), pad=(20, 8), font_size=38):
+def draw_chip(draw, text, xy, fill=(24, 36, 48), fg=(180, 255, 200), pad=(24, 14), font_size=38):
     f = try_font(font_size)
-    bbox = draw.textbbox((0, 0), text, font=f)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    # Measure text bounding box relative to (0,0)
+    left, top, right, bottom = draw.textbbox((0, 0), text, font=f)
+    tw, th = right - left, bottom - top
     x, y = xy
-    rounded_rectangle(draw, (x, y, x + tw + pad[0] * 2, y + th + pad[1] * 2), 20, fill=fill)
-    draw.text((x + pad[0], y + pad[1]), text, font=f, fill=fg)
+    chip_w = tw + pad[0] * 2
+    chip_h = th + pad[1] * 2
+    # Draw pill
+    rounded_rectangle(draw, (x, y, x + chip_w, y + chip_h), 20, fill=fill)
+    # Center text within the pill accounting for font metrics (top may be negative)
+    tx = x + (chip_w - tw) / 2 - left
+    ty = y + (chip_h - th) / 2 - top
+    draw.text((tx, ty), text, font=f, fill=fg)
 
 
 def paste_icon_center(bg, icon_path, center_xy, target_size=260):
@@ -105,6 +114,7 @@ def generate_trade_card_with_icons(
 
     # Prices
     y = 640
+
     def _fmt_price(p):
         try:
             x = float(p)
@@ -116,6 +126,7 @@ def generate_trade_card_with_icons(
                 return f"{x:.2f}"
         except Exception:
             return str(p)
+
     draw.text((64, y), "Precio de entrada", font=font_label, fill=(150, 170, 190))
     draw.text((64, y + 60), _fmt_price(entry_price), font=font_sym, fill=(255, 255, 255))
     draw.text((64, y + 180), "Precio actual", font=font_label, fill=(150, 170, 190))

@@ -81,7 +81,8 @@ class TelegramNotifier:
     user_market_updates_enabled: Dict[int, bool] = field(default_factory=dict)
     # Símbolos y TF disponibles en el flujo de configuración (se sobreescriben desde App)
     allowed_symbols: List[str] = field(
-        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XAUTUSDT", "SOLUSDT", "XRPUSDT"])
+        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT",
+                                 "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT"])
     tf_choices: List[Tuple[str, str]] = field(
         default_factory=lambda: [("1m", "1m"), ("5m", "5m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"),
                                  ("1w", "1w"),
@@ -2323,7 +2324,8 @@ class TelegramNotifier:
         # UI de Alertas (mínimo viable)
         # ==============================
         syms_alerts = [s for s in self.allowed_symbols if
-                       s in {"BTCUSDT", "ETHUSDT", "BNBUSDT", "XAUTUSDT", "SOLUSDT", "XRPUSDT"}]
+                       s in {"BTCUSDT", "ETHUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "TRXUSDT",
+                             "ADAUSDT", "HYPEUSDT", "AVAXUSDT"}]
         _pending_alert: Dict[int, Dict[str, str]] = {}
 
         def _build_alerts_symbols_kb() -> InlineKeyboardMarkup:
@@ -4739,9 +4741,9 @@ class TelegramNotifier:
                 f"• Precio: <b>{price}</b>",
             ]
             if qty is not None:
-                lines.append(f"• Cantidad ejecutada: <b>{qty}</b>")
+                lines.append(f"• Cantidad ejecutada: <b>{_fmt_num(qty)}</b>")
             if qrem is not None:
-                lines.append(f"• Remanente: <b>{qrem}</b>")
+                lines.append(f"• Remanente: <b>{_fmt_num(qrem)}</b>")
             if pct_exec is not None:
                 lines.append(f"• Ejecutado: <b>{pct_exec:.2f}%</b>")
 
@@ -4948,6 +4950,39 @@ class TelegramNotifier:
                     (entry - chand_k * atr_entry) if (atr_entry is not None) else None)
         else:
             tp1_price = tp2_price = trail_price = None
+
+        # Preferir SIEMPRE el nivel real del trailing si está disponible (como en la gráfica)
+        real_trail = None
+        # 1) Nivel enviado explícitamente en el evento (por ejemplo, TRAIL_UPDATE)
+        try:
+            tr_ev = ev.get('trail')
+            if tr_ev is not None:
+                real_trail = float(tr_ev)
+        except Exception:
+            real_trail = None
+        # 2) Meta de la posición (p. ej., inicial desde EMA55 o actualizado por el motor)
+        if real_trail is None:
+            try:
+                trm = meta.get('trail_stop')
+                if trm is not None:
+                    real_trail = float(trm)
+            except Exception:
+                real_trail = None
+        # 3) Si no hay trail en meta, aproximar el real pre-TP1 desde EMA55 de entrada
+        if real_trail is None:
+            try:
+                ema55_entry = meta.get('ema55_entry')
+                ema55_entry = float(ema55_entry) if ema55_entry is not None else None
+            except Exception:
+                ema55_entry = None
+            if ema55_entry is not None:
+                if side == 'short':
+                    real_trail = float(ema55_entry) * (1.0 + 0.015)
+                else:
+                    real_trail = float(ema55_entry) * (1.0 - 0.015)
+        # 4) Fallback: usar el teórico si no hay real
+        trail_price_disp = real_trail if real_trail is not None else trail_price
+
         # Build lines (nuevo formato)
         sgn = '-' if side == 'short' else '+'
         lines = [
@@ -4961,11 +4996,11 @@ class TelegramNotifier:
             f"• 🎯 TP2: al {sgn}{disp_tp2_pct * 100:.2f}% el {tp2_frac * 100:.0f}% → {_fmt_num(tp2_price) if tp2_price else '—'}")
         if trailing_type == 'percent':
             lines.append(
-                f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
+                f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial {_fmt_num(trail_price_disp) if trail_price_disp else '—'}")
         else:
             if atr_entry is not None:
                 lines.append(
-                    f"• 🏹 Trailing: chandelier k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} → Stop inicial {_fmt_num(trail_price) if trail_price else '—'}")
+                    f"• 🏹 Trailing: chandelier k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} → Stop inicial {_fmt_num(trail_price_disp) if trail_price_disp else '—'}")
             else:
                 lines.append(
                     f"• 🏹 Trailing: chandelier k={chand_k:.2f} → ATR no disponible en la entrada (stop dinámico al avanzar)")
