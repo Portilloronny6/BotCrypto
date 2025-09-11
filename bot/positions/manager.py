@@ -149,7 +149,7 @@ class PositionManager:
                     trail_stop = float(ema55_entry) * (1.0 - 0.015)
                 else:
                     # Post-TP1 (o sin ema55 disponible): usar trailing por % y anclar a BE
-                    be_lvl = float(entry) * (1.0 + 0.003) if tp1_done else (be_level if be_level is not None else None)
+                    be_lvl = float(entry) * (1.0 + 0.002) if tp1_done else (be_level if be_level is not None else None)
                     if trailing_type == 'percent':
                         trail_stop = peak * (1.0 - float(trail_pct))
                     elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
@@ -159,7 +159,7 @@ class PositionManager:
                         trail_stop = max(float(trail_stop), float(be_lvl)) if trail_stop is not None else float(be_lvl)
                     # Si acabamos de alcanzar TP1, forzar BE exacto
                     if (not had_tp1) and tp1_done:
-                        trail_stop = float(entry) * (1.0 + 0.003)
+                        trail_stop = float(entry) * (1.0 + 0.002)
                         be_lvl = float(trail_stop)
                 # Evaluar STOP/UPDATE
                 if trail_stop is not None:
@@ -185,7 +185,7 @@ class PositionManager:
                                 try:
                                     meta = dict(meta)
                                     meta["be_locked"] = True
-                                    meta["be_level"] = float(entry) * (1.0 + 0.003)
+                                    meta["be_level"] = float(entry) * (1.0 + 0.002)
                                 except Exception:
                                     pass
                             # timestamp
@@ -214,7 +214,7 @@ class PositionManager:
                     trail_stop = float(ema55_entry) * (1.0 + 0.015)
                 else:
                     # Post-TP1: trailing % anclado a BE (no aflojar por encima de BE)
-                    be_lvl = float(entry) * (1.0 - 0.003) if tp1_done else (be_level if be_level is not None else None)
+                    be_lvl = float(entry) * (1.0 - 0.002) if tp1_done else (be_level if be_level is not None else None)
                     if trailing_type == 'percent':
                         trail_stop = trough * (1.0 + float(trail_pct))
                     elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
@@ -224,7 +224,7 @@ class PositionManager:
                         trail_stop = min(float(trail_stop), float(be_lvl)) if trail_stop is not None else float(be_lvl)
                     # Si acabamos de alcanzar TP1, forzar BE exacto
                     if (not had_tp1) and tp1_done:
-                        trail_stop = float(entry) * (1.0 - 0.003)
+                        trail_stop = float(entry) * (1.0 - 0.002)
                         be_lvl = float(trail_stop)
                 if trail_stop is not None:
                     if last >= trail_stop:
@@ -248,7 +248,7 @@ class PositionManager:
                                 try:
                                     meta = dict(meta)
                                     meta["be_locked"] = True
-                                    meta["be_level"] = float(entry) * (1.0 - 0.003)
+                                    meta["be_level"] = float(entry) * (1.0 - 0.002)
                                 except Exception:
                                     pass
                             try:
@@ -272,9 +272,9 @@ class PositionManager:
             if (not had_tp1) and tp1_done:
                 try:
                     if side == 'long':
-                        be_val = float(entry) * (1.0 + 0.003)
+                        be_val = float(entry) * (1.0 + 0.002)
                     else:
-                        be_val = float(entry) * (1.0 - 0.003)
+                        be_val = float(entry) * (1.0 - 0.002)
                     meta = dict(meta)
                     meta["be_locked"] = True
                     meta["be_level"] = float(be_val)
@@ -354,12 +354,22 @@ class PositionManager:
         fees_total = float(fee_open + fee_close)
         # PnL total bruto y neto (teniendo en cuenta la cantidad)
         pnl_total_bruto = float(pnl_bruto * qty_effective)
-        pnl_neto = float(pnl_total_bruto - fees_total)
+        pnl_ex_fees = float(pnl_total_bruto - fees_total)
+        # Funding (futuros): positivo = gasto, negativo = rebaja
+        funding = 0.0
+        try:
+            f = (meta or {}).get("funding_usdt")
+            if f is not None:
+                funding = float(f)
+        except Exception:
+            funding = 0.0
+        # PnL neto final incluyendo funding (change ≈ cashFlow + funding - fee)
+        pnl_neto = float(pnl_ex_fees + funding)
         # actualizar estadísticas por símbolo/TF/lado (acumular neto para "número real")
         tf = str((meta or {}).get("interval") or interval or "ALL")
         side_key = 'long' if side == 'long' else 'short'
         bucket = self.stats.setdefault(symbol, {}).setdefault(tf, {}).setdefault(side_key, {"pos": 0, "neg": 0, "even": 0, "pnl": 0.0})
-        # Clasificar por PnL NETO (después de tarifas). Usa un epsilon para valores casi cero.
+        # Clasificar por PnL NETO final (con funding). Usa un epsilon para valores casi cero.
         eps = 1e-9
         if pnl_neto > eps:
             bucket["pos"] += 1
@@ -376,13 +386,16 @@ class PositionManager:
         except Exception:
             # fallback por si valores corruptos
             bucket["pnl"] = float(pnl_neto)
-        # actualizar meta con info de fees
+        # actualizar meta con info de fees/funding
         meta = dict(meta)
         if closed_at is not None:
             meta["exit_at"] = closed_at
         meta["fees_open"] = round(fee_open, 8)
         meta["fees_close"] = round(fee_close, 8)
         meta["fees_total"] = round(fees_total, 8)
+        # Replicar funding aplicado en meta para auditoría
+        if "funding_usdt" not in meta:
+            meta["funding_usdt"] = round(funding, 8)
         if offline:
             meta["offline"] = True
         # evento de salida
@@ -392,10 +405,11 @@ class PositionManager:
             "side": side,
             "entry": round(entry, 8),
             "exit": float(exit_price),
-            # Conservamos pnl (bruto) para compatibilidad y añadimos pnl_net
+            # Conservamos pnl (bruto) para compatibilidad y añadimos pnl_net final
             "pnl": round(pnl_total_bruto, 6),
             "pnl_net": round(pnl_neto, 6),
             "fees": round(fees_total, 8),
+            "funding": round(funding, 8),
             "outcome": outcome,
             "meta": meta,
         }

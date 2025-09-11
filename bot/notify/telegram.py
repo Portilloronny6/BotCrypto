@@ -394,7 +394,7 @@ class TelegramNotifier:
                 exitp = ev.get('exit')
                 pnl = ev.get('pnl')
                 outcome = str(ev.get('outcome', '')).upper()
-                icon = {"POS": "✅", "NEG": "❌", "EVEN": "➖"}.get(outcome, "ℹ️")
+                icon = {"POS": "🟢", "NEG": "🔴", "EVEN": "➖"}.get(outcome, "ℹ️")
                 ent_t = meta.get('entry_at')
                 ext_t = meta.get('exit_at')
                 ent_s = _ts_to_str(ent_t)
@@ -458,7 +458,7 @@ class TelegramNotifier:
                             tp1_price = e * (1.0 + tp1_pct)
                             tp2_price = e * (1.0 + tp2_pct)
                         lines.append(
-                            f"🎯 TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '❌'}  |  🎯 TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '❌'}")
+                            f"🎯 TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '➖'}\n🎯 TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '➖'}")
                     trail_final = (meta or {}).get('trail_stop')
                     if trail_final is not None:
                         try:
@@ -1473,11 +1473,14 @@ class TelegramNotifier:
                             meta = {}
                         sym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None) or '?'
                         tf = meta.get('interval') if isinstance(meta, dict) else None
-                        # Fila con dos botones: Card y (si exec habilitado) Cerrar
+                        # Fila con botones: Card, Gráfica y (si exec habilitado) Cerrar
                         row: List[InlineKeyboardButton] = []
                         # Botón de tarjeta
                         row.append(InlineKeyboardButton(text=f"🖼 Card {sym}{' · ' + tf if tf else ''}",
                                                         callback_data=f"pos:card:{sym}:{tf or 'ALL'}"))
+                        # Botón de gráfica de velas con TP/TSL
+                        row.append(InlineKeyboardButton(text=f"📈 Gráfica {sym}{' · ' + tf if tf else ''}",
+                                                        callback_data=f"pos:chart:{sym}:{tf or 'ALL'}"))
                         # Botón de cierre si ejecución real está habilitada
                         if exec_enabled:
                             row.append(InlineKeyboardButton(text=f"❌ Cerrar {sym}{' · ' + tf if tf else ''}",
@@ -1664,6 +1667,64 @@ class TelegramNotifier:
             except Exception as e:
                 with contextlib.suppress(Exception):
                     await call.answer(f"Error generando tarjeta: {e}", show_alert=True)
+
+        @self.dp.callback_query(F.data.startswith("pos:chart:"))
+        async def handle_pos_chart(call: CallbackQuery):
+            """Genera y envía la gráfica de velas (con TP1, TP2 y TSL) de una posición ABIERTA seleccionada."""
+            try:
+                _, _, sym, tf = call.data.split(":", 3)
+            except Exception:
+                return await call.answer("Dato inválido", show_alert=True)
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            if not self.get_open_positions:
+                return await call.answer("No disponible.")
+            try:
+                positions = self.get_open_positions(chat_id) or []
+            except Exception as e:
+                return await call.answer(f"Error: {e}", show_alert=True)
+            target = None
+            interval = tf if tf else 'ALL'
+            for p in positions:
+                try:
+                    if hasattr(p, 'open') and not getattr(p, 'open'):
+                        continue
+                except Exception:
+                    if isinstance(p, dict) and not p.get('open', True):
+                        continue
+                try:
+                    psym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None)
+                except Exception:
+                    psym = None
+                meta = getattr(p, 'meta', None) if hasattr(p, 'meta') else (
+                    p.get('meta') if isinstance(p, dict) else None)
+                iv = (meta or {}).get('interval') if isinstance(meta, dict) else None
+                if str(psym).upper() == str(sym).upper() and str(iv or 'ALL') == str(interval or 'ALL'):
+                    target = p
+                    break
+            if not target:
+                return await call.answer("Posición no encontrada", show_alert=True)
+            try:
+                meta = getattr(target, 'meta', None) if hasattr(target, 'meta') else (
+                    target.get('meta') if isinstance(target, dict) else {})
+                side = getattr(target, 'side', None) if hasattr(target, 'side') else (
+                    target.get('side') if isinstance(target, dict) else None)
+                # Asegurar interval y category por si faltan
+                m = dict(meta or {})
+                if m.get('interval') is None:
+                    m['interval'] = interval or 'ALL'
+                # Construir clave de hilo
+                op_id = m.get('entry_at')
+                thread_key = f"TRADE:{sym}:{m.get('interval') or 'ALL'}:{op_id}" if op_id is not None else None
+                ev = {
+                    'symbol': str(sym),
+                    'side': side or 'long',
+                    'meta': m,
+                }
+                await self.create_and_send_candle_chart(chat_id, ev, thread_key)
+                await call.answer("Gráfica enviada ✅")
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    await call.answer(f"Error generando gráfica: {e}", show_alert=True)
 
         @self.dp.message(F.text == "📊 Stats")
         async def handle_stats_button(msg: Message):
@@ -2997,6 +3058,26 @@ class TelegramNotifier:
                     except Exception as e2:
                         logging.warning(f"[Telegram] Fallback sin formato falló para {chat_id}: {e2}")
                         return
+                # Si el problema es que el mensaje a responder no existe, reintentar sin reply_to
+                if ("reply message not found" in low) or ("message to reply not found" in low) or ("reply to message" in low and "not found" in low) or ("message_id_invalid" in low):
+                    try:
+                        retry_kwargs2 = dict(kwargs or {})
+                        # quitar reply explícito si venía desde el caller
+                        retry_kwargs2.pop("reply_to_message_id", None)
+                        # enviar SIN auto-reply threading (bypass): llamar _safe_send_once directamente
+                        msg3 = await self._safe_send_once(chat_id, text, retry_kwargs2)
+                        self._per_chat_last_send[chat_id] = time.monotonic()
+                        # Actualizar el id del hilo al nuevo mensaje para futuras respuestas
+                        if thread_key and msg3 is not None:
+                            with contextlib.suppress(Exception):
+                                mid3 = getattr(msg3, "message_id", None)
+                                if isinstance(mid3, int):
+                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid3
+                        logging.warning(f"[Telegram] Reply target faltante. Enviado como mensaje nuevo a {chat_id}.")
+                        return
+                    except Exception as e3:
+                        logging.warning(f"[Telegram] Fallback sin reply falló para {chat_id}: {e3}")
+                        return
                 return
             except Exception:
                 logging.exception(f"[Telegram] Error inesperado enviando a {chat_id}")
@@ -3209,6 +3290,23 @@ class TelegramNotifier:
                     except Exception:
                         logging.exception("[Telegram] Fallback foto sin formato falló para %s", chat_id)
                         return
+                # Reply objetivo no existe → reenviar sin reply_to
+                if ("reply message not found" in low) or ("message to reply not found" in low) or ("reply to message" in low and "not found" in low) or ("message_id_invalid" in low):
+                    try:
+                        retry_kwargs2 = dict(kwargs or {})
+                        retry_kwargs2.pop("reply_to_message_id", None)
+                        msg3 = await self.bot.send_photo(chat_id, FSInputFile(photo_path), **retry_kwargs2)
+                        self._per_chat_last_send[chat_id] = time.monotonic()
+                        if thread_key and msg3 is not None:
+                            with contextlib.suppress(Exception):
+                                mid3 = getattr(msg3, "message_id", None)
+                                if isinstance(mid3, int):
+                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid3
+                        logging.warning("[Telegram] Reply target faltante (foto). Enviada como nueva.")
+                        return
+                    except Exception:
+                        logging.exception("[Telegram] Fallback foto sin reply falló para %s", chat_id)
+                        return
                 logging.exception("[Telegram] BadRequest enviando foto a %s: %s", chat_id, err)
                 return
             except (TelegramForbiddenError, TelegramNetworkError):
@@ -3293,6 +3391,18 @@ class TelegramNotifier:
                         return
                     except Exception:
                         logging.exception("[Telegram] Fallback album sin formato falló para %s", chat_id)
+                        return
+                # Reply objetivo no existe → reenviar sin reply_to
+                if ("reply message not found" in low) or ("message to reply not found" in low) or ("reply to message" in low and "not found" in low) or ("message_id_invalid" in low):
+                    try:
+                        retry_kwargs2 = dict(kwargs or {})
+                        retry_kwargs2.pop("reply_to_message_id", None)
+                        await self.bot.send_media_group(chat_id, media, **retry_kwargs2)
+                        self._per_chat_last_send[chat_id] = time.monotonic()
+                        logging.warning("[Telegram] Reply target faltante (album). Enviado como nuevo.")
+                        return
+                    except Exception:
+                        logging.exception("[Telegram] Fallback album sin reply falló para %s", chat_id)
                         return
                 logging.exception("[Telegram] BadRequest enviando album a %s: %s", chat_id, err)
                 return
@@ -5465,8 +5575,25 @@ class TelegramNotifier:
                 lines.append(f"   • Apertura: {fo} USDT")
                 lines.append(f"   • Cierre: {fc} USDT")
                 lines.append(f"   • Total: {ft} USDT")
+        # Funding (si existe)
+        funding = None
+        try:
+            fv = ev.get('funding')
+            if fv is None and isinstance(meta, dict):
+                fv = meta.get('funding_usdt')
+            if fv is not None:
+                funding = float(fv)
+        except Exception:
+            funding = None
+        if funding is not None:
+            sign = '+' if funding >= 0 else ''
+            tag = 'pagado' if funding > 0 else ('recibido' if funding < 0 else 'neutro')
+            lines.append(f"\n🏦 Funding: {sign}{funding:.6f} USDT ({tag})")
         if pnl_net is not None:
-            lines.append(f"\n📈 PnL neto (después de tarifas): {pnl_net:.6f} USDT")
+            if funding is not None:
+                lines.append(f"\n📈 PnL neto (después de tarifas y funding): {pnl_net:.6f} USDT")
+            else:
+                lines.append(f"\n📈 PnL neto (después de tarifas): {pnl_net:.6f} USDT")
         # A partir de aquí, la Auditoría permanece igual
 
         # Bloque de auditoría: flags de cierre y snapshot de indicadores

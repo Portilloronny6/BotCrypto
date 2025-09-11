@@ -241,6 +241,32 @@ class App:
         if p is None:
             raise ValueError(f"No hay posición abierta para {sym} (TF={tf})")
         od_msg = None
+        # Calcular funding si aplica (linear) antes del cierre lógico, para incluirlo en PnL neto
+        try:
+            if self.cfg.execute_orders and getattr(self, 'trader', None) and str(self.cfg.market).lower() == 'linear':
+                # Tomar ventana [entry_at, closed_at]
+                try:
+                    ent_s = int((p.meta or {}).get('entry_at'))
+                except Exception:
+                    ent_s = None
+                if ent_s and int(closed_at):
+                    start_ms = int(ent_s) * 1000 if ent_s < 10_000_000_000 else int(ent_s)
+                    end_ms = int(closed_at) * 1000 if int(closed_at) < 10_000_000_000 else int(closed_at)
+                    try:
+                        fund = await asyncio.to_thread(self.trader.get_funding_fees, sym, start_ms, end_ms)
+                        total_funding = float((fund or {}).get('total') or 0.0)
+                        # Guardar en meta de la posición para que PM lo aplique al cerrar
+                        if isinstance(p.meta, dict):
+                            p.meta['funding_usdt'] = float(total_funding)
+                            p.meta['funding_items'] = (fund or {}).get('items') or []
+                            p.meta['funding_applied'] = True
+                            p.meta['category'] = 'linear'
+                        else:
+                            p.meta = {'funding_usdt': float(total_funding), 'funding_items': (fund or {}).get('items') or [], 'funding_applied': True, 'category': 'linear', 'interval': tf}
+                    except Exception:
+                        logging.exception("No se pudo obtener funding para %s", sym)
+        except Exception:
+            logging.exception("Error preparando funding para cierre")
         # Ejecutar cierre real si aplica
         if self.cfg.execute_orders and getattr(self, 'trader', None):
             market = str(self.cfg.market).lower()

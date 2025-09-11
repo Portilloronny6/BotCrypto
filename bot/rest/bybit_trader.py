@@ -960,6 +960,77 @@ class BybitTrader:
                 self._log.info("set_account_margin_mode error primario=%s alterno=%s", msg1, e2)
                 return {"warning": "unable_to_set_account_margin_mode", "error": f"{msg1} | {e2}"}
 
+    def get_funding_fees(self, symbol: str, start_ms: int, end_ms: int) -> dict:
+        """Suma funding pagado/recibido (USDT) para un símbolo en un rango de tiempo.
+
+        Usa /v5/account/transaction-log con type=Funding. Retorna:
+          {symbol, total, items}
+        Donde 'total' es la suma del campo 'funding' (positivo=gasto, negativo=rebate) y 'items' lista los registros.
+        """
+        sym = str(symbol or "?").upper()
+        out_items: list[dict] = []
+        total = 0.0
+        if str(self.category).lower() != "linear":
+            return {"symbol": sym, "total": 0.0, "items": []}
+        # Paginación simple con cursor por si hay más de 50
+        cursor = None
+        tries = 0
+        while True:
+            tries += 1
+            try:
+                resp = self._http.get_transaction_log(
+                    category="linear",
+                    startTime=int(start_ms),
+                    endTime=int(end_ms),
+                    limit=50,
+                    cursor=cursor,
+                    type="Funding",
+                )
+            except Exception as e:
+                self._log.info("get_funding_fees error: %s", e)
+                break
+            result = (resp or {}).get("result") or {}
+            list_items = result.get("list") or []
+            # Parsear items
+            for it in list_items:
+                try:
+                    it_sym = str(it.get("symbol") or sym).upper()
+                except Exception:
+                    it_sym = sym
+                if it_sym != sym:
+                    # si Bybit lista múltiples símbolos, filtrar sólo el deseado
+                    continue
+                # Campos posibles para importe específico de funding: funding, y fallbacks cashFlow/amount/change
+                amt = None
+                for k in ("funding", "cashFlow", "amount", "change"):
+                    v = it.get(k)
+                    if v is not None:
+                        try:
+                            amt = float(v)
+                            break
+                        except Exception:
+                            continue
+                if amt is None:
+                    continue
+                # timestamp
+                ts = it.get("execTime") or it.get("transactionTime") or it.get("ts")
+                try:
+                    ts = int(ts) if ts is not None else None
+                except Exception:
+                    ts = None
+                out_items.append({"ts": ts, "amount": float(amt)})
+                try:
+                    total += float(amt)
+                except Exception:
+                    pass
+            # Cursor
+            cursor = result.get("nextPageCursor") or result.get("cursor")
+            if not cursor:
+                break
+            if tries > 5:
+                break
+        return {"symbol": sym, "total": float(total), "items": out_items}
+
     def close_all_positions_market(self, symbol: str) -> dict:
         """Cierra todas las piernas abiertas (hedge o one-way) con órdenes MARKET reduceOnly.
 
