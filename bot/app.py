@@ -410,20 +410,31 @@ class App:
                                     pass
                             if qty_to_exec <= 0:
                                 logging.warning(
-                                    "TP parcial omitido: qty ajustada=0 para %s (evento=%.12f, pos=%.12f)",
+                                    "TP/TRAIL omitido: qty ajustada=0 para %s (evento=%.12f, pos=%.12f)",
                                     symbol, float(qty_ev), float(exch_qty)
                                 )
+                                # Marcar explícitamente que no se ejecutó, para que el formateo lo refleje
+                                ev.setdefault('order', {})
+                                ev['order'] = {
+                                    'category': 'linear',
+                                    'executed': False,
+                                    'side': ('SELL' if side_pos == 'long' else 'BUY'),
+                                    'qty': float(qty_to_exec),
+                                    'reason': 'qty_to_exec==0 after step rounding/cap',
+                                }
                             else:
                                 # reduce-only: SELL para long, BUY para short
                                 order_side = 'SELL' if side_pos == 'long' else 'BUY'
                                 logging.info(
-                                    "TP parcial: market=linear side_pos=%s qty_ev=%.12f qty_exch=%.12f qty_exec=%.12f symbol=%s",
+                                    "TP/TRAIL: market=linear side_pos=%s qty_ev=%.12f qty_exch=%.12f qty_exec=%.12f symbol=%s",
                                     side_pos, float(qty_ev), float(exch_qty), float(qty_to_exec), symbol
                                 )
                                 od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(qty_to_exec))
                                 executed = True
                                 ev.setdefault('order', {})
                                 ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side, 'qty': float(qty_to_exec), 'resp': od}
+                                # Adjuntar fee de cierre si el API lo brinda
+                                await self._attach_close_fee_to_event(symbol, ev)
                                 logging.info("Bybit reduce-only MARKET OK: %s", od)
                         elif market == 'spot':
                             # Sólo aplica a largos (tenencia de base). Para short en spot, no hacer nada.
@@ -433,6 +444,8 @@ class App:
                                 executed = True
                                 ev.setdefault('order', {})
                                 ev['order'] = {'category': 'spot', 'executed': True, 'side': 'SELL', 'qty': float(qty_to_exec), 'resp': od}
+                                # Adjuntar fee si está disponible
+                                await self._attach_close_fee_to_event(symbol, ev)
                                 logging.info("SPOT SELL OK: %s", od)
                     except Exception:
                         logging.exception("Error ejecutando parcial/trailing real para %s", symbol)
@@ -591,6 +604,76 @@ class App:
                         continue
                 except Exception:
                     pass
+                # Ejecutar parcial/close reales si procede ANTES de notificar
+                try:
+                    market = str(
+                        (ev.get('market'))
+                        or ((ev.get('meta') or {}).get('category'))
+                        or self.cfg.market
+                    ).lower()
+                except Exception:
+                    market = 'spot'
+                trader = getattr(self, 'trader', None)
+                try:
+                    qty_ev = float(ev.get('qty') or 0.0)
+                except Exception:
+                    qty_ev = 0.0
+                if self.cfg.execute_orders and trader and qty_ev > 0:
+                    try:
+                        if hasattr(self.trader, 'set_category'):
+                            with contextlib.suppress(Exception):
+                                self.trader.set_category(market)
+                        side_pos = str(ev.get('side') or '').lower()
+                        qty_to_exec = float(qty_ev)
+                        if market == 'linear':
+                            pos = await asyncio.to_thread(self.trader.get_position, symbol)
+                            exch_qty = 0.0
+                            if isinstance(pos, dict):
+                                with contextlib.suppress(Exception):
+                                    exch_qty = float(pos.get('size') or pos.get('qty') or 0.0)
+                            if exch_qty > 0:
+                                qty_to_exec = min(qty_to_exec, exch_qty)
+                            # Ajuste a stepSize
+                            qty_step = None
+                            with contextlib.suppress(Exception):
+                                filt = self.trader.get_symbol_filters(symbol)
+                                lot = (filt or {}).get('lotSizeFilter') or {}
+                                qty_step = lot.get('qtyStep') or lot.get('stepSize') or lot.get('basePrecision') or '0'
+                            if qty_step not in (None, '', '0'):
+                                from decimal import Decimal, ROUND_DOWN
+                                try:
+                                    qd = Decimal(str(qty_to_exec)); step = Decimal(str(qty_step))
+                                    if step > 0:
+                                        mul = (qd / step).to_integral_value(rounding=ROUND_DOWN)
+                                        qty_to_exec = float(mul * step)
+                                except Exception:
+                                    pass
+                            if qty_to_exec <= 0:
+                                logging.warning(
+                                    "TP/TRAIL omitido: qty ajustada=0 para %s (evento=%.12f)",
+                                    symbol, float(qty_ev)
+                                )
+                                ev.setdefault('order', {})
+                                ev['order'] = {
+                                    'category': 'linear',
+                                    'executed': False,
+                                    'side': ('SELL' if side_pos == 'long' else 'BUY'),
+                                    'qty': float(qty_to_exec),
+                                    'reason': 'qty_to_exec==0 after step rounding/cap',
+                                }
+                            else:
+                                order_side = 'SELL' if side_pos == 'long' else 'BUY'
+                                od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(qty_to_exec))
+                                ev.setdefault('order', {})
+                                ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side, 'qty': float(qty_to_exec), 'resp': od}
+                                await self._attach_close_fee_to_event(symbol, ev)
+                        elif market == 'spot' and side_pos == 'long':
+                            od = await asyncio.to_thread(self.trader.place_spot_market_sell, symbol, float(qty_to_exec))
+                            ev.setdefault('order', {})
+                            ev['order'] = {'category': 'spot', 'executed': True, 'side': 'SELL', 'qty': float(qty_to_exec), 'resp': od}
+                            await self._attach_close_fee_to_event(symbol, ev)
+                    except Exception:
+                        logging.exception("Error ejecutando parcial/trailing real (trade path) para %s", symbol)
                 # Si es TRAIL_STOP, cerrar lógicamente la posición y notificar cierre una sola vez
                 try:
                     if ev.get('type') == 'TRAIL_STOP':
@@ -1269,7 +1352,109 @@ class App:
             msg["margin"] = od.get("margin")
         if od.get("reason") is not None and not msg["executed"]:
             msg["reason"] = od.get("reason")
+        # Propagar fee_close si fue capturada en la orden
+        if od.get("fee_close") is not None:
+            try:
+                msg["fee_close"] = float(od.get("fee_close"))
+            except Exception:
+                msg["fee_close"] = od.get("fee_close")
         return msg
+
+    @staticmethod
+    def _extract_fee_from_order_resp(resp: dict) -> float:
+        """Extrae la comisión de cierre (USDT) de una respuesta de Bybit v5 (best-effort).
+        Busca en result.cumExecFee, execFee o dentro de result.list[0].cumExecFee.
+        """
+        try:
+            res = (resp or {}).get('result') or {}
+            # Campos directos comunes
+            for k in ('cumExecFee', 'execFee', 'fee', 'cummulativeQuoteQty'):
+                v = res.get(k)
+                if v is not None:
+                    try:
+                        return float(v)
+                    except Exception:
+                        continue
+            # A veces viene en una lista
+            lst = res.get('list') or []
+            if lst:
+                it = lst[0] or {}
+                for k in ('cumExecFee', 'execFee', 'fee'):
+                    v = it.get(k)
+                    if v is not None:
+                        try:
+                            return float(v)
+                        except Exception:
+                            continue
+        except Exception:
+            pass
+        return 0.0
+
+    async def _maybe_fetch_fee_by_order(self, category: str, symbol: str, order_id: str) -> float:
+        """Intenta consultar fills de la orden para obtener la comisión exacta.
+        Best-effort: usa cliente HTTP v5 si está disponible; si falla, retorna 0.0.
+        """
+        try:
+            http = getattr(self.trader, '_http', None)
+            if http is None:
+                return 0.0
+            cat = str(category or 'linear').lower()
+            # Nombre del método en pybit v5 puede ser get_execution_list o get_executions
+            def _call():
+                try:
+                    if hasattr(http, 'get_execution_list'):
+                        return http.get_execution_list(category=cat, symbol=str(symbol).upper(), orderId=order_id)
+                    if hasattr(http, 'get_executions'):
+                        return http.get_executions(category=cat, symbol=str(symbol).upper(), orderId=order_id)
+                except Exception:
+                    return None
+                return None
+            resp = await asyncio.to_thread(_call)
+            res = (resp or {}).get('result') or {}
+            lst = res.get('list') or []
+            total_fee = 0.0
+            for it in lst:
+                for k in ('execFee', 'fee', 'cumExecFee'):
+                    v = it.get(k)
+                    if v is not None:
+                        try:
+                            total_fee += float(v)
+                            break
+                        except Exception:
+                            continue
+            return float(total_fee)
+        except Exception:
+            return 0.0
+
+    async def _attach_close_fee_to_event(self, symbol: str, ev: dict):
+        """Adjunta fee_close a ev['order'] y acumula meta['fees_close'] si es posible."""
+        try:
+            order = ev.get('order') or {}
+            resp = order.get('resp') or {}
+            fee = self._extract_fee_from_order_resp(resp)
+            # Si no pudimos extraer, intentar por orderId
+            if (not fee) or fee <= 0:
+                try:
+                    oid = None
+                    res = (resp or {}).get('result') or {}
+                    oid = res.get('orderId') or res.get('orderID') or res.get('order_id')
+                except Exception:
+                    oid = None
+                if oid:
+                    fee = await self._maybe_fetch_fee_by_order(order.get('category') or (ev.get('market') or 'linear'), symbol, str(oid))
+            if fee and fee > 0:
+                order['fee_close'] = float(fee)
+                ev['order'] = order
+                # Acumular en meta
+                meta = ev.get('meta') or {}
+                try:
+                    prev = float(meta.get('fees_close') or 0.0)
+                except Exception:
+                    prev = 0.0
+                meta['fees_close'] = float(prev + float(fee))
+                ev['meta'] = meta
+        except Exception:
+            pass
 
     def _need_position_check(self, sig: dict | None, mode: str, market: str, strat) -> bool:
         if market != "linear" or mode != "BOTH":

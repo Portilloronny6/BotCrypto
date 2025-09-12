@@ -4900,6 +4900,18 @@ class TelegramNotifier:
             elif pnl_bruto is not None:
                 lines.append(f"• PnL: <b>{_num(pnl_bruto)}</b>")
 
+            # Comisión real de cierre (si la hay)
+            try:
+                order = ev.get('order') or {}
+                if order.get('fee_close') is not None:
+                    try:
+                        fee_c = float(order.get('fee_close'))
+                        lines.append(f"• Comisión cierre: <b>{_num(fee_c)}</b> USDT")
+                    except Exception:
+                        lines.append(f"• Comisión cierre: <b>{order.get('fee_close')}</b> USDT")
+            except Exception:
+                pass
+
             return "\n".join(lines)
         if t == 'TRAIL_STOP':
             qty = ev.get('qty')
@@ -5585,12 +5597,11 @@ class TelegramNotifier:
                 funding = float(fv)
         except Exception:
             funding = None
-        if funding is not None:
-            sign = '+' if funding >= 0 else ''
-            tag = 'pagado' if funding > 0 else ('recibido' if funding < 0 else 'neutro')
-            lines.append(f"\n🏦 Funding: {sign}{funding:.6f} USDT ({tag})")
+        if (funding is not None) and (funding > 0):
+            # Mostrar sólo si es > 0 como se solicitó
+            lines.append(f"\n🏦 Funding: +{funding:.6f} USDT (pagado)")
         if pnl_net is not None:
-            if funding is not None:
+            if (funding is not None) and (funding > 0):
                 lines.append(f"\n📈 PnL neto (después de tarifas y funding): {pnl_net:.6f} USDT")
             else:
                 lines.append(f"\n📈 PnL neto (después de tarifas): {pnl_net:.6f} USDT")
