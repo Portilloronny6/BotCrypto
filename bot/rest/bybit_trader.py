@@ -1071,3 +1071,69 @@ class BybitTrader:
                 legs.append({"src_side": side, "qty": sz, "close_side": close_side, "error": str(e)})
                 self._log.info("close_all_positions_market: error cerrando %s %s: %s", sym, side, e)
         return {"symbol": sym, "closed": closed, "legs": legs}
+
+
+    def place_market_order(self, symbol: str, side: str, qty: float) -> dict:
+        """Crea una orden MARKET (apertura) respetando los pasos de cantidad por instrumento.
+
+        - Para category=linear: usa qty en contratos/coin, ajustada a qtyStep/stepSize.
+        - Para category=spot: usa qty de la moneda base (marketUnit=baseCoin), ajustada a qtyStep.
+        """
+        side_u = str(side or "").upper()
+        if side_u not in ("BUY", "SELL"):
+            raise ValueError("side debe ser BUY o SELL")
+        if qty is None or qty <= 0:
+            raise ValueError("qty debe ser > 0")
+
+        cat = str(self.category).lower()
+        sym = str(symbol or "").upper()
+
+        # Leer filtros del instrumento para ajustar la cantidad
+        inst = self._get_instrument_info(sym)
+        lot = (inst.get("lotSizeFilter") or {})
+        qty_step = lot.get("qtyStep") or lot.get("stepSize") or lot.get("basePrecision") or "0"
+
+        # Ajustar cantidad al paso permitido
+        q_adj = self._floor_to_step(qty, qty_step if qty_step not in (None, "", "0") else 0)
+        # Validar mínimos si están presentes
+        min_qty = lot.get("minOrderQty") or lot.get("minQty") or "0"
+        try:
+            min_qty_d = Decimal(str(min_qty))
+        except Exception:
+            min_qty_d = Decimal("0")
+        if min_qty_d > 0 and Decimal(str(q_adj)) < min_qty_d:
+            raise ValueError(f"qty {format(Decimal(str(q_adj)), 'f')} < minOrderQty {min_qty}")
+
+        # Cuantizar salida según paso
+        q_out = q_adj
+        if qty_step not in (None, "", "0"):
+            q_out = self._quantize_to_step(q_adj, qty_step, ROUND_DOWN)
+
+        if cat == "linear":
+            req = {
+                "category": "linear",
+                "symbol": sym,
+                "side": "Buy" if side_u == "BUY" else "Sell",
+                "orderType": "Market",
+                "qty": format(q_out, 'f'),
+            }
+            self._log.info("Placing LINEAR MARKET %s %s qty=%s", sym, side_u, req["qty"])
+            resp = self._http.place_order(**req)
+            self._log.debug("Bybit place_order MARKET resp: %s", resp)
+            return resp
+        elif cat == "spot":
+            req = {
+                "category": "spot",
+                "symbol": sym,
+                "side": "Buy" if side_u == "BUY" else "Sell",
+                "orderType": "Market",
+                "qty": format(q_out, 'f'),
+                "marketUnit": "baseCoin",
+            }
+            self._log.info("Placing SPOT MARKET %s %s qty=%s (baseCoin)", sym, side_u, req["qty"])
+            resp = self._http.place_order(**req)
+            self._log.debug("SPOT MARKET place_order resp: %s", resp)
+            return resp
+        else:
+            # Otras categorías (inverse, option, etc.) no soportadas explícitamente
+            raise ValueError(f"category no soportada para MARKET: {self.category}")

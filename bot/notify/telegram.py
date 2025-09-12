@@ -84,7 +84,7 @@ class TelegramNotifier:
     # Símbolos y TF disponibles en el flujo de configuración (se sobreescriben desde App)
     allowed_symbols: List[str] = field(
         default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT",
-                                 "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT"])
+                                 "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT"])
     tf_choices: List[Tuple[str, str]] = field(
         default_factory=lambda: [("1m", "1m"), ("5m", "5m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"),
                                  ("1w", "1w"),

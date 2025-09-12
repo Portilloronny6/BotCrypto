@@ -68,7 +68,7 @@ class App:
                         syms["LINKUSDT"] = x_tfs
                 else:
                     syms.setdefault("LINKUSDT", tfs_template)
-                for s in ("DOGEUSDT", "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT"):
+                for s in ("DOGEUSDT", "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT"):
                     syms.setdefault(s, tfs_template)
                 self.cfg.symbols_by_tf = syms
         except Exception:
@@ -1183,19 +1183,20 @@ class App:
 
             # Apertura normal: NO leer posición, NO setear leverage/margen, NO consultar pendientes
             try:
-                resp = await asyncio.to_thread(self.trader.place_limit_order, symbol, stype, qty, float(price))
+                # Apertura a mercado: ignorar precio límite y enviar MARKET
+                resp = await asyncio.to_thread(self.trader.place_market_order, symbol, stype, qty)
                 details["action"] = "OPEN"
                 details["executed"] = True
                 details["resp"] = resp
                 # Tipo de orden usada para apertura
-                details["orderType"] = "Limit"
+                details["orderType"] = "Market"
                 if market == "linear":
                     details["leverage"] = int(getattr(self.cfg, 'futures_leverage', 10))
                     details["margin"] = str(getattr(self.cfg, 'futures_margin_mode', 'isolated'))
                 # Activar lock
                 self._x_lock[sym_u] = {"state": "pending_or_open", "since": int(time.time())}
             except Exception as e:
-                logging.exception("Fallo al ejecutar orden LIMIT %s %s qty=%s @%s", symbol, side, qty, price)
+                logging.exception("Fallo al ejecutar orden MARKET %s %s qty=%s", symbol, side, qty)
                 details["action"] = details.get("action") or "OPEN"
                 details["executed"] = False
                 # Alerta específica para SPOT: saldo insuficiente (ErrCode 170131)
