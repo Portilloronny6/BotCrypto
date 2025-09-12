@@ -95,6 +95,41 @@ class PositionManager:
                     q = max(0.0, min(qty_remain, qty_init * float(frac)))
                 # Actualizar remanente lógico
                 qty_remain = max(0.0, qty_remain - q) if q > 0 else qty_remain
+                # Calcular PnL bruto del parcial y tarifas estimadas (si fee_rate está disponible)
+                pnl_part_bruto = 0.0
+                try:
+                    if side == 'long':
+                        pnl_part_bruto = (float(last) - float(entry)) * float(q)
+                    else:
+                        pnl_part_bruto = (float(entry) - float(last)) * float(q)
+                except Exception:
+                    pnl_part_bruto = 0.0
+                # Estimar tarifas proporcionales (apertura/cierre) para este parcial
+                fee_rate_val = 0.0
+                try:
+                    fee_rate_val = float((meta or {}).get("fee_rate") or 0.0)
+                except Exception:
+                    fee_rate_val = 0.0
+                fee_open_part = 0.0
+                fee_close_part = 0.0
+                if fee_rate_val and fee_rate_val > 0 and q > 0:
+                    try:
+                        fee_open_part = float(entry) * float(q) * float(fee_rate_val)
+                        fee_close_part = float(last) * float(q) * float(fee_rate_val)
+                    except Exception:
+                        fee_open_part = 0.0
+                        fee_close_part = 0.0
+                fees_part_total = float(fee_open_part + fee_close_part)
+                # Acumular en meta (best-effort)
+                try:
+                    meta["partial_pnl_bruto"] = float(meta.get("partial_pnl_bruto", 0.0) or 0.0) + float(pnl_part_bruto)
+                    meta["partial_fees_open"] = float(meta.get("partial_fees_open", 0.0) or 0.0) + float(fee_open_part)
+                    meta["partial_fees_close"] = float(meta.get("partial_fees_close", 0.0) or 0.0) + float(fee_close_part)
+                    meta["partial_fees_total"] = float(meta.get("partial_fees_total", 0.0) or 0.0) + float(fees_part_total)
+                    meta["partial_qty_filled"] = float(meta.get("partial_qty_filled", 0.0) or 0.0) + float(q)
+                    meta["partial_count"] = int(meta.get("partial_count", 0) or 0) + (1 if q > 0 else 0)
+                except Exception:
+                    pass
                 ev = {
                     "symbol": p.symbol,
                     "type": "TP_PARTIAL",
@@ -105,6 +140,10 @@ class PositionManager:
                     "qty_remain": float(qty_remain),
                     "market": market,
                     "meta": meta,
+                    "pnl_part_bruto": float(pnl_part_bruto),
+                    "fees_part_open": float(fee_open_part),
+                    "fees_part_close": float(fee_close_part),
+                    "fees_part_total": float(fees_part_total),
                 }
                 events.append(ev)
 
@@ -369,9 +408,21 @@ class PositionManager:
         fee_open = real_fee_open if real_fee_open > 0 else est_open
         fee_close = real_fee_close if real_fee_close > 0 else est_close
         fees_total = float(fee_open + fee_close)
-        # PnL total bruto y neto (teniendo en cuenta la cantidad)
+        # PnL bruto del último tramo (qty remanente)
         pnl_total_bruto = float(pnl_bruto * qty_effective)
-        pnl_ex_fees = float(pnl_total_bruto - fees_total)
+        # Sumar PnL ya realizado en parciales si existe
+        partial_pnl_bruto = 0.0
+        try:
+            ppb = (meta or {}).get("partial_pnl_bruto")
+            if ppb is not None:
+                partial_pnl_bruto = float(ppb)
+        except Exception:
+            partial_pnl_bruto = 0.0
+        pnl_bruto_acumulado = float(pnl_total_bruto + partial_pnl_bruto)
+        # Si las tarifas de parciales fueron acumuladas explícitamente, no sumarlas aquí para evitar doble conteo;
+        # fees_total ya refleja el modelo anterior (fees_open + fees_close). Si en el futuro se usan partial_fees_total,
+        # deberían integrarse en fees_close o fees_open, no sumarse aparte aquí.
+        pnl_ex_fees = float(pnl_bruto_acumulado - fees_total)
         # Funding (futuros): positivo = gasto, negativo = rebaja
         funding = 0.0
         try:
