@@ -43,6 +43,8 @@ class TelegramNotifier:
     get_indicators: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None
     # Callback opcional para obtener un texto de estado de WS (inyectado desde App)
     get_ws_statuses_text: Optional[Callable[[], str]] = None
+    # Callback para conocer estado de KLINE por símbolo (TFs activas)
+    get_kline_status_for_symbol: Optional[Callable[[str], Dict[str, Any]]] = None
     # Callbacks para configuración avanzada (inyectados desde App)
     get_wallet_overview: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None
     set_market_and_leverage: Optional[Callable[[str, Optional[int]], Awaitable[Tuple[str, int]]]] = None
@@ -218,11 +220,24 @@ class TelegramNotifier:
             rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
             return InlineKeyboardMarkup(inline_keyboard=rows)
 
-        def _build_tf_kb() -> InlineKeyboardMarkup:
+        def _build_tf_kb(sym: Optional[str] = None) -> InlineKeyboardMarkup:
+            # Obtener estado actual de TFs activas para el símbolo
+            active_tfs: Set[str] = set()
+            if sym:
+                getter = getattr(self, "get_kline_status_for_symbol", None)
+                if callable(getter):
+                    try:
+                        st = getter(sym) or {}
+                        active_tfs = set(st.keys())
+                    except Exception:
+                        active_tfs = set()
             rows: List[List[InlineKeyboardButton]] = []
             row: List[InlineKeyboardButton] = []
             for i, (label, tf_internal) in enumerate(self.tf_choices, start=1):
-                row.append(InlineKeyboardButton(text=label, callback_data=f"tf:{tf_internal}"))
+                lab = str(label)
+                if tf_internal in active_tfs:
+                    lab = f"{lab} ✅"
+                row.append(InlineKeyboardButton(text=lab, callback_data=f"tf:{tf_internal}"))
                 if i % 3 == 0:
                     rows.append(row)
                     row = []
@@ -563,7 +578,7 @@ class TelegramNotifier:
                 self._recent_subscribed.append((chat_id, lbl))
             self._pending_symbol[chat_id] = sym
             await call.message.edit_text(f"Símbolo: <b>{sym}</b>\nAhora elige la temporalidad:",
-                                         reply_markup=_build_tf_kb())
+                                         reply_markup=_build_tf_kb(sym))
             await call.answer()
 
         @self.dp.callback_query(F.data.startswith("tf:"))
@@ -582,24 +597,69 @@ class TelegramNotifier:
             if allowed_tfs and tf_internal not in allowed_tfs:
                 await call.answer("Timeframe no permitido en este entorno.", show_alert=True)
                 return
+
             subs = self.subscriptions.setdefault(chat_id, set())
+
+            # Si ya existe, refrescar y avisar cómo desactivar
             if (sym, tf_internal) in subs:
-                # No agregar duplicado, avisar
-                await call.answer("Ya existe esta suscripción.", show_alert=True)
-                await call.message.edit_text(
-                    f"⚠️ Ya estás suscrito a <b>{sym}</b> — TF=<b>{tf_internal}</b>.\nUsa 🎯 Operar para agregar otras combinaciones.")
-                return
-            subs.add((sym, tf_internal))
-            # Notificar al orquestador para activar stream bajo demanda
-            if self.on_subscribe:
+                with contextlib.suppress(Exception):
+                    if call.message:
+                        await call.message.edit_text(
+                            f"Símbolo: <b>{sym}</b>\nAhora elige la temporalidad:",
+                            reply_markup=_build_tf_kb(sym))
+                return await call.answer('Esta temporalidad ya está activa. Para desactivarla, ve a "Planes".', show_alert=True)
+
+            # Determinar TFs activas globalmente para este símbolo (para evitar disclaimers/altas innecesarias)
+            active_tfs: Set[str] = set()
+            getter = getattr(self, "get_kline_status_for_symbol", None)
+            if callable(getter):
                 try:
-                    await self.on_subscribe(sym, tf_internal)
+                    st = getter(sym) or {}
+                    active_tfs = set(st.keys())
                 except Exception:
-                    pass
-            # Confirmar al usuario
-            await call.message.edit_text(
-                f"✅ Plan guardado: <b>{sym}</b> — TF=<b>{tf_internal}</b>\nPuedes agregar más pares/TF desde 🎯 Operar.")
-            await call.answer("Plan guardado")
+                    active_tfs = set()
+
+            # Dependencias por TF (para habilitar MTF automáticamente)
+            deps_map: Dict[str, List[str]] = {
+                '5m': ['15m', '1h'],
+                '15m': ['1h'],
+                '1h': ['4h', '1d'],
+                '4h': ['1d'],
+                '1d': ['4h'],  # simétrico en UI
+            }
+
+            # Lista de TFs a activar (incluye la seleccionada)
+            to_activate: List[str] = [tf_internal]
+            disclaimer_lines: List[str] = []
+
+            # Agregar dependencias si no están activas globalmente ni ya suscritas por el usuario
+            for dep in deps_map.get(tf_internal, []):
+                if allowed_tfs and dep not in allowed_tfs:
+                    continue
+                if dep in active_tfs:
+                    # Ya hay conexión para esta TF -> no activar ni mostrar disclaimer
+                    continue
+                if (sym, dep) not in subs:
+                    to_activate.append(dep)
+                    disclaimer_lines.append(
+                        f"ℹ️ Para operar en {tf_internal} también se necesita {dep}. Se ha activado {dep} automáticamente.")
+
+            # Registrar en subs del usuario y notificar al orquestador
+            for tf_a in to_activate:
+                if (sym, tf_a) not in subs:
+                    subs.add((sym, tf_a))
+                    if self.on_subscribe:
+                        with contextlib.suppress(Exception):
+                            await self.on_subscribe(sym, tf_a)
+
+            # Refrescar la pantalla del símbolo mostrando checks
+            header = f"Símbolo: <b>{sym}</b>\nAhora elige la temporalidad:"
+            if disclaimer_lines:
+                header = header + "\n\n" + "\n".join(disclaimer_lines)
+            with contextlib.suppress(Exception):
+                if call.message:
+                    await call.message.edit_text(header, reply_markup=_build_tf_kb(sym))
+            await call.answer("Listo")
 
         # ==============================
         # Control de modo BUY/SELL/BOTH
@@ -1476,10 +1536,10 @@ class TelegramNotifier:
                         # Fila con botones: Card, Gráfica y (si exec habilitado) Cerrar
                         row: List[InlineKeyboardButton] = []
                         # Botón de tarjeta
-                        row.append(InlineKeyboardButton(text=f"🖼 Card {sym}{' · ' + tf if tf else ''}",
+                        row.append(InlineKeyboardButton(text=f"🖼 {sym}{' · ' + tf if tf else ''}",
                                                         callback_data=f"pos:card:{sym}:{tf or 'ALL'}"))
                         # Botón de gráfica de velas con TP/TSL
-                        row.append(InlineKeyboardButton(text=f"📈 Gráfica {sym}{' · ' + tf if tf else ''}",
+                        row.append(InlineKeyboardButton(text=f"📈 {sym}{' · ' + tf if tf else ''}",
                                                         callback_data=f"pos:chart:{sym}:{tf or 'ALL'}"))
                         # Botón de cierre si ejecución real está habilitada
                         if exec_enabled:
@@ -1712,6 +1772,11 @@ class TelegramNotifier:
                 m = dict(meta or {})
                 if m.get('interval') is None:
                     m['interval'] = interval or 'ALL'
+                # Marcar que esta gráfica fue solicitada bajo demanda (para mostrar min/max)
+                try:
+                    m['_chart_on_demand'] = True
+                except Exception:
+                    pass
                 # Construir clave de hilo
                 op_id = m.get('entry_at')
                 thread_key = f"TRADE:{sym}:{m.get('interval') or 'ALL'}:{op_id}" if op_id is not None else None
@@ -3705,6 +3770,8 @@ class TelegramNotifier:
             except Exception:
                 pass
 
+            # Determinar si hay que mostrar min/max en la leyenda
+            show_minmax = (str((ev or {}).get('type') or '').upper() == 'CLOSE') or bool((meta or {}).get('_chart_on_demand'))
             path = generate_candle_chart(
                 symbol=str(sym),
                 interval=str(tf),
@@ -3718,6 +3785,7 @@ class TelegramNotifier:
                 tp2=tp2_price,
                 trail=trail_price,
                 trail_label=trail_label,
+                show_minmax=show_minmax,
             )
             if thread_key:
                 await self.send_photo_to_chat_thread(chat_id, thread_key, path, caption=caption)
@@ -3856,6 +3924,7 @@ class TelegramNotifier:
                     tp1=tp1_price,
                     tp2=tp2_price,
                     trail=trail_price,
+                    show_minmax=True,
                 )
             # 2) Construir trade card
             try:
@@ -4704,6 +4773,16 @@ class TelegramNotifier:
                 lines.append(f"• Leverage: x{lev}")
             if margin is not None:
                 lines.append(f"• Margen: {str(margin).upper()}")
+            # Tipo de ejecución maker/taker si está disponible
+            try:
+                liq = od.get('liquidity')
+            except Exception:
+                liq = None
+            if liq:
+                try:
+                    lines.append(f"• Tipo: {str(liq).upper()}")
+                except Exception:
+                    lines.append(f"• Tipo: {liq}")
             if (not executed) and reason:
                 lines.append(f"• Motivo: {reason}")
             parts.append("\n".join(lines))
@@ -4857,6 +4936,18 @@ class TelegramNotifier:
             if pct_exec is not None:
                 lines.append(f"• Ejecutado: <b>{pct_exec:.2f}%</b>")
 
+            # Tipo de ejecución maker/taker si está disponible
+            try:
+                order = ev.get('order') or {}
+                liq = order.get('liquidity')
+            except Exception:
+                liq = None
+            if liq:
+                try:
+                    lines.append(f"• Tipo: <b>{str(liq).upper()}</b>")
+                except Exception:
+                    lines.append(f"• Tipo: <b>{liq}</b>")
+
             # Añadir Trailing Stop actual si está disponible en meta
             try:
                 trail_cur = (meta or {}).get('trail_stop')
@@ -4924,6 +5015,17 @@ class TelegramNotifier:
                 lines.append(f"• Cantidad: <b>{qty}</b>")
             if market:
                 lines.append(f"• Mercado: <b>{market.upper()}</b>")
+            # Tipo maker/taker si disponible en la orden adjunta
+            try:
+                order = ev.get('order') or {}
+                liq = order.get('liquidity')
+            except Exception:
+                liq = None
+            if liq:
+                try:
+                    lines.append(f"• Tipo: <b>{str(liq).upper()}</b>")
+                except Exception:
+                    lines.append(f"• Tipo: <b>{liq}</b>")
             return "\n".join(lines)
         if t == 'TRAIL_UPDATE':
             market = ev.get('market')
@@ -5739,6 +5841,16 @@ class TelegramNotifier:
                 exec_lines.append(f"• Margen: {str(margin).upper()}")
             except Exception:
                 exec_lines.append(f"• Margen: {margin}")
+        # Tipo maker/taker si disponible
+        try:
+            liq = od.get('liquidity')
+        except Exception:
+            liq = None
+        if liq:
+            try:
+                exec_lines.append(f"• Tipo: {str(liq).upper()}")
+            except Exception:
+                exec_lines.append(f"• Tipo: {liq}")
         # Motivo si no se ejecutó
         if (executed is False) and reason:
             exec_lines.append(f"• Motivo: {reason}")

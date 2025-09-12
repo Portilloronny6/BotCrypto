@@ -128,6 +128,7 @@ def generate_candle_chart(
         tp2: Optional[float] = None,
         trail: Optional[float] = None,
         trail_label: Optional[str] = None,
+        show_minmax: bool = False,
 ) -> str:
     """Genera un PNG con velas+EMA(10/55) y paneles de LazyBear y ADX.
 
@@ -282,6 +283,22 @@ def generate_candle_chart(
         handles.append(Line2D([0], [0], color=Color["close"], marker="o", linestyle="None"))
         exit_label_full = f"{exit_label} @ {_fmt_num(ext_p)}" if ext_p is not None else exit_label
         labels.append(exit_label_full)
+    # 5.b) Min/Max desde apertura (leyenda solamente) si fue solicitado
+    if show_minmax and (x_ent is not None):
+        start_idx = int(x_ent)
+        end_idx = int(x_ext) if (x_ext is not None) else (len(c) - 1)
+        if 0 <= start_idx <= end_idx < len(c):
+            seg = c[start_idx:end_idx + 1]
+            if seg:
+                try:
+                    vmin = float(min(seg))
+                    vmax = float(max(seg))
+                    handles.append(Line2D([0], [0], color="#9fb3c8", linestyle=":"))
+                    labels.append(f"Min desde apertura @ {_fmt_num(vmin)}")
+                    handles.append(Line2D([0], [0], color="#CFD8DC", linestyle=":"))
+                    labels.append(f"Max desde apertura @ {_fmt_num(vmax)}")
+                except Exception:
+                    pass
     leg = ax1.legend(handles=handles, labels=labels, loc="upper left", fontsize=8, facecolor="#15202b",
                      edgecolor="#2b3a48", framealpha=0.9, labelcolor="#ffffff")
     try:

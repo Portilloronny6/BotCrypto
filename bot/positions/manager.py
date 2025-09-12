@@ -349,8 +349,25 @@ class PositionManager:
             fee_rate = 0.0
         if offline:
             fee_rate = 0.0
-        fee_open = float(entry * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
-        fee_close = float(float(exit_price) * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
+        # Preferir tarifas reales si ya están en meta (acumuladas por WS) y son > 0
+        real_fee_open = 0.0
+        real_fee_close = 0.0
+        try:
+            rfo = (meta or {}).get("fees_open")
+            if rfo is not None:
+                real_fee_open = float(rfo)
+        except Exception:
+            real_fee_open = 0.0
+        try:
+            rfc = (meta or {}).get("fees_close")
+            if rfc is not None:
+                real_fee_close = float(rfc)
+        except Exception:
+            real_fee_close = 0.0
+        est_open = float(entry * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
+        est_close = float(float(exit_price) * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
+        fee_open = real_fee_open if real_fee_open > 0 else est_open
+        fee_close = real_fee_close if real_fee_close > 0 else est_close
         fees_total = float(fee_open + fee_close)
         # PnL total bruto y neto (teniendo en cuenta la cantidad)
         pnl_total_bruto = float(pnl_bruto * qty_effective)
@@ -390,6 +407,7 @@ class PositionManager:
         meta = dict(meta)
         if closed_at is not None:
             meta["exit_at"] = closed_at
+        # mantener en meta las elegidas (reales si había)
         meta["fees_open"] = round(fee_open, 8)
         meta["fees_close"] = round(fee_close, 8)
         meta["fees_total"] = round(fees_total, 8)

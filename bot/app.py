@@ -27,6 +27,7 @@ from bot.utils.logging import setup_logging
 from bot.ws.kline_worker import KlineWorker
 from bot.ws.ticker_worker import TickerWorker
 from bot.ws.trade_worker import TradeWorker
+from bot.ws.private_exec_worker import PrivateExecWorker
 
 log = logging.getLogger("app")
 
@@ -86,6 +87,10 @@ class App:
         self.ticker_tasks: Dict[str, asyncio.Task] = {}
         self.trade_workers: Dict[str, TradeWorker] = {}
         self.trade_tasks: Dict[str, asyncio.Task] = {}
+        # Private executions WS (fills) cache and worker
+        self._fills_by_order: Dict[str, Dict[str, Any]] = {}
+        self._private_exec_worker: Any | None = None
+        self._private_exec_task: asyncio.Task | None = None
         self.strategies: Dict[Tuple[str, str], StrategyRT] = {}
         self.stream_refs: Dict[Tuple[str, str], int] = {}
         self.symbol_refs: Dict[str, int] = {}
@@ -311,7 +316,8 @@ class App:
                         'action': 'CLOSE',
                         'executed': True,
                         'side': 'SELL',
-                        'orderType': 'Market',
+                        'orderType1': 'Market',
+                        'liquidity': 'taker',
                         'qty': float(qty),
                         'resp': resp,
                     }
@@ -413,15 +419,37 @@ class App:
                                     "TP/TRAIL omitido: qty ajustada=0 para %s (evento=%.12f, pos=%.12f)",
                                     symbol, float(qty_ev), float(exch_qty)
                                 )
-                                # Marcar explícitamente que no se ejecutó, para que el formateo lo refleje
-                                ev.setdefault('order', {})
-                                ev['order'] = {
-                                    'category': 'linear',
-                                    'executed': False,
-                                    'side': ('SELL' if side_pos == 'long' else 'BUY'),
-                                    'qty': float(qty_to_exec),
-                                    'reason': 'qty_to_exec==0 after step rounding/cap',
-                                }
+                                # Fallback solicitado: cerrar TODO a mercado (taker) en reduce-only si hay posición real
+                                if exch_qty > 0:
+                                    try:
+                                        order_side = 'SELL' if side_pos == 'long' else 'BUY'
+                                        od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(exch_qty))
+                                        executed = True
+                                        ev.setdefault('order', {})
+                                        ev['order'] = {
+                                            'category': 'linear',
+                                            'executed': True,
+                                            'side': order_side,
+                                            'qty': float(exch_qty),
+                                            'orderType': 'Market',
+                                            'liquidity': 'taker',
+                                            'resp': od,
+                                        }
+                                        # Adjuntar fee de cierre desde WS privado/HTTP si es posible
+                                        await self._attach_close_fee_to_event(symbol, ev)
+                                        logging.info("Bybit reduce-only MARKET fallback (all) OK: %s", od)
+                                    except Exception:
+                                        logging.exception("Error en fallback MARKET close-all para %s", symbol)
+                                else:
+                                    # No hay posición real; marcar explícitamente que no se ejecutó
+                                    ev.setdefault('order', {})
+                                    ev['order'] = {
+                                        'category': 'linear',
+                                        'executed': False,
+                                        'side': ('SELL' if side_pos == 'long' else 'BUY'),
+                                        'qty': float(qty_to_exec),
+                                        'reason': 'qty_to_exec==0 after step rounding/cap',
+                                    }
                             else:
                                 # reduce-only: SELL para long, BUY para short
                                 order_side = 'SELL' if side_pos == 'long' else 'BUY'
@@ -432,7 +460,15 @@ class App:
                                 od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(qty_to_exec))
                                 executed = True
                                 ev.setdefault('order', {})
-                                ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side, 'qty': float(qty_to_exec), 'resp': od}
+                                ev['order'] = {
+                                    'category': 'linear',
+                                    'executed': True,
+                                    'side': order_side,
+                                    'qty': float(qty_to_exec),
+                                    'orderType': 'Market',
+                                    'liquidity': 'taker',
+                                    'resp': od,
+                                }
                                 # Adjuntar fee de cierre si el API lo brinda
                                 await self._attach_close_fee_to_event(symbol, ev)
                                 logging.info("Bybit reduce-only MARKET OK: %s", od)
@@ -443,7 +479,15 @@ class App:
                                 od = await asyncio.to_thread(self.trader.place_spot_market_sell, symbol, float(qty_to_exec))
                                 executed = True
                                 ev.setdefault('order', {})
-                                ev['order'] = {'category': 'spot', 'executed': True, 'side': 'SELL', 'qty': float(qty_to_exec), 'resp': od}
+                                ev['order'] = {
+                                    'category': 'spot',
+                                    'executed': True,
+                                    'side': 'SELL',
+                                    'qty': float(qty_to_exec),
+                                    'orderType': 'Market',
+                                    'liquidity': 'taker',
+                                    'resp': od,
+                                }
                                 # Adjuntar fee si está disponible
                                 await self._attach_close_fee_to_event(symbol, ev)
                                 logging.info("SPOT SELL OK: %s", od)
@@ -653,14 +697,32 @@ class App:
                                     "TP/TRAIL omitido: qty ajustada=0 para %s (evento=%.12f)",
                                     symbol, float(qty_ev)
                                 )
-                                ev.setdefault('order', {})
-                                ev['order'] = {
-                                    'category': 'linear',
-                                    'executed': False,
-                                    'side': ('SELL' if side_pos == 'long' else 'BUY'),
-                                    'qty': float(qty_to_exec),
-                                    'reason': 'qty_to_exec==0 after step rounding/cap',
-                                }
+                                if exch_qty > 0:
+                                    try:
+                                        order_side = 'SELL' if side_pos == 'long' else 'BUY'
+                                        od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(exch_qty))
+                                        ev.setdefault('order', {})
+                                        ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side, 'qty': float(exch_qty), 'resp': od}
+                                        await self._attach_close_fee_to_event(symbol, ev)
+                                    except Exception:
+                                        logging.exception("Error en fallback MARKET close-all (trade path) para %s", symbol)
+                                        ev.setdefault('order', {})
+                                        ev['order'] = {
+                                            'category': 'linear',
+                                            'executed': False,
+                                            'side': ('SELL' if side_pos == 'long' else 'BUY'),
+                                            'qty': float(qty_to_exec),
+                                            'reason': 'qty_to_exec==0 after step rounding/cap',
+                                        }
+                                else:
+                                    ev.setdefault('order', {})
+                                    ev['order'] = {
+                                        'category': 'linear',
+                                        'executed': False,
+                                        'side': ('SELL' if side_pos == 'long' else 'BUY'),
+                                        'qty': float(qty_to_exec),
+                                        'reason': 'qty_to_exec==0 after step rounding/cap',
+                                    }
                             else:
                                 order_side = 'SELL' if side_pos == 'long' else 'BUY'
                                 od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(qty_to_exec))
@@ -867,6 +929,14 @@ class App:
         with contextlib.suppress(Exception):
             wb = await asyncio.to_thread(self.trader.get_wallet_overview)
             self._wallet_cache = wb
+        # Actualizar suscripción del WS privado de ejecuciones al nuevo mercado
+        try:
+            pew = getattr(self, '_private_exec_worker', None)
+            if pew is not None and hasattr(pew, 'set_category'):
+                with contextlib.suppress(Exception):
+                    await pew.set_category(self.cfg.market)
+        except Exception:
+            pass
         return self.cfg.market, int(getattr(self.cfg, 'futures_leverage', 10))
 
     async def tg_set_margin_mode(self, mode: str) -> str:
@@ -1117,6 +1187,8 @@ class App:
                 details["action"] = "OPEN"
                 details["executed"] = True
                 details["resp"] = resp
+                # Tipo de orden usada para apertura
+                details["orderType"] = "Limit"
                 if market == "linear":
                     details["leverage"] = int(getattr(self.cfg, 'futures_leverage', 10))
                     details["margin"] = str(getattr(self.cfg, 'futures_margin_mode', 'isolated'))
@@ -1358,6 +1430,40 @@ class App:
                 msg["fee_close"] = float(od.get("fee_close"))
             except Exception:
                 msg["fee_close"] = od.get("fee_close")
+        # Propagar tipo de orden si está disponible
+        if od.get("orderType") is not None:
+            msg["orderType"] = od.get("orderType")
+        elif od.get("order_type") is not None:
+            msg["orderType"] = od.get("order_type")
+        # Propagar tipo de ejecución maker/taker desde cache/resp si existe
+        try:
+            resp = od.get("resp") or {}
+            res = (resp or {}).get("result") or {}
+            oid = res.get("orderId") or res.get("orderID") or res.get("order_id")
+            if oid and isinstance(getattr(self, "_fills_by_order", None), dict):
+                rec = self._fills_by_order.get(str(oid)) or {}
+                if isinstance(rec, dict):
+                    mk = int(rec.get("maker") or 0)
+                    tk = int(rec.get("taker") or 0)
+                    liq = 'maker' if (mk > 0 and tk == 0) else ('taker' if (tk > 0 and mk == 0) else ('mixed' if (mk + tk) > 0 else None))
+                    if liq:
+                        msg["liquidity"] = liq
+        except Exception:
+            pass
+        return msg
+
+    async def _build_order_msg_with_wait(self, od: dict, delay: float = 0.3) -> dict:
+        """Construye el mensaje de orden e intenta esperar brevemente por fills WS para fijar MAKER/TAKER.
+        - Primer intento: _build_order_msg.
+        - Si no hay 'liquidity', espera 'delay' segundos y reintenta una vez.
+        """
+        msg = self._build_order_msg(od)
+        try:
+            if not msg.get("liquidity") and float(delay) > 0:
+                await asyncio.sleep(float(delay))
+                msg = self._build_order_msg(od)
+        except Exception:
+            pass
         return msg
 
     @staticmethod
@@ -1399,7 +1505,7 @@ class App:
             if http is None:
                 return 0.0
             cat = str(category or 'linear').lower()
-            # Nombre del método en pybit v5 puede ser get_execution_list o get_executions
+            # Nombre del métod en pybit v5 puede ser get_execution_list o get_executions
             def _call():
                 try:
                     if hasattr(http, 'get_execution_list'):
@@ -1427,21 +1533,42 @@ class App:
             return 0.0
 
     async def _attach_close_fee_to_event(self, symbol: str, ev: dict):
-        """Adjunta fee_close a ev['order'] y acumula meta['fees_close'] si es posible."""
+        """Adjunta fee_close a ev['order'] y acumula meta['fees_close'] si es posible.
+
+        Preferencia: usar cache de WS privado (self._fills_by_order). Si no, usar respuesta directa
+        del order o, como último recurso, consulta HTTP a /v5/execution/list.
+        """
         try:
             order = ev.get('order') or {}
             resp = order.get('resp') or {}
-            fee = self._extract_fee_from_order_resp(resp)
-            # Si no pudimos extraer, intentar por orderId
+            # Intentar por orderId desde resp
+            oid = None
+            try:
+                res = (resp or {}).get('result') or {}
+                oid = res.get('orderId') or res.get('orderID') or res.get('order_id')
+            except Exception:
+                oid = None
+            fee = 0.0
+            # 1) WS cache
+            if oid and isinstance(getattr(self, '_fills_by_order', None), dict):
+                rec = self._fills_by_order.get(str(oid))
+                if isinstance(rec, dict):
+                    try:
+                        fee = float(rec.get('sum_fee') or 0.0)
+                    except Exception:
+                        fee = 0.0
+                    # Anotar liquidez si está disponible
+                    mk = int(rec.get('maker') or 0)
+                    tk = int(rec.get('taker') or 0)
+                    liq = 'maker' if (mk > 0 and tk == 0) else ('taker' if (tk > 0 and mk == 0) else ('mixed' if (mk + tk) > 0 else None))
+                    if liq:
+                        order['liquidity'] = liq
+            # 2) Extraer de respuesta directa
             if (not fee) or fee <= 0:
-                try:
-                    oid = None
-                    res = (resp or {}).get('result') or {}
-                    oid = res.get('orderId') or res.get('orderID') or res.get('order_id')
-                except Exception:
-                    oid = None
-                if oid:
-                    fee = await self._maybe_fetch_fee_by_order(order.get('category') or (ev.get('market') or 'linear'), symbol, str(oid))
+                fee = self._extract_fee_from_order_resp(resp)
+            # 3) Consulta HTTP como fallback
+            if ((not fee) or fee <= 0) and oid:
+                fee = await self._maybe_fetch_fee_by_order(order.get('category') or (ev.get('market') or 'linear'), symbol, str(oid))
             if fee and fee > 0:
                 order['fee_close'] = float(fee)
                 ev['order'] = order
@@ -1454,6 +1581,98 @@ class App:
                 meta['fees_close'] = float(prev + float(fee))
                 ev['meta'] = meta
         except Exception:
+            pass
+
+    async def _on_private_exec(self, msg: Dict[str, Any]):
+        """Procesa mensajes de 'execution' del WS privado de Bybit.
+
+        Agrega por orderId: suma de execFee, contadores de maker/taker y último flag isMaker.
+        Estructura cache: _fills_by_order[orderId] = {
+            'sum_fee': float, 'maker': int, 'taker': int, 'last_is_maker': bool|None,
+            'symbol': str|None, 'category': str|None, 'sum_qty': float, 'sum_quote': float
+        }
+        """
+        try:
+            if not isinstance(msg, dict):
+                return
+            try:
+                topic = str(msg.get('topic') or '')
+            except Exception:
+                topic = ''
+            if not topic.startswith('execution'):
+                return
+            data = msg.get('data') or []
+            items = data if isinstance(data, list) else [data]
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                oid = it.get('orderId') or it.get('orderID') or it.get('order_id')
+                if not oid:
+                    continue
+                try:
+                    fee = float(it.get('execFee') or it.get('cumExecFee') or 0.0)
+                except Exception:
+                    fee = 0.0
+                # Liquidez
+                is_maker = it.get('isMaker')
+                if isinstance(is_maker, str):
+                    is_maker = True if is_maker in ('1', 'true', 'True') else False if is_maker in ('0', 'false', 'False') else None
+                if is_maker is None:
+                    lli = str(it.get('lastLiquidityInd') or '').lower()
+                    if 'add' in lli or 'maker' in lli:
+                        is_maker = True
+                    elif 'remove' in lli or 'taker' in lli:
+                        is_maker = False
+                try:
+                    q = float(it.get('execQty') or 0.0)
+                except Exception:
+                    q = 0.0
+                try:
+                    px = float(it.get('execPrice') or 0.0)
+                except Exception:
+                    px = 0.0
+                rec = self._fills_by_order.get(str(oid)) or {
+                    'sum_fee': 0.0,
+                    'maker': 0,
+                    'taker': 0,
+                    'last_is_maker': None,
+                    'symbol': it.get('symbol'),
+                    'category': (it.get('category') or (it.get('topic') or '')).lower() if isinstance(it.get('category'), str) else None,
+                    'sum_qty': 0.0,
+                    'sum_quote': 0.0,
+                }
+                rec['sum_fee'] = float(rec.get('sum_fee', 0.0)) + float(fee or 0.0)
+                rec['sum_qty'] = float(rec.get('sum_qty', 0.0)) + float(q or 0.0)
+                rec['sum_quote'] = float(rec.get('sum_quote', 0.0)) + (float(q or 0.0) * float(px or 0.0))
+                if is_maker is True:
+                    rec['maker'] = int(rec.get('maker', 0)) + 1
+                    rec['last_is_maker'] = True
+                elif is_maker is False:
+                    rec['taker'] = int(rec.get('taker', 0)) + 1
+                    rec['last_is_maker'] = False
+                self._fills_by_order[str(oid)] = rec
+                # Intentar asociar estas ejecuciones a la posición abierta correspondiente por orderId
+                try:
+                    sym = (it.get('symbol') or '').upper()
+                    mk = int(rec.get('maker') or 0)
+                    tk = int(rec.get('taker') or 0)
+                    liq = 'maker' if (mk > 0 and tk == 0) else ('taker' if (tk > 0 and mk == 0) else ('mixed' if (mk + tk) > 0 else None))
+                    for pmu in list(self.pm_by_user.values()):
+                        for p in pmu.list_open(sym):
+                            m = dict(p.meta or {})
+                            if str(m.get('entry_order_id') or '') == str(oid):
+                                # Guardar comisión real de apertura acumulada y tipo de liquidez
+                                try:
+                                    m['fees_open'] = float(rec.get('sum_fee') or 0.0)
+                                except Exception:
+                                    m['fees_open'] = m.get('fees_open') or 0.0
+                                if liq:
+                                    m['entry_liquidity'] = liq
+                                p.meta = m
+                except Exception:
+                    pass
+        except Exception:
+            # evitar matar el hilo del WS
             pass
 
     def _need_position_check(self, sig: dict | None, mode: str, market: str, strat) -> bool:
@@ -1492,13 +1711,13 @@ class App:
                 )
                 order_details = await self._validate_and_place(sym, sig)
                 if isinstance(order_details, dict) and order_details.get("reason") != "locked_wait_close":
-                    sig["order"] = self._build_order_msg(order_details)
+                    sig["order"] = await self._build_order_msg_with_wait(order_details)
                 return sig
 
         # Otros mercados o misma dirección
         order_details = await self._validate_and_place(sym, sig)
         if isinstance(order_details, dict) and order_details.get("reason") != "locked_wait_close":
-            sig["order"] = self._build_order_msg(order_details)
+            sig["order"] = await self._build_order_msg_with_wait(order_details)
         return sig
 
     async def _handle_no_signal_close(self, sym: str, tf: str, price: float, t: int,
@@ -1608,6 +1827,15 @@ class App:
                             meta_open["leverage"] = od.get("leverage")
                         if od.get("margin") is not None:
                             meta_open["margin"] = od.get("margin")
+                        # Guardar orderId de entrada para enlazar fills del WS
+                        try:
+                            resp = od.get("resp") or {}
+                            res = (resp or {}).get("result") or {}
+                            oid = res.get("orderId") or res.get("orderID") or res.get("order_id")
+                            if oid:
+                                meta_open["entry_order_id"] = str(oid)
+                        except Exception:
+                            pass
                     # Asegurar leverage por defecto para linear si no viene de la orden
                     try:
                         if market == "linear" and meta_open.get("leverage") is None:
@@ -2118,6 +2346,22 @@ class App:
                 pass
         return out
 
+    def get_kline_status_for_symbol(self, sym: str) -> Dict[str, Any]:
+        """Devuelve mapa {tf: status_dict} para KLINE de un símbolo dado."""
+        out: Dict[str, Any] = {}
+        try:
+            su = str(sym).upper()
+            for (s, tf), w in self.kline_workers.items():
+                if s != su:
+                    continue
+                try:
+                    out[tf] = w.get_status()
+                except Exception:
+                    out[tf] = {"connected": False}
+        except Exception:
+            pass
+        return out
+
     def get_last_condition(self, sym: str, tf: str) -> Dict[str, Any] | None:
         """Devuelve la última condición de mercado calculada por la estrategia para (sym, tf).
         Requiere que el stream para ese símbolo/TF esté activo.
@@ -2139,8 +2383,8 @@ class App:
         return None
 
     def get_ws_statuses(self) -> Dict[str, Any]:
-        """Resumen del estado de los WebSockets (kline/ticker/trade/liquidations)."""
-        out: Dict[str, Any] = {"kline": {}, "ticker": {}, "trade": {}, "liquidations": {}}
+        """Resumen del estado de los WebSockets (kline/ticker/trade/liquidations/private)."""
+        out: Dict[str, Any] = {"kline": {}, "ticker": {}, "trade": {}, "liquidations": {}, "private": {}}
         try:
             for (sym, tf), w in self.kline_workers.items():
                 try:
@@ -2166,6 +2410,13 @@ class App:
                         out["liquidations"] = liq_stats
                 except Exception:
                     pass
+            # private executions (fills)
+            pew = getattr(self, '_private_exec_worker', None)
+            if pew is not None and hasattr(pew, 'get_status'):
+                try:
+                    out["private"] = pew.get_status()
+                except Exception:
+                    out["private"] = {"connected": False}
         except Exception as e:
             try:
                 log.exception("Error construyendo estado WS: %s", e)
@@ -2233,7 +2484,16 @@ class App:
                 lines.append("\n[LIQUIDATIONS]")
                 for sym in sorted(liq.keys()):
                     lines.append(f"- {sym}: {_fmt_status(liq.get(sym) or {})}")
-            if not k and not t and not tr and not liq:
+            # PRIVATE (fills)
+            priv = out.get("private") or {}
+            if priv:
+                lines.append("\n[PRIVATE]")
+                try:
+                    tname = str(priv.get('topic') or 'execution')
+                except Exception:
+                    tname = 'execution'
+                lines.append(f"- {tname}: {_fmt_status(priv)}")
+            if not k and not t and not tr and not liq and not priv:
                 lines.append("No hay conexiones activas.")
         except Exception as e:
             try:
@@ -2514,6 +2774,11 @@ class App:
             # Callbacks de demanda
             self.notifier.on_subscribe = self.start_stream
             self.notifier.on_unsubscribe = self.stop_stream
+            # Exponer estado de KLINE por símbolo para marcar checks en UI
+            try:
+                self.notifier.get_kline_status_for_symbol = self.get_kline_status_for_symbol
+            except Exception:
+                pass
             # Sincronizar “🎛 Modo” con ejecución real (TRADE_DIRECTION global)
             try:
                 self.notifier.on_set_trade_direction = self.set_trade_direction
@@ -2608,6 +2873,22 @@ class App:
             except Exception:
                 pass
             await self.notifier.start()
+            # Iniciar WS privado de ejecuciones (fills) si hay credenciales y ejecución real
+            try:
+                if self.cfg.execute_orders and getattr(self, 'trader', None):
+                    api_key = (self.cfg.bybit_api_key or '').strip()
+                    api_secret = (self.cfg.bybit_api_secret or '').strip()
+                    if api_key and api_secret:
+                        self._private_exec_worker = PrivateExecWorker(
+                            api_key=api_key,
+                            api_secret=api_secret,
+                            testnet=bool(self.cfg.bybit_testnet),
+                            on_message=self._on_private_exec,
+                            category="linear",
+                        )
+                        self._private_exec_task = asyncio.create_task(self._private_exec_worker.run())
+            except Exception:
+                logging.exception("No se pudo iniciar PrivateExecWorker")
             # Mantener vivo el proceso (polling corre en una tarea interna)
             self._forever = asyncio.Event()
             await self._forever.wait()
@@ -2620,6 +2901,23 @@ class App:
         tasks += [asyncio.create_task(w.run()) for w in self.trade_workers.values()]
         for (sym, tf), q in self.kline_queues.items():
             tasks.append(asyncio.create_task(self._consume_kline(sym, tf, q)))
+        # Private exec WS también en modo consola
+        try:
+            if self.cfg.execute_orders and getattr(self, 'trader', None):
+                api_key = (self.cfg.bybit_api_key or '').strip()
+                api_secret = (self.cfg.bybit_api_secret or '').strip()
+                if api_key and api_secret:
+                    self._private_exec_worker = PrivateExecWorker(
+                        api_key=api_key,
+                        api_secret=api_secret,
+                        testnet=bool(self.cfg.bybit_testnet),
+                        on_message=self._on_private_exec,
+                        category="linear",
+                    )
+                    self._private_exec_task = asyncio.create_task(self._private_exec_worker.run())
+                    tasks.append(self._private_exec_task)
+        except Exception:
+            logging.exception("No se pudo iniciar PrivateExecWorker (consola)")
         await asyncio.gather(*tasks)
 
     async def shutdown(self, broadcast_text: str | None = None):
@@ -2663,6 +2961,18 @@ class App:
                 await t
         self.trade_workers.clear()
         self.trade_tasks.clear()
+        # Detener WS privado de ejecuciones
+        pew = getattr(self, '_private_exec_worker', None)
+        if pew is not None and hasattr(pew, 'stop'):
+            with contextlib.suppress(Exception):
+                await pew.stop()
+        pet = getattr(self, '_private_exec_task', None)
+        if pet is not None:
+            pet.cancel()
+            with contextlib.suppress(Exception):
+                await pet
+        self._private_exec_worker = None
+        self._private_exec_task = None
         # Avisar por Telegram (si existe)
         notifier = getattr(self, 'notifier', None)
         if notifier is not None:
