@@ -1091,7 +1091,12 @@ class App:
         }
 
     def _compute_order_qty(self, symbol: str, price_hint: float | None) -> float:
-        """Calcula la cantidad a ordenar en función de la config (ORDER_QTY/ORDER_USD/ORDER_PCT)."""
+        """Calcula la cantidad a ordenar en función de la config (ORDER_QTY/ORDER_USD/ORDER_PCT).
+
+        - Si execute_orders=False (paper mode), usa un capital ficticio (paper_capital_usdt, por defecto 10000 USDT)
+          y calcula qty = (order_pct * capital_ficticio) / precio.
+        - Si execute_orders=True, intenta usar el total de la wallet en Bybit (cacheada) para order_pct.
+        """
         try:
             # Prioridad 1: cantidad fija
             if self.cfg.order_qty and self.cfg.order_qty > 0:
@@ -1106,13 +1111,21 @@ class App:
             # Prioridad 3: Porcentaje del capital total
             pct = float(getattr(self.cfg, 'order_pct', 0.0) or 0.0)
             if pct > 0:
-                total_usd = 0.0
-                try:
-                    total_usd = float((getattr(self, '_wallet_cache', None) or {}).get('total', 0.0))
-                except Exception:
-                    total_usd = 0.0
-                if total_usd > 0:
-                    notional = max(0.0, pct * total_usd)
+                base_total_usd = 0.0
+                if bool(getattr(self.cfg, 'execute_orders', False)):
+                    # Modo real: usar wallet si está disponible
+                    try:
+                        base_total_usd = float((getattr(self, '_wallet_cache', None) or {}).get('total', 0.0))
+                    except Exception:
+                        base_total_usd = 0.0
+                else:
+                    # Paper mode: usar capital ficticio
+                    try:
+                        base_total_usd = float(getattr(self.cfg, 'paper_capital_usdt', 10000.0) or 10000.0)
+                    except Exception:
+                        base_total_usd = 10000.0
+                if base_total_usd > 0:
+                    notional = max(0.0, pct * base_total_usd)
                     if notional > 0:
                         return max(0.0, notional / price)
         except Exception:
@@ -1835,6 +1848,14 @@ class App:
                             oid = res.get("orderId") or res.get("orderID") or res.get("order_id")
                             if oid:
                                 meta_open["entry_order_id"] = str(oid)
+                        except Exception:
+                            pass
+                    else:
+                        # Paper mode o sin detalles de orden: fijar qty con capital ficticio y order_pct
+                        try:
+                            q_paper = float(self._compute_order_qty(sym, price_hint=price))
+                            if q_paper > 0:
+                                meta_open["qty"] = float(q_paper)
                         except Exception:
                             pass
                     # Asegurar leverage por defecto para linear si no viene de la orden
