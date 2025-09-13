@@ -223,7 +223,7 @@ class App:
         return pmu.get_stats()
 
     async def tg_close_position(self, chat_id: int, symbol: str, interval: str, exit_price: float, closed_at: int) -> \
-    Dict[str, Any]:
+            Dict[str, Any]:
         """Cierra la posición del usuario (chat) para symbol+interval y devuelve el evento de cierre.
 
         - En futuros (linear) y si la ejecución real está habilitada, envía CLOSE a mercado (reduceOnly) vía Bybit.
@@ -267,7 +267,9 @@ class App:
                             p.meta['funding_applied'] = True
                             p.meta['category'] = 'linear'
                         else:
-                            p.meta = {'funding_usdt': float(total_funding), 'funding_items': (fund or {}).get('items') or [], 'funding_applied': True, 'category': 'linear', 'interval': tf}
+                            p.meta = {'funding_usdt': float(total_funding),
+                                      'funding_items': (fund or {}).get('items') or [], 'funding_applied': True,
+                                      'category': 'linear', 'interval': tf}
                     except Exception:
                         logging.exception("No se pudo obtener funding para %s", sym)
         except Exception:
@@ -423,7 +425,8 @@ class App:
                                 if exch_qty > 0:
                                     try:
                                         order_side = 'SELL' if side_pos == 'long' else 'BUY'
-                                        od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(exch_qty))
+                                        od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol,
+                                                                     order_side, float(exch_qty))
                                         executed = True
                                         ev.setdefault('order', {})
                                         ev['order'] = {
@@ -457,7 +460,8 @@ class App:
                                     "TP/TRAIL: market=linear side_pos=%s qty_ev=%.12f qty_exch=%.12f qty_exec=%.12f symbol=%s",
                                     side_pos, float(qty_ev), float(exch_qty), float(qty_to_exec), symbol
                                 )
-                                od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(qty_to_exec))
+                                od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side,
+                                                             float(qty_to_exec))
                                 executed = True
                                 ev.setdefault('order', {})
                                 ev['order'] = {
@@ -476,7 +480,8 @@ class App:
                             # Sólo aplica a largos (tenencia de base). Para short en spot, no hacer nada.
                             if side_pos == 'long':
                                 logging.info("TP parcial SPOT SELL qty=%.12f %s", float(qty_to_exec), symbol)
-                                od = await asyncio.to_thread(self.trader.place_spot_market_sell, symbol, float(qty_to_exec))
+                                od = await asyncio.to_thread(self.trader.place_spot_market_sell, symbol,
+                                                             float(qty_to_exec))
                                 executed = True
                                 ev.setdefault('order', {})
                                 ev['order'] = {
@@ -498,7 +503,8 @@ class App:
                     if ev.get('type') == 'TRAIL_STOP':
                         # Determinar TF desde meta
                         interval = str(((ev.get('meta') or {}).get('interval')) or 'ALL')
-                        close_ev = pmu.close(symbol.upper(), interval, exit_price=float(last), closed_at=int(time.time()))
+                        close_ev = pmu.close(symbol.upper(), interval, exit_price=float(last),
+                                             closed_at=int(time.time()))
                         if close_ev:
                             # Marcar motivo de cierre por trailing stop
                             try:
@@ -509,7 +515,8 @@ class App:
                             if ev.get('order'):
                                 close_ev['order'] = ev['order']
                             # Notificar cierre
-                            msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
+                            msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(
+                                close_ev)
                             # Thread por operación (símbolo+TF+entry_at)
                             try:
                                 op_id = (close_ev.get('meta') or {}).get('entry_at')
@@ -522,14 +529,18 @@ class App:
                             # Enviar álbum de cierre (gráfica + card) con la descripción del cierre
                             try:
                                 if hasattr(self.notifier, 'create_and_send_close_album'):
-                                    await self.notifier.create_and_send_close_album(cid, close_ev, thread_key, caption=msg)
+                                    await self.notifier.create_and_send_close_album(cid, close_ev, thread_key,
+                                                                                    caption=msg)
                                     with contextlib.suppress(Exception):
                                         if hasattr(self.notifier, 'record_trade'):
                                             self.notifier.record_trade(cid, close_ev)
-                                elif hasattr(self.notifier, 'create_and_send_trade_card') and hasattr(self.notifier, 'create_and_send_candle_chart'):
+                                elif hasattr(self.notifier, 'create_and_send_trade_card') and hasattr(self.notifier,
+                                                                                                      'create_and_send_candle_chart'):
                                     # Fallback: enviar ambas imágenes por separado, usando el mensaje de cierre solo en la primera
-                                    await self.notifier.create_and_send_candle_chart(cid, close_ev, thread_key, caption=msg)
-                                    await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key, caption=None)
+                                    await self.notifier.create_and_send_candle_chart(cid, close_ev, thread_key,
+                                                                                     caption=msg)
+                                    await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key,
+                                                                                   caption=None)
                                     with contextlib.suppress(Exception):
                                         if hasattr(self.notifier, 'record_trade'):
                                             self.notifier.record_trade(cid, close_ev)
@@ -686,7 +697,8 @@ class App:
                             if qty_step not in (None, '', '0'):
                                 from decimal import Decimal, ROUND_DOWN
                                 try:
-                                    qd = Decimal(str(qty_to_exec)); step = Decimal(str(qty_step))
+                                    qd = Decimal(str(qty_to_exec));
+                                    step = Decimal(str(qty_step))
                                     if step > 0:
                                         mul = (qd / step).to_integral_value(rounding=ROUND_DOWN)
                                         qty_to_exec = float(mul * step)
@@ -700,12 +712,15 @@ class App:
                                 if exch_qty > 0:
                                     try:
                                         order_side = 'SELL' if side_pos == 'long' else 'BUY'
-                                        od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(exch_qty))
+                                        od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol,
+                                                                     order_side, float(exch_qty))
                                         ev.setdefault('order', {})
-                                        ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side, 'qty': float(exch_qty), 'resp': od}
+                                        ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side,
+                                                       'qty': float(exch_qty), 'resp': od}
                                         await self._attach_close_fee_to_event(symbol, ev)
                                     except Exception:
-                                        logging.exception("Error en fallback MARKET close-all (trade path) para %s", symbol)
+                                        logging.exception("Error en fallback MARKET close-all (trade path) para %s",
+                                                          symbol)
                                         ev.setdefault('order', {})
                                         ev['order'] = {
                                             'category': 'linear',
@@ -725,14 +740,17 @@ class App:
                                     }
                             else:
                                 order_side = 'SELL' if side_pos == 'long' else 'BUY'
-                                od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side, float(qty_to_exec))
+                                od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side,
+                                                             float(qty_to_exec))
                                 ev.setdefault('order', {})
-                                ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side, 'qty': float(qty_to_exec), 'resp': od}
+                                ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side,
+                                               'qty': float(qty_to_exec), 'resp': od}
                                 await self._attach_close_fee_to_event(symbol, ev)
                         elif market == 'spot' and side_pos == 'long':
                             od = await asyncio.to_thread(self.trader.place_spot_market_sell, symbol, float(qty_to_exec))
                             ev.setdefault('order', {})
-                            ev['order'] = {'category': 'spot', 'executed': True, 'side': 'SELL', 'qty': float(qty_to_exec), 'resp': od}
+                            ev['order'] = {'category': 'spot', 'executed': True, 'side': 'SELL',
+                                           'qty': float(qty_to_exec), 'resp': od}
                             await self._attach_close_fee_to_event(symbol, ev)
                     except Exception:
                         logging.exception("Error ejecutando parcial/trailing real (trade path) para %s", symbol)
@@ -740,7 +758,8 @@ class App:
                 try:
                     if ev.get('type') == 'TRAIL_STOP':
                         interval = str(((ev.get('meta') or {}).get('interval')) or 'ALL')
-                        close_ev = pmu.close(symbol.upper(), interval, exit_price=float(last), closed_at=int(time.time()))
+                        close_ev = pmu.close(symbol.upper(), interval, exit_price=float(last),
+                                             closed_at=int(time.time()))
                         if close_ev:
                             # Marcar motivo de cierre por trailing stop
                             try:
@@ -751,7 +770,8 @@ class App:
                             if ev.get('order'):
                                 close_ev['order'] = ev['order']
                             # Notificar cierre (álbum si está disponible)
-                            msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
+                            msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(
+                                close_ev)
                             try:
                                 op_id = (close_ev.get('meta') or {}).get('entry_at')
                             except Exception:
@@ -762,14 +782,18 @@ class App:
                                 thread_key = f"TRADE:{symbol.upper()}:{interval}"
                             try:
                                 if hasattr(self.notifier, 'create_and_send_close_album'):
-                                    await self.notifier.create_and_send_close_album(cid, close_ev, thread_key, caption=msg)
+                                    await self.notifier.create_and_send_close_album(cid, close_ev, thread_key,
+                                                                                    caption=msg)
                                     with contextlib.suppress(Exception):
                                         if hasattr(self.notifier, 'record_trade'):
                                             self.notifier.record_trade(cid, close_ev)
-                                elif hasattr(self.notifier, 'create_and_send_trade_card') and hasattr(self.notifier, 'create_and_send_candle_chart'):
+                                elif hasattr(self.notifier, 'create_and_send_trade_card') and hasattr(self.notifier,
+                                                                                                      'create_and_send_candle_chart'):
                                     # Fallback: enviar ambas imágenes por separado
-                                    await self.notifier.create_and_send_candle_chart(cid, close_ev, thread_key, caption=msg)
-                                    await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key, caption=None)
+                                    await self.notifier.create_and_send_candle_chart(cid, close_ev, thread_key,
+                                                                                     caption=msg)
+                                    await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key,
+                                                                                   caption=None)
                                     with contextlib.suppress(Exception):
                                         if hasattr(self.notifier, 'record_trade'):
                                             self.notifier.record_trade(cid, close_ev)
@@ -1014,7 +1038,8 @@ class App:
                 # Validar credenciales antes de activar
                 if not api_key or not api_secret or not market_ok:
                     self.cfg.execute_orders = False
-                    logging.warning("No se puede activar ejecución real: faltan credenciales de Bybit o market inválido.")
+                    logging.warning(
+                        "No se puede activar ejecución real: faltan credenciales de Bybit o market inválido.")
                     return False
                 # Activar y preparar trader
                 self.cfg.execute_orders = True
@@ -1093,9 +1118,10 @@ class App:
     def _compute_order_qty(self, symbol: str, price_hint: float | None) -> float:
         """Calcula la cantidad a ordenar en función de la config (ORDER_QTY/ORDER_USD/ORDER_PCT).
 
-        - Si execute_orders=False (paper mode), usa un capital ficticio (paper_capital_usdt, por defecto 10000 USDT)
-          y calcula qty = (order_pct * capital_ficticio) / precio.
-        - Si execute_orders=True, intenta usar el total de la wallet en Bybit (cacheada) para order_pct.
+        Nota: SOLO en futuros (market=="linear"), si se usa ORDER_PCT, el capital
+        asignado se multiplica por el apalancamiento configurado (futures_leverage).
+        Esto permite que, por ejemplo, con balance=1000 USDT y ORDER_PCT=0.10 y
+        leverage=10x, el notional utilizado sea 100 USDT * 10 = 1000 USDT.
         """
         try:
             # Prioridad 1: cantidad fija
@@ -1111,21 +1137,25 @@ class App:
             # Prioridad 3: Porcentaje del capital total
             pct = float(getattr(self.cfg, 'order_pct', 0.0) or 0.0)
             if pct > 0:
-                base_total_usd = 0.0
-                if bool(getattr(self.cfg, 'execute_orders', False)):
-                    # Modo real: usar wallet si está disponible
+                total_usd = 0.0
+                try:
+                    total_usd = float((getattr(self, '_wallet_cache', None) or {}).get('total', 0.0))
+                except Exception:
+                    total_usd = 0.0
+                if total_usd > 0:
+                    notional = max(0.0, pct * total_usd)
+                    # SOLO en futuros (linear) aplicar leverage sobre el % usado
                     try:
-                        base_total_usd = float((getattr(self, '_wallet_cache', None) or {}).get('total', 0.0))
+                        market = str(getattr(self.cfg, 'market', 'spot')).lower()
                     except Exception:
-                        base_total_usd = 0.0
-                else:
-                    # Paper mode: usar capital ficticio
-                    try:
-                        base_total_usd = float(getattr(self.cfg, 'paper_capital_usdt', 10000.0) or 10000.0)
-                    except Exception:
-                        base_total_usd = 10000.0
-                if base_total_usd > 0:
-                    notional = max(0.0, pct * base_total_usd)
+                        market = 'spot'
+                    if market == 'linear':
+                        try:
+                            lev = int(getattr(self.cfg, 'futures_leverage', 10))
+                        except Exception:
+                            lev = 10
+                        if lev and lev > 1:
+                            notional = notional * float(lev)
                     if notional > 0:
                         return max(0.0, notional / price)
         except Exception:
@@ -1459,7 +1489,8 @@ class App:
                 if isinstance(rec, dict):
                     mk = int(rec.get("maker") or 0)
                     tk = int(rec.get("taker") or 0)
-                    liq = 'maker' if (mk > 0 and tk == 0) else ('taker' if (tk > 0 and mk == 0) else ('mixed' if (mk + tk) > 0 else None))
+                    liq = 'maker' if (mk > 0 and tk == 0) else (
+                        'taker' if (tk > 0 and mk == 0) else ('mixed' if (mk + tk) > 0 else None))
                     if liq:
                         msg["liquidity"] = liq
         except Exception:
@@ -1519,6 +1550,7 @@ class App:
             if http is None:
                 return 0.0
             cat = str(category or 'linear').lower()
+
             # Nombre del métod en pybit v5 puede ser get_execution_list o get_executions
             def _call():
                 try:
@@ -1529,6 +1561,7 @@ class App:
                 except Exception:
                     return None
                 return None
+
             resp = await asyncio.to_thread(_call)
             res = (resp or {}).get('result') or {}
             lst = res.get('list') or []
@@ -1574,7 +1607,8 @@ class App:
                     # Anotar liquidez si está disponible
                     mk = int(rec.get('maker') or 0)
                     tk = int(rec.get('taker') or 0)
-                    liq = 'maker' if (mk > 0 and tk == 0) else ('taker' if (tk > 0 and mk == 0) else ('mixed' if (mk + tk) > 0 else None))
+                    liq = 'maker' if (mk > 0 and tk == 0) else (
+                        'taker' if (tk > 0 and mk == 0) else ('mixed' if (mk + tk) > 0 else None))
                     if liq:
                         order['liquidity'] = liq
             # 2) Extraer de respuesta directa
@@ -1582,7 +1616,8 @@ class App:
                 fee = self._extract_fee_from_order_resp(resp)
             # 3) Consulta HTTP como fallback
             if ((not fee) or fee <= 0) and oid:
-                fee = await self._maybe_fetch_fee_by_order(order.get('category') or (ev.get('market') or 'linear'), symbol, str(oid))
+                fee = await self._maybe_fetch_fee_by_order(order.get('category') or (ev.get('market') or 'linear'),
+                                                           symbol, str(oid))
             if fee and fee > 0:
                 order['fee_close'] = float(fee)
                 ev['order'] = order
@@ -1630,7 +1665,8 @@ class App:
                 # Liquidez
                 is_maker = it.get('isMaker')
                 if isinstance(is_maker, str):
-                    is_maker = True if is_maker in ('1', 'true', 'True') else False if is_maker in ('0', 'false', 'False') else None
+                    is_maker = True if is_maker in ('1', 'true', 'True') else False if is_maker in ('0', 'false',
+                                                                                                    'False') else None
                 if is_maker is None:
                     lli = str(it.get('lastLiquidityInd') or '').lower()
                     if 'add' in lli or 'maker' in lli:
@@ -1651,7 +1687,8 @@ class App:
                     'taker': 0,
                     'last_is_maker': None,
                     'symbol': it.get('symbol'),
-                    'category': (it.get('category') or (it.get('topic') or '')).lower() if isinstance(it.get('category'), str) else None,
+                    'category': (it.get('category') or (it.get('topic') or '')).lower() if isinstance(
+                        it.get('category'), str) else None,
                     'sum_qty': 0.0,
                     'sum_quote': 0.0,
                 }
@@ -1670,7 +1707,8 @@ class App:
                     sym = (it.get('symbol') or '').upper()
                     mk = int(rec.get('maker') or 0)
                     tk = int(rec.get('taker') or 0)
-                    liq = 'maker' if (mk > 0 and tk == 0) else ('taker' if (tk > 0 and mk == 0) else ('mixed' if (mk + tk) > 0 else None))
+                    liq = 'maker' if (mk > 0 and tk == 0) else (
+                        'taker' if (tk > 0 and mk == 0) else ('mixed' if (mk + tk) > 0 else None))
                     for pmu in list(self.pm_by_user.values()):
                         for p in pmu.list_open(sym):
                             m = dict(p.meta or {})
@@ -1879,9 +1917,11 @@ class App:
                             'meta': meta_open,
                         }
                 # Construir mensaje (incluye setup si fue adjuntado)
-                msg_sig = self.notifier.fmt_signal(sig_for_msg) if hasattr(self.notifier, 'fmt_signal') else str(sig_for_msg)
+                msg_sig = self.notifier.fmt_signal(sig_for_msg) if hasattr(self.notifier, 'fmt_signal') else str(
+                    sig_for_msg)
                 # Solo enviar la gráfica con el mensaje como caption (evitar texto duplicado)
-                if getattr(self.cfg, 'send_candle_chart_on_open', True) and hasattr(self.notifier, 'create_and_send_candle_chart'):
+                if getattr(self.cfg, 'send_candle_chart_on_open', True) and hasattr(self.notifier,
+                                                                                    'create_and_send_candle_chart'):
                     try:
                         ev_open = {
                             **sig_for_msg,
@@ -1975,7 +2015,8 @@ class App:
                         except Exception:
                             pass
 
-                        msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
+                        msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(
+                            close_ev)
                         # Thread por operación (usar entry_at si está disponible)
                         try:
                             op_id = (close_ev.get('meta') or {}).get('entry_at')
@@ -1988,7 +2029,8 @@ class App:
                         has_album = hasattr(self.notifier, 'create_and_send_close_album')
                         if has_album:
                             try:
-                                await self.notifier.create_and_send_close_album(cid, close_ev, thread_key, caption=msg_close)
+                                await self.notifier.create_and_send_close_album(cid, close_ev, thread_key,
+                                                                                caption=msg_close)
                                 with contextlib.suppress(Exception):
                                     if hasattr(self.notifier, 'record_trade'):
                                         self.notifier.record_trade(cid, close_ev)
@@ -2017,14 +2059,16 @@ class App:
                                 else:
                                     tasks.append(self.notifier.send_text(msg_close))
                             # Enviar gráfico de velas al cerrar si está habilitado
-                            if getattr(self.cfg, 'send_candle_chart_on_close', True) and hasattr(self.notifier, 'create_and_send_candle_chart'):
+                            if getattr(self.cfg, 'send_candle_chart_on_close', True) and hasattr(self.notifier,
+                                                                                                 'create_and_send_candle_chart'):
                                 try:
                                     ev_close = dict(close_ev)
                                     m = ev_close.get('meta') or {}
                                     if 'interval' not in m:
                                         m['interval'] = tf
                                     ev_close['meta'] = m
-                                    await self.notifier.create_and_send_candle_chart(cid, ev_close, thread_key, caption=msg_close)
+                                    await self.notifier.create_and_send_candle_chart(cid, ev_close, thread_key,
+                                                                                     caption=msg_close)
                                 except Exception:
                                     pass
                         # Activar guarda de re-entrada: exigir pullback a EMA55 + continuación antes de nueva entrada
@@ -2102,7 +2146,8 @@ class App:
 
                 # Oportunidad para limpiar guardas de reentrada si hay pullback a EMA55 + señal
                 try:
-                    self._maybe_clear_reentry_guard(sym, tf, strat, c, bool(getattr(strat, 'last_cond_long', False)), bool(getattr(strat, 'last_cond_short', False)))
+                    self._maybe_clear_reentry_guard(sym, tf, strat, c, bool(getattr(strat, 'last_cond_long', False)),
+                                                    bool(getattr(strat, 'last_cond_short', False)))
                 except Exception:
                     pass
 
@@ -2120,6 +2165,23 @@ class App:
                         except Exception:
                             pass
                         sig = None
+                    # Prioridad MTF: entrar solo en la TF más pequeña elegible
+                    if sig:
+                        try:
+                            active = self._mtf_active_set(sym, stype)
+                            allowed_tf = self._mtf_pick_entry_tf(active)
+                        except Exception:
+                            allowed_tf = None
+                        if allowed_tf and allowed_tf != tf:
+                            try:
+                                cond_cur = getattr(strat, 'last_condition', {}) or {}
+                                reasons = list(cond_cur.get('waiting_reasons') or [])
+                                reasons.append(f"Prioridad MTF: operar en {allowed_tf}, no en {tf}")
+                                cond_cur['waiting_reasons'] = reasons
+                                strat.last_condition = cond_cur
+                            except Exception:
+                                pass
+                            sig = None
                     # Multi-timeframe: verificar dependencias con razones
                     if sig:
                         ok_mtf, reasons = self._mtf_gate_check(sym, tf, stype)
@@ -2191,7 +2253,7 @@ class App:
         # Reglas de dependencias
         deps = {
             '5m': ['15m', '1h'],
-            '15m': ['1h'],
+            '15m': ['1h', '4h', '1d'],
             '1h': ['4h', '1d'],
             '4h': ['1d'],
             '1d': ['1w'],
@@ -2210,7 +2272,8 @@ class App:
                 return False
             # Alineación estricta usando régimen: BUY exige UP, SELL exige DOWN, con confianza mínima
             dir_reg = (cond or {}).get('regime_direction') or (getattr(strat, 'regime', {}) or {}).get('direction')
-            conf = float((cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
+            conf = float(
+                (cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
             thr = 0.3  # umbral de confianza mínima (ajustable)
             if sig_dir == 'BUY':
                 if dir_reg != 'UP' or conf < thr:
@@ -2227,7 +2290,7 @@ class App:
         reasons = []
         deps = {
             '5m': ['15m', '1h'],
-            '15m': ['1h'],
+            '15m': ['1h', '4h', '1d'],
             '1h': ['4h', '1d'],
             '4h': ['1d'],
             '1d': ['1w'],
@@ -2245,16 +2308,53 @@ class App:
                 reasons.append(f"Esperando datos en {htf} (warmup)")
                 continue
             dir_reg = (cond or {}).get('regime_direction') or (getattr(strat, 'regime', {}) or {}).get('direction')
-            conf = float((cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
+            conf = float(
+                (cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
             thr = 0.3
             if sig_dir == 'BUY':
                 if dir_reg != 'UP' or conf < thr:
-                    reasons.append(f"Alineación con {htf}: se requiere UP (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
+                    reasons.append(
+                        f"Alineación con {htf}: se requiere UP (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
             elif sig_dir == 'SELL':
                 if dir_reg != 'DOWN' or conf < thr:
-                    reasons.append(f"Alineación con {htf}: se requiere DOWN (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
+                    reasons.append(
+                        f"Alineación con {htf}: se requiere DOWN (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
         ok = len(reasons) == 0
         return ok, reasons
+
+    def _mtf_active_set(self, sym: str, dir_key: str) -> set[str]:
+        active: set[str] = set()
+        try:
+            for (s, tf2), strat in self.strategies.items():
+                if s != sym:
+                    continue
+                if str(dir_key).upper() == 'BUY':
+                    if bool(getattr(strat, 'last_cond_long', False)):
+                        active.add(tf2)
+                elif str(dir_key).upper() == 'SELL':
+                    if bool(getattr(strat, 'last_cond_short', False)):
+                        active.add(tf2)
+        except Exception:
+            pass
+        return active
+
+    def _mtf_pick_entry_tf(self, active_set: set[str]) -> str | None:
+        """Elige la TF más pequeña que esté activa y cumpla sus dependencias."""
+        deps = {
+            '5m': ['15m', '1h'],
+            '15m': ['1h', '4h', '1d'],
+            '1h': ['4h', '1d'],
+            '4h': ['1d'],
+            '1d': ['1w'],
+        }
+        priority = ['5m', '15m', '1h', '4h', '1d', '1w']
+        for tf in priority:
+            if tf not in active_set:
+                continue
+            need = deps.get(tf, [])
+            if all(dep in active_set for dep in need):
+                return tf
+        return None
 
     async def start_stream(self, sym: str, tf: str):
         """Arranca WS para (sym, tf) y asegura ticker/trade por símbolo bajo demanda."""

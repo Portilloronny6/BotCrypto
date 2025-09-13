@@ -622,10 +622,10 @@ class TelegramNotifier:
             # Dependencias por TF (para habilitar MTF automáticamente)
             deps_map: Dict[str, List[str]] = {
                 '5m': ['15m', '1h'],
-                '15m': ['1h'],
+                '15m': ['1h', '4h', '1d'],
                 '1h': ['4h', '1d'],
                 '4h': ['1d'],
-                '1d': ['4h'],  # simétrico en UI
+                '1d': ['1w'],  # actualizado: 1d depende de 1w
             }
 
             # Lista de TFs a activar (incluye la seleccionada)
