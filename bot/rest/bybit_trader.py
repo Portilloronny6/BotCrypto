@@ -791,11 +791,14 @@ class BybitTrader:
             raise ValueError("side debe ser BUY o SELL")
         if qty is None or qty <= 0:
             raise ValueError("qty debe ser > 0")
-        # Ajustar qty al stepSize (sin precio para market)
+        # Ajustar qty al stepSize (sin precio para market). Usar ceil para no sub-redondear.
         inst = self._get_instrument_info(symbol)
         lot = inst.get("lotSizeFilter", {}) or {}
         qty_step = lot.get("qtyStep") or lot.get("stepSize") or "0"
-        q_adj = self._floor_to_step(qty, qty_step if qty_step not in (None, "", "0") else 0)
+        try:
+            q_adj = self._ceil_to_step(qty, qty_step if qty_step not in (None, "", "0") else 0)
+        except Exception:
+            q_adj = self._floor_to_step(qty, qty_step if qty_step not in (None, "", "0") else 0)
         req = {
             "category": "linear",
             "symbol": symbol.upper(),
@@ -1035,7 +1038,7 @@ class BybitTrader:
         """Cierra todas las piernas abiertas (hedge o one-way) con órdenes MARKET reduceOnly.
 
         Retorna un resumen: {
-          symbol, closed: int, legs: [ {src_side, qty, close_side, resp}|{src_side, qty, close_side, error} ]
+          symbol, closed: int, legs: [ {src_side, qty, close_side, resp}|{src_side, qty, close_side, error} ], sweeps: int
         }
         """
         if str(self.category).lower() != "linear":
@@ -1043,34 +1046,76 @@ class BybitTrader:
         sym = str(symbol or "").upper()
         legs: list[dict] = []
         closed = 0
+
+        # Preparar step de cantidad para ceilear envíos en barridos
         try:
-            resp = self._http.get_positions(category="linear", symbol=sym)
-            result = (resp or {}).get("result") or {}
-            items = result.get("list") or []
-        except Exception as e:
-            self._log.warning("close_all_positions_market: get_positions error: %s", e)
-            items = []
-        # Recorre todas las posibles piernas (long/short)
-        for it in items or []:
-            size_str = it.get("size") or it.get("positionQty") or it.get("qty")
+            inst = self._get_instrument_info(sym)
+            lot = (inst.get("lotSizeFilter") or {})
+            qty_step = lot.get("qtyStep") or lot.get("stepSize") or "0"
+        except Exception:
+            qty_step = "0"
+
+        def _ceil_to_step_val(val: float) -> float:
             try:
-                sz = float(size_str or 0)
+                s = Decimal(str(qty_step))
+                if s == 0:
+                    return float(val)
+                return float((Decimal(str(val)) / s).to_integral_value(rounding=ROUND_UP) * s)
             except Exception:
-                sz = 0.0
-            if not sz or sz <= 0:
-                continue
-            side_raw = (it.get("side") or it.get("positionSide") or "").strip()
-            side = "BUY" if str(side_raw).lower().startswith("buy") or str(side_raw).lower().startswith(
-                "long") else "SELL"
-            close_side = "SELL" if side == "BUY" else "BUY"
+                return float(val)
+
+        sweeps = 0
+        max_sweeps = 3
+        while sweeps < max_sweeps:
+            sweeps += 1
+            # Consultar posiciones actuales
             try:
-                r = self.place_reduce_only_market(sym, close_side, sz)
-                legs.append({"src_side": side, "qty": sz, "close_side": close_side, "resp": r})
-                closed += 1
+                resp = self._http.get_positions(category="linear", symbol=sym)
+                result = (resp or {}).get("result") or {}
+                items = result.get("list") or []
             except Exception as e:
-                legs.append({"src_side": side, "qty": sz, "close_side": close_side, "error": str(e)})
-                self._log.info("close_all_positions_market: error cerrando %s %s: %s", sym, side, e)
-        return {"symbol": sym, "closed": closed, "legs": legs}
+                self._log.warning("close_all_positions_market: get_positions error: %s", e)
+                items = []
+
+            did_any = False
+            remaining = 0.0
+            for it in items or []:
+                size_str = it.get("size") or it.get("positionQty") or it.get("qty")
+                try:
+                    sz = float(size_str or 0)
+                except Exception:
+                    sz = 0.0
+                if not sz or sz <= 0:
+                    continue
+                remaining += sz
+                side_raw = (it.get("side") or it.get("positionSide") or "").strip()
+                side = "BUY" if str(side_raw).lower().startswith("buy") or str(side_raw).lower().startswith("long") else "SELL"
+                close_side = "SELL" if side == "BUY" else "BUY"
+
+                q_to_send = _ceil_to_step_val(sz)
+                try:
+                    r = self.place_reduce_only_market(sym, close_side, q_to_send)
+                    legs.append({"src_side": side, "qty": q_to_send, "close_side": close_side, "resp": r, "sweep": sweeps})
+                    # Considerar 'closed' solo en primer barrido para compatibilidad con resumen previo
+                    if sweeps == 1:
+                        closed += 1
+                    did_any = True
+                except Exception as e:
+                    legs.append({"src_side": side, "qty": q_to_send, "close_side": close_side, "error": str(e), "sweep": sweeps})
+                    self._log.info("close_all_positions_market: error cerrando %s %s (sweep %s): %s", sym, side, sweeps, e)
+
+            # Si no había nada que hacer, salir
+            if not did_any:
+                break
+
+            # Si ya no queda tamaño, salir
+            try:
+                if remaining <= 0:
+                    break
+            except Exception:
+                break
+
+        return {"symbol": sym, "closed": closed, "legs": legs, "sweeps": sweeps}
 
 
     def place_market_order(self, symbol: str, side: str, qty: float) -> dict:

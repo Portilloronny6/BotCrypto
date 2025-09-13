@@ -607,7 +607,8 @@ class TelegramNotifier:
                         await call.message.edit_text(
                             f"Símbolo: <b>{sym}</b>\nAhora elige la temporalidad:",
                             reply_markup=_build_tf_kb(sym))
-                return await call.answer('Esta temporalidad ya está activa. Para desactivarla, ve a "Planes".', show_alert=True)
+                return await call.answer('Esta temporalidad ya está activa. Para desactivarla, ve a "Planes".',
+                                         show_alert=True)
 
             # Determinar TFs activas globalmente para este símbolo (para evitar disclaimers/altas innecesarias)
             active_tfs: Set[str] = set()
@@ -3124,7 +3125,8 @@ class TelegramNotifier:
                         logging.warning(f"[Telegram] Fallback sin formato falló para {chat_id}: {e2}")
                         return
                 # Si el problema es que el mensaje a responder no existe, reintentar sin reply_to
-                if ("reply message not found" in low) or ("message to reply not found" in low) or ("reply to message" in low and "not found" in low) or ("message_id_invalid" in low):
+                if ("reply message not found" in low) or ("message to reply not found" in low) or (
+                        "reply to message" in low and "not found" in low) or ("message_id_invalid" in low):
                     try:
                         retry_kwargs2 = dict(kwargs or {})
                         # quitar reply explícito si venía desde el caller
@@ -3356,7 +3358,8 @@ class TelegramNotifier:
                         logging.exception("[Telegram] Fallback foto sin formato falló para %s", chat_id)
                         return
                 # Reply objetivo no existe → reenviar sin reply_to
-                if ("reply message not found" in low) or ("message to reply not found" in low) or ("reply to message" in low and "not found" in low) or ("message_id_invalid" in low):
+                if ("reply message not found" in low) or ("message to reply not found" in low) or (
+                        "reply to message" in low and "not found" in low) or ("message_id_invalid" in low):
                     try:
                         retry_kwargs2 = dict(kwargs or {})
                         retry_kwargs2.pop("reply_to_message_id", None)
@@ -3458,7 +3461,8 @@ class TelegramNotifier:
                         logging.exception("[Telegram] Fallback album sin formato falló para %s", chat_id)
                         return
                 # Reply objetivo no existe → reenviar sin reply_to
-                if ("reply message not found" in low) or ("message to reply not found" in low) or ("reply to message" in low and "not found" in low) or ("message_id_invalid" in low):
+                if ("reply message not found" in low) or ("message to reply not found" in low) or (
+                        "reply to message" in low and "not found" in low) or ("message_id_invalid" in low):
                     try:
                         retry_kwargs2 = dict(kwargs or {})
                         retry_kwargs2.pop("reply_to_message_id", None)
@@ -3771,7 +3775,8 @@ class TelegramNotifier:
                 pass
 
             # Determinar si hay que mostrar min/max en la leyenda
-            show_minmax = (str((ev or {}).get('type') or '').upper() == 'CLOSE') or bool((meta or {}).get('_chart_on_demand'))
+            show_minmax = (str((ev or {}).get('type') or '').upper() == 'CLOSE') or bool(
+                (meta or {}).get('_chart_on_demand'))
             path = generate_candle_chart(
                 symbol=str(sym),
                 interval=str(tf),

@@ -333,6 +333,19 @@ class App:
             raise ValueError("No se pudo cerrar la posición (estado inconsistente)")
         if od_msg:
             ev["order_close"] = od_msg
+
+        # Barrido final por si quedó remanente (lineal + ejecución habilitada)
+        try:
+            if self.cfg.execute_orders and getattr(self, 'trader', None) and str(self.cfg.market).lower() == 'linear':
+                # Si aún hay posición, reintentar barrido
+                still_open = await asyncio.to_thread(self.trader.has_open_position, sym)
+                if still_open:
+                    sweep = await asyncio.to_thread(self.trader.close_all_positions_market, sym)
+                    ev.setdefault("order_close", {})
+                    ev["order_close"]["final_sweep"] = sweep
+        except Exception:
+            logging.exception("Barrido final post-close falló para %s", sym)
+
         return ev
 
     async def _on_tick_price(self, symbol: str, last: float, bid: float, ask: float):
@@ -514,6 +527,15 @@ class App:
                             # Adjuntar orden ejecutada si hay
                             if ev.get('order'):
                                 close_ev['order'] = ev['order']
+                            # Barrido final (lineal) para garantizar 100%
+                            try:
+                                if self.cfg.execute_orders and getattr(self, 'trader', None) and str(self.cfg.market).lower() == 'linear':
+                                    if await asyncio.to_thread(self.trader.has_open_position, symbol.upper()):
+                                        sweep = await asyncio.to_thread(self.trader.close_all_positions_market, symbol.upper())
+                                        close_ev.setdefault('order', {})
+                                        close_ev['order']['final_sweep'] = sweep
+                            except Exception:
+                                logging.exception("Barrido final post-TRAIL_STOP falló para %s", symbol)
                             # Notificar cierre
                             msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(
                                 close_ev)
@@ -1886,14 +1908,6 @@ class App:
                             oid = res.get("orderId") or res.get("orderID") or res.get("order_id")
                             if oid:
                                 meta_open["entry_order_id"] = str(oid)
-                        except Exception:
-                            pass
-                    else:
-                        # Paper mode o sin detalles de orden: fijar qty con capital ficticio y order_pct
-                        try:
-                            q_paper = float(self._compute_order_qty(sym, price_hint=price))
-                            if q_paper > 0:
-                                meta_open["qty"] = float(q_paper)
                         except Exception:
                             pass
                     # Asegurar leverage por defecto para linear si no viene de la orden
