@@ -91,8 +91,10 @@ class TelegramNotifier:
     user_market_updates_enabled: Dict[int, bool] = field(default_factory=dict)
     # Símbolos y TF disponibles en el flujo de configuración (se sobreescriben desde App)
     allowed_symbols: List[str] = field(
-        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT",
-                                 "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT"])
+        default_factory=lambda: [
+            "BTCUSDT", "ETHUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT",
+            "DOGEUSDT", "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT"
+        ])
     tf_choices: List[Tuple[str, str]] = field(
         default_factory=lambda: [("1m", "1m"), ("5m", "5m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"),
                                  ("1w", "1w"),
@@ -218,6 +220,7 @@ class TelegramNotifier:
         def _build_symbols_kb(chat_id: Optional[int] = None) -> InlineKeyboardMarkup:
             rows: List[List[InlineKeyboardButton]] = []
             row: List[InlineKeyboardButton] = []
+
             # Prepara helper para saber si el símbolo tiene alguna TF activa
             def _sym_has_active_tf(sym: str) -> bool:
                 # 1) Estado global de KLINE inyectado desde App
@@ -240,6 +243,7 @@ class TelegramNotifier:
                 except Exception:
                     pass
                 return False
+
             for i, sym in enumerate(self.allowed_symbols, start=1):
                 label = str(sym)
                 with contextlib.suppress(Exception):
@@ -1549,7 +1553,8 @@ class TelegramNotifier:
                 try:
                     rows = []
                     # 1) Botones de cierre por símbolo (Bybit en vivo)
-                    if callable(getattr(self, 'list_live_linear_positions', None)) and callable(getattr(self, 'bybit_close_symbol', None)):
+                    if callable(getattr(self, 'list_live_linear_positions', None)) and callable(
+                            getattr(self, 'bybit_close_symbol', None)):
                         try:
                             pairs = await self.list_live_linear_positions()
                         except Exception:
@@ -1560,7 +1565,8 @@ class TelegramNotifier:
                                 if sym in syms_added:
                                     continue
                                 syms_added.add(sym)
-                                rows.append([InlineKeyboardButton(text=f"❌ Cerrar {sym}", callback_data=f"pos:bybitcls:{sym}")])
+                                rows.append(
+                                    [InlineKeyboardButton(text=f"❌ Cerrar {sym}", callback_data=f"pos:bybitcls:{sym}")])
                     # 2) Botones de Trade Card y Chart SOLO para posiciones abiertas por el bot (PM del usuario)
                     try:
                         chat_id = msg.chat.id
@@ -1574,22 +1580,26 @@ class TelegramNotifier:
                         for p in pos_list or []:
                             try:
                                 # Filtrar solo posiciones realmente abiertas
-                                is_open = getattr(p, 'open', True) if hasattr(p, 'open') else bool((p or {}).get('open', True))
+                                is_open = getattr(p, 'open', True) if hasattr(p, 'open') else bool(
+                                    (p or {}).get('open', True))
                                 if not is_open:
                                     continue
                                 # Extraer symbol y TF (interval) desde meta
                                 sym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None)
                                 if not sym:
                                     continue
-                                meta = getattr(p, 'meta', None) if hasattr(p, 'meta') else (p.get('meta') if isinstance(p, dict) else None)
+                                meta = getattr(p, 'meta', None) if hasattr(p, 'meta') else (
+                                    p.get('meta') if isinstance(p, dict) else None)
                                 tf = None
                                 if isinstance(meta, dict):
                                     tf = meta.get('interval') or None
                                 # Fila con botones de Card y Chart
                                 label_tf = f" · {tf}" if tf else ""
                                 rows.append([
-                                    InlineKeyboardButton(text=f"🖼 {sym}{label_tf}", callback_data=f"pos:card:{sym}:{tf or 'ALL'}"),
-                                    InlineKeyboardButton(text=f"📈 {sym}{label_tf}", callback_data=f"pos:chart:{sym}:{tf or 'ALL'}"),
+                                    InlineKeyboardButton(text=f"🖼 {sym}{label_tf}",
+                                                         callback_data=f"pos:card:{sym}:{tf or 'ALL'}"),
+                                    InlineKeyboardButton(text=f"📈 {sym}{label_tf}",
+                                                         callback_data=f"pos:chart:{sym}:{tf or 'ALL'}"),
                                 ])
                             except Exception:
                                 continue
@@ -1599,7 +1609,8 @@ class TelegramNotifier:
                 except Exception:
                     kb = None
                 if kb is None:
-                    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+                    kb = InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
                 return await msg.answer(text, reply_markup=kb)
 
             # 2) Spot con ejecución real: mostrar órdenes abiertas + holdings
@@ -2374,6 +2385,47 @@ class TelegramNotifier:
                 with contextlib.suppress(Exception):
                     await msg.answer(f"Error: {e}")
 
+        # Comando para listar last_condition de todos los símbolos/TF activos
+        @self.dp.message(Command("cond_all"))
+        async def handle_cond_all(msg: Message):
+            try:
+                getter = getattr(self, 'get_all_last_conditions', None)
+                if not callable(getter):
+                    return await msg.answer("Comando no disponible.")
+                mapping = getter() or {}
+                if not mapping:
+                    return await msg.answer("No hay símbolos/TF activos.")
+                # Orden sugerida de TFs
+                tf_order = ["1m", "5m", "15m", "1h", "4h", "1d", "1w", "1M"]
+                total_tfs = sum(len(v or {}) for v in mapping.values())
+                with contextlib.suppress(Exception):
+                    await msg.answer(
+                        f"📊 last_condition de todos los símbolos/TF activos ({len(mapping)} símbolos, {total_tfs} TF):")
+                for sym in sorted(mapping.keys()):
+                    tfs = mapping.get(sym) or {}
+
+                    # Ordenar tfs por prioridad
+                    def _tf_key(x: str):
+                        try:
+                            return (tf_order.index(x), x)
+                        except ValueError:
+                            return (999, x)
+
+                    for tf in sorted(tfs.keys(), key=_tf_key):
+                        cond = tfs.get(tf)
+                        try:
+                            if isinstance(cond, dict):
+                                await msg.answer(self.fmt_market_condition(cond))
+                            else:
+                                await msg.answer(f"{sym} {tf}: aún sin datos (warmup)")
+                        except Exception:
+                            with contextlib.suppress(Exception):
+                                await msg.answer(f"{sym} {tf}: error al formatear/enviar.")
+                        await asyncio.sleep(0.2)
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    await msg.answer(f"Error: {e}")
+
         @self.dp.message(F.text == "🧾 Planes")
         async def handle_list_subscriptions(msg: Message):
             chat_id = msg.chat.id
@@ -2604,9 +2656,13 @@ class TelegramNotifier:
         # ==============================
         # UI de Alertas (mínimo viable)
         # ==============================
-        syms_alerts = [s for s in self.allowed_symbols if
-                       s in {"BTCUSDT", "ETHUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "TRXUSDT",
-                             "ADAUSDT", "HYPEUSDT", "AVAXUSDT"}]
+        syms_alerts = [
+            s for s in self.allowed_symbols if
+            s in {
+                "BTCUSDT", "ETHUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT",
+                "DOGEUSDT", "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT"
+            }
+        ]
         _pending_alert: Dict[int, Dict[str, str]] = {}
 
         def _build_alerts_symbols_kb() -> InlineKeyboardMarkup:
@@ -5474,7 +5530,8 @@ class TelegramNotifier:
                 continue
             sym = str(_get(p, "symbol", "?")).upper()
             side_raw = str(_get(p, "side", "?")).lower()
-            side_disp = "Long" if side_raw.startswith("long") or side_raw.startswith("buy") else ("Short" if side_raw.startswith("short") or side_raw.startswith("sell") else side_raw.title())
+            side_disp = "Long" if side_raw.startswith("long") or side_raw.startswith("buy") else (
+                "Short" if side_raw.startswith("short") or side_raw.startswith("sell") else side_raw.title())
             meta = _get(p, "meta", {}) or {}
             interval = meta.get("interval") if isinstance(meta, dict) else None
             entry = meta.get("entry") if isinstance(meta, dict) else None
@@ -5502,7 +5559,9 @@ class TelegramNotifier:
             upnl = None
             try:
                 if entry is not None and cur is not None and qty is not None:
-                    e = float(entry); c = float(cur); q = float(qty)
+                    e = float(entry);
+                    c = float(cur);
+                    q = float(qty)
                     if str(side_raw).lower().startswith('short'):
                         upnl = (e - c) * q
                     else:

@@ -60,22 +60,7 @@ class App:
         """
         setup_logging(os.getenv("LOG_LEVEL", "INFO"))
         self.cfg = cfg
-        # Normalizar símbolos: reemplazar XAUTUSDT por LINKUSDT y agregar extra
-        try:
-            syms = getattr(self.cfg, "symbols_by_tf", {}) or {}
-            if isinstance(syms, dict):
-                tfs_template = ["1m", "15m", "1h", "4h", "1d", "1w", "1M"]
-                if "XAUTUSDT" in syms:
-                    x_tfs = syms.pop("XAUTUSDT") or tfs_template
-                    if "LINKUSDT" not in syms:
-                        syms["LINKUSDT"] = x_tfs
-                else:
-                    syms.setdefault("LINKUSDT", tfs_template)
-                for s in ("DOGEUSDT", "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT"):
-                    syms.setdefault(s, tfs_template)
-                self.cfg.symbols_by_tf = syms
-        except Exception:
-            pass
+        self.cfg.symbols_by_tf = getattr(self.cfg, "symbols_by_tf", {}) or {}
         self.pm = PositionManager()
         # Gestores de posiciones por usuario (chat_id)
         self.pm_by_user: Dict[int, PositionManager] = {}
@@ -155,6 +140,9 @@ class App:
                 self.notifier.list_live_linear_positions = self.list_live_linear_position_symbols
                 self.notifier.bybit_close_symbol = self.tg_bybit_close_symbol
                 self.notifier.get_spot_trades = self.get_spot_trades_text
+                # Exponer condiciones de mercado en vivo para comandos Telegram
+                self.notifier.get_last_condition = self.get_last_condition
+                self.notifier.get_all_last_conditions = self.get_all_last_conditions
             except Exception:
                 pass
             self._use_on_demand = True
@@ -2942,6 +2930,32 @@ class App:
             pass
         return None
 
+    def get_all_last_conditions(self) -> Dict[str, Dict[str, Any | None]]:
+        """Devuelve last_condition por cada (símbolo, TF) actualmente activos.
+
+        Estructura de retorno:
+            {
+               "BTCUSDT": {"15m": {..cond..} | None, "1h": {..} | None},
+               "ETHUSDT": {"5m": {..} | None, ...},
+               ...
+            }
+        Nota: Si una estrategia aún está en warmup o no ha calculado condición,
+        el valor será None para ese (símbolo, TF).
+        """
+        out: Dict[str, Dict[str, Any | None]] = {}
+        try:
+            for (sym, tf), strat in self.strategies.items():
+                cond = getattr(strat, 'last_condition', None)
+                if isinstance(cond, dict):
+                    if cond.get('interval') is None:
+                        cond = dict(cond)
+                        cond['interval'] = str(tf)
+                bucket = out.setdefault(sym, {})
+                bucket[tf] = cond if isinstance(cond, dict) else None
+        except Exception:
+            pass
+        return out
+
     def get_ws_statuses(self) -> Dict[str, Any]:
         """Resumen del estado de los WebSockets (kline/ticker/trade/liquidations/private)."""
         out: Dict[str, Any] = {"kline": {}, "ticker": {}, "trade": {}, "liquidations": {}, "private": {}}
@@ -3558,12 +3572,30 @@ class App:
         strat = self.strategies[(sym, tf)]
         try:
             candles = await fetch_ohlcv(category, sym, interval_code, limit=self.cfg.warmup_limit)
-            for ohlc in candles:
+            if not candles:
+                try:
+                    log.info(f"Warmup completado: {sym} {tf} (0 velas)")
+                except Exception:
+                    pass
+                return
+            # Alimentar con todas menos la última (update_only no construye last_condition)
+            for ohlc in candles[:-1]:
                 strat.update_only(ohlc)
+            # Forzar construcción de last_condition con la última vela del backfill
+            last = candles[-1]
             try:
-                log.info(f"Warmup completado: {sym} {tf} ({len(candles)} velas)")
+                # Asegurar llaves mínimas requeridas por on_candle_close
+                if all(k in last for k in ("open", "high", "low", "close", "closed_at")):
+                    strat.on_candle_close(last)
+                else:
+                    # Si faltan llaves, caer al comportamiento anterior
+                    strat.update_only(last)
+                log.info(f"Warmup completado: {sym} {tf} ({len(candles)} velas) · last_condition inicial creada")
             except Exception:
-                pass
+                # En caso de error al construir la condición, al menos dejar el estado calentado
+                with contextlib.suppress(Exception):
+                    log.info(f"Warmup completado (sin condición inicial): {sym} {tf} ({len(candles)} velas)")
+
         except Exception as e:
             log.warning(f"Warmup falló para {sym} {tf}: {e}")
 
