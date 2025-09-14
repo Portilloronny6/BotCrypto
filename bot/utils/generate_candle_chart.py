@@ -1,3 +1,13 @@
+"""Utilidad para generar gráficos de velas con indicadores.
+
+Produce un PNG con:
+- Panel principal: velas OHLC + EMA(10) y EMA(55), anotaciones de entrada/salida
+- Panel secundario: ADX(14) y oscilador LazyBear coloreado por pendiente
+
+Diseñado para ser llamado desde el notifier de Telegram o scripts offline. No
+cambia el comportamiento; sólo añade documentación y aclara parámetros.
+"""
+
 import os
 import math
 import time
@@ -5,7 +15,7 @@ from typing import List, Dict, Optional, Tuple
 
 import matplotlib
 
-from bot.utils.helpers import _fmt_num
+from bot.utils.helpers import _fmt_num, normalize_ts_ms
 
 matplotlib.use("Agg")  # backend sin display
 import matplotlib.pyplot as plt
@@ -40,6 +50,14 @@ Color = {
 
 
 def _build_series(candles: List[Dict]) -> Tuple[list, list, list, list, list]:
+    """Convierte una lista de velas dict a series separadas (t, o, h, l, c).
+
+    Args:
+        candles: Lista de dicts con llaves open/high/low/close y start/closed_at.
+
+    Returns:
+        Tupla de listas (timestamps_ms, open, high, low, close).
+    """
     t = [int(x.get("closed_at") or x.get("start") or 0) for x in candles]
     o = [float(x["open"]) for x in candles]
     h = [float(x["high"]) for x in candles]
@@ -49,6 +67,16 @@ def _build_series(candles: List[Dict]) -> Tuple[list, list, list, list, list]:
 
 
 def _compute_indicators(h: list, l: list, c: list):
+    """Calcula series de EMA10, EMA55, ADX y LazyBear para listas OHLC.
+
+    Args:
+        h: Lista de máximos.
+        l: Lista de mínimos.
+        c: Lista de cierres.
+
+    Returns:
+        Tupla de listas (ema10, ema55, adx, lazybear).
+    """
     ema10 = EMAState(period=10)
     ema55 = EMAState(period=55)
     adx = ADXState(period=14)
@@ -67,6 +95,16 @@ def _compute_indicators(h: list, l: list, c: list):
 
 
 def _draw_candles(ax, t, o, h, l, c):
+    """Dibuja velas OHLC en el eje provisto con estilo del tema.
+
+    Args:
+        ax: Eje de Matplotlib donde se dibuja.
+        t: Serie de timestamps (no usada para dibujo, se indexa por posición).
+        o: Serie de precios de apertura.
+        h: Serie de máximos.
+        l: Serie de mínimos.
+        c: Serie de cierres.
+    """
     ax.set_facecolor(Color["bg"])
     ax.grid(True, color=Color["grid"], alpha=0.35, linestyle="--", linewidth=0.5)
     n = len(c)
@@ -88,6 +126,17 @@ def _draw_candles(ax, t, o, h, l, c):
 
 def _annotate_trade(ax, x_idx: Optional[int], price: Optional[float], label: str,
                     color: str = "#ffffff", xytext: tuple[int, int] = (5, 8), show_label: bool = True):
+    """Añade un marcador/etiqueta para una entrada o salida.
+
+    Args:
+        ax: Eje objetivo.
+        x_idx: Índice de la barra (posición) donde anotar.
+        price: Precio en el eje Y para la anotación.
+        label: Texto de etiqueta.
+        color: Color del marcador y borde.
+        xytext: Desplazamiento de la etiqueta desde el punto (en px).
+        show_label: Si False, sólo deja el marcador visual.
+    """
     if x_idx is None or price is None or math.isnan(price):
         return
     # Punto indicativo en el gráfico (más grande y con borde para resaltar)
@@ -102,6 +151,15 @@ def _annotate_trade(ax, x_idx: Optional[int], price: Optional[float], label: str
 
 
 def _find_index_by_ts(t_series: list, ts_ms: int) -> Optional[int]:
+    """Busca el índice de la última barra cuyo timestamp <= ts_ms.
+
+    Args:
+        t_series: Serie de timestamps en ms.
+        ts_ms: Timestamp objetivo en ms.
+
+    Returns:
+        Índice encontrado o None si no aplica.
+    """
     if ts_ms is None:
         return None
     best = None
@@ -247,13 +305,11 @@ def generate_candle_chart(
     ent_p = ext_p = None
     if entry:
         ent_ts, ent_p = entry
-        if ent_ts is not None and ent_ts < 10_000_000_000:
-            ent_ts *= 1000
+        ent_ts = normalize_ts_ms(ent_ts)
         x_ent = _find_index_by_ts(t, ent_ts) if ent_ts is not None else None
     if exit:
         ext_ts, ext_p = exit
-        if ext_ts is not None and ext_ts < 10_000_000_000:
-            ext_ts *= 1000
+        ext_ts = normalize_ts_ms(ext_ts)
         x_ext = _find_index_by_ts(t, ext_ts) if ext_ts is not None else None
 
     same_bar = (x_ent is not None) and (x_ext is not None) and (x_ent == x_ext)

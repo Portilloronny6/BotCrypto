@@ -1,3 +1,10 @@
+"""Generador de tarjetas gráficas para trades.
+
+Crea una imagen vertical (1080x1600) con información de un trade, íconos de
+resultado (ganancia/pérdida) y detalles como ROI, precios y timeframe. Pensado
+para compartir en Telegram. No se altera la lógica, sólo se documenta.
+"""
+
 from PIL import Image, ImageDraw, ImageFont
 import datetime
 import os
@@ -8,6 +15,14 @@ BG2 = (14, 18, 24)
 
 
 def try_font(size):
+    """Carga una fuente desde assets o retorna la predeterminada.
+
+    Args:
+        size: Tamaño de la fuente.
+
+    Returns:
+        Instancia de ImageFont.
+    """
     here = os.path.dirname(os.path.abspath(__file__))
     base_dir = os.path.abspath(os.path.join(here, ".."))
     font_path = os.path.join(base_dir, "assets", "fonts", "FreeSans.otf")
@@ -19,6 +34,14 @@ def try_font(size):
 
 
 def draw_grid(draw, spacing=60, color=(24, 32, 40), alpha=80):
+    """Dibuja una grilla sutil sobre el lienzo.
+
+    Args:
+        draw: Contexto ImageDraw.
+        spacing: Separación entre líneas.
+        color: Color base RGB de las líneas.
+        alpha: Transparencia (0-255).
+    """
     for x in range(0, W, spacing):
         draw.line((x, 0, x, H), fill=(color[0], color[1], color[2], alpha), width=1)
     for y in range(0, H, spacing):
@@ -26,10 +49,31 @@ def draw_grid(draw, spacing=60, color=(24, 32, 40), alpha=80):
 
 
 def rounded_rectangle(draw, xy, radius, fill, outline=None, width=1):
+    """Dibuja un rectángulo redondeado.
+
+    Args:
+        draw: Contexto ImageDraw.
+        xy: Caja (x0, y0, x1, y1).
+        radius: Radio de las esquinas.
+        fill: Color de relleno.
+        outline: Color de contorno opcional.
+        width: Grosor del contorno.
+    """
     draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
 
 
 def draw_chip(draw, text, xy, fill=(24, 36, 48), fg=(180, 255, 200), pad=(24, 14), font_size=38):
+    """Dibuja una "pastilla" con texto centrado (UI chip).
+
+    Args:
+        draw: Contexto ImageDraw.
+        text: Texto a dibujar.
+        xy: Coordenada superior izquierda de la pastilla.
+        fill: Color de fondo.
+        fg: Color de texto.
+        pad: Padding horizontal y vertical.
+        font_size: Tamaño de la tipografía.
+    """
     f = try_font(font_size)
     # Measure text bounding box relative to (0,0)
     left, top, right, bottom = draw.textbbox((0, 0), text, font=f)
@@ -46,6 +90,17 @@ def draw_chip(draw, text, xy, fill=(24, 36, 48), fg=(180, 255, 200), pad=(24, 14
 
 
 def paste_icon_center(bg, icon_path, center_xy, target_size=260):
+    """Pega un ícono centrado alrededor de una coordenada, escalándolo.
+
+    Args:
+        bg: Imagen base (PIL.Image).
+        icon_path: Ruta al ícono PNG con transparencia.
+        center_xy: Centro (x, y) donde posicionar el ícono.
+        target_size: Tamaño máximo del lado mayor.
+
+    Returns:
+        Bounding box (x0, y0, x1, y1) del ícono pegado.
+    """
     icon = Image.open(icon_path).convert("RGBA")
     w, h = icon.size
     if w >= h:
@@ -78,6 +133,27 @@ def generate_trade_card_with_icons(
         outfile=None,
         duration_text=None
 ):
+    """Genera una tarjeta PNG con datos de un trade y un ícono positivo/negativo.
+
+    Args:
+        symbol: Símbolo (ej., "BTCUSDT").
+        side: "Long" | "Short" | "Spot".
+        leverage: Apalancamiento mostrado (sólo para futuros).
+        roi_pct: Porcentaje de retorno a mostrar.
+        entry_price: Precio de entrada.
+        current_price: Precio actual.
+        timeframe: Timeframe a mostrar (texto libre, ej. "4h").
+        bot_msg: Mensaje corto de branding.
+        pos_icon: Ruta a ícono para resultado positivo.
+        neg_icon: Ruta a ícono para resultado negativo.
+        icon_size: Tamaño objetivo del ícono (px lado mayor).
+        icon_center_factor: Factor [0..1] para ubicar el centro del ícono en X.
+        outfile: Ruta de salida del PNG.
+        duration_text: Texto opcional de duración del trade.
+
+    Returns:
+        Ruta al archivo PNG generado.
+    """
     # Resolve defaults for icons and outfile relative to project root
     base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     if not pos_icon or not os.path.exists(pos_icon):

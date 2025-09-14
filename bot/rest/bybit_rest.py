@@ -1,3 +1,10 @@
+"""Cliente REST público (Bybit v5) usado para velas, tickers e instrumentos.
+
+Este módulo trabaja sólo con endpoints públicos y maneja timeouts y pequeños
+reintentos simples recorriendo una lista de endpoints base. Las funciones ya
+contaban con docstrings; esta cabecera documenta el propósito del módulo.
+"""
+
 import logging
 import ssl, socket
 from typing import List, Dict, Any, Optional
@@ -6,6 +13,19 @@ import aiohttp
 import certifi
 
 BASE_URLS = ["https://api.bybit.com"]
+
+
+def _get_retcode(data) -> tuple[bool, object]:
+    """Extrae retCode de la respuesta JSON de Bybit.
+
+    Returns:
+        (True, retCode) si pudo extraerlo; (False, exception) si hubo error.
+    """
+    try:
+        rc = data.get("retCode") if isinstance(data, dict) else None
+        return True, rc
+    except Exception as e:
+        return False, e
 
 
 async def fetch_instrument_info(category: str, symbol: str) -> Optional[Dict[str, Any]]:
@@ -38,13 +58,12 @@ async def fetch_instrument_info(category: str, symbol: str) -> Optional[Dict[str
                 last_error = str(e)
                 logging.warning("Bybit REST excepción en %s: %s", base, e)
                 continue
-            try:
-                ret_code = data.get("retCode") if isinstance(data, dict) else None
-                if ret_code not in (0, "0", None):
-                    logging.warning("Bybit retCode=%s en %s", ret_code, base)
-                    continue
-            except Exception as e:
-                logging.warning("Error al validar retCode en %s: %s", base, e)
+            ok, rc = _get_retcode(data)
+            if not ok:
+                logging.warning("Error al validar retCode en %s: %s", base, rc)
+                continue
+            if rc not in (0, "0", None):
+                logging.warning("Bybit retCode=%s en %s", rc, base)
                 continue
             result = (data or {}).get("result") or {}
             items = result.get("list") or []
@@ -92,13 +111,12 @@ async def fetch_ohlcv(category: str, symbol: str, interval: str, limit: int = 20
                 continue
 
             # Validar retCode de Bybit; si no es éxito, prueba siguiente endpoint
-            try:
-                ret_code = data.get("retCode") if isinstance(data, dict) else None
-                if ret_code not in (0, "0", None):
-                    logging.warning("Bybit retCode=%s en %s", ret_code, base)
-                    continue
-            except Exception as e:
-                logging.warning("Error al validar retCode en %s: %s", base, e)
+            ok, rc = _get_retcode(data)
+            if not ok:
+                logging.warning("Error al validar retCode en %s: %s", base, rc)
+                continue
+            if rc not in (0, "0", None):
+                logging.warning("Bybit retCode=%s en %s", rc, base)
                 continue
 
             result = data.get("result") or {}
@@ -174,13 +192,12 @@ async def fetch_last_price(category: str, symbol: str) -> float | None:
                 logging.warning("Bybit REST excepción en %s: %s", base, e)
                 continue
 
-            try:
-                ret_code = data.get("retCode") if isinstance(data, dict) else None
-                if ret_code not in (0, "0", None):
-                    logging.warning("Bybit retCode=%s en %s", ret_code, base)
-                    continue
-            except Exception as e:
-                logging.warning("Error al validar retCode en %s: %s", base, e)
+            ok, rc = _get_retcode(data)
+            if not ok:
+                logging.warning("Error al validar retCode en %s: %s", base, rc)
+                continue
+            if rc not in (0, "0", None):
+                logging.warning("Bybit retCode=%s en %s", rc, base)
                 continue
 
             result = data.get("result") or {}

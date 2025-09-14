@@ -1,3 +1,11 @@
+"""Notificador Telegram basado en aiogram.
+
+Expone una clase TelegramNotifier que maneja comandos, suscripciones de usuarios,
+yt publica señales, condiciones de mercado y recursos gráficos (tarjetas y
+charts). Esta edición sólo añade documentación y comentarios sin alterar la
+lógica existente.
+"""
+
 import asyncio
 import logging
 import contextlib
@@ -21,7 +29,7 @@ from bot.utils.generate_trade_cards import generate_trade_card_with_icons
 from bot.utils.generate_candle_chart import generate_candle_chart
 from bot.rest.bybit_rest import fetch_ohlcv
 from bot.config import symbol_to_display, INTERVAL_MAP
-from bot.utils.helpers import _fmt_num
+from bot.utils.helpers import _fmt_num, ts_to_str, fmt_duration, adx_trend_arrow
 
 
 @dataclass
@@ -438,8 +446,8 @@ class TelegramNotifier:
                 icon = {"POS": "🟢", "NEG": "🔴", "EVEN": "➖"}.get(outcome, "ℹ️")
                 ent_t = meta.get('entry_at')
                 ext_t = meta.get('exit_at')
-                ent_s = _ts_to_str(ent_t)
-                ext_s = _ts_to_str(ext_t)
+                ent_s = ts_to_str(ent_t)
+                ext_s = ts_to_str(ext_t)
                 dur_s = None
                 if ent_t and ext_t:
                     try:
@@ -449,7 +457,7 @@ class TelegramNotifier:
                             et //= 1000
                         if xt > 10_000_000_000:
                             xt //= 1000
-                        dur_s = _fmt_duration(max(0, xt - et))
+                        dur_s = fmt_duration(max(0, xt - et))
                     except Exception:
                         dur_s = None
                 # PnL %
@@ -5224,14 +5232,7 @@ class TelegramNotifier:
             adx = ev.get('adx')
             if adx is not None:
                 trend = ev.get('adx_trend')
-                if trend == '+':
-                    paren = ' ↗'
-                elif trend == '-':
-                    paren = ' ↘'
-                elif trend == '≈':
-                    paren = ' ➖'
-                else:
-                    paren = ''
+                paren = adx_trend_arrow(trend)
                 try:
                     adx_s = f"{float(adx):.2f}"
                 except Exception:
@@ -5850,14 +5851,7 @@ class TelegramNotifier:
             adx = ev.get('adx')
             if adx is not None:
                 trend = ev.get('adx_trend')
-                if trend == '+':
-                    paren = ' ↗'
-                elif trend == '-':
-                    paren = ' ↘'
-                elif trend == '≈':
-                    paren = ' ➖'
-                else:
-                    paren = ''
+                paren = adx_trend_arrow(trend)
                 try:
                     adx_s = f"{float(adx):.2f}"
                 except Exception:

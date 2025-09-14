@@ -1,3 +1,13 @@
+"""Estrategia en tiempo real basada en EMA(10/55) + ADX(14) + LazyBear.
+
+Notas de diseño:
+- Estado incremental por indicador para minimizar uso de memoria y CPU.
+- Historiales circulares (deque) limitados a 200 velas para análisis de régimen.
+- Exposición de instantáneas (last_condition) para auditoría y telemetría.
+- Sin cambios funcionales respecto a la lógica original; solo mejoras de estructura
+y documentación para mayor mantenibilidad.
+"""
+
 from collections import deque
 from typing import Optional
 from statistics import mean
@@ -6,6 +16,7 @@ from bot.indicators.adx import ADXState
 from bot.indicators.atr import ATRState
 from bot.indicators.ema import EMAState
 from bot.indicators.lazybear import LazyBearState
+from bot.utils.helpers import adx_trend_char, price_section
 
 
 class StrategyRT:
@@ -330,7 +341,7 @@ class StrategyRT:
             "ema_slow": round(ema_55, 2),
             "atr": round(atr_v, 2) if atr_v is not None else None,
             "adx": round(float(adx_v), 2),
-            "adx_trend": "+" if adx_pos_slope else ("-" if adx_neg_slope else "≈"),
+            "adx_trend": adx_trend_char(adx_pos_slope, adx_neg_slope),
             "lazybear": round(lb_v, 4),
             "regime_direction": (self.regime or {}).get("direction", "UNKNOWN"),
             "regime_confidence": (self.regime or {}).get("confidence", 0.0),
@@ -349,12 +360,7 @@ class StrategyRT:
         - description: texto de la condición
         """
         # Sección según posición del precio vs EMAs
-        if price > ema_10 and price > ema_55:
-            section = "ARRIBA"
-        elif price < ema_10 and price < ema_55:
-            section = "DEBAJO"
-        else:
-            section = "ENTRE"
+        section = price_section(price, ema_10, ema_55)
 
         # Color LazyBear
         lb_color = "Neutro"
@@ -368,8 +374,8 @@ class StrategyRT:
             lb_color = "Rojo oscuro"
 
         # Tendencia ADX
-        adx_trend = "+" if adx_pos_slope else ("-" if adx_neg_slope else "≈")
-        adx_key = "+" if adx_pos_slope else "-"  # para mapeo (≈ trata como -)
+        adx_trend = adx_trend_char(adx_pos_slope, adx_neg_slope)
+        adx_key = "+" if adx_trend == "+" else "-"  # para mapeo (≈ trata como -)
 
         # Mapeos de descripción
         desc = ""

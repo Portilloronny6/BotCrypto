@@ -26,6 +26,7 @@ from bot.rest.bybit_rest import fetch_ohlcv, fetch_last_price, fetch_instrument_
 from bot.rest.bybit_trader import BybitTrader
 from bot.strategy.realtime import StrategyRT
 from bot.utils.logging import setup_logging
+from bot.utils.helpers import fmt_ws_status
 from bot.ws.kline_worker import KlineWorker
 from bot.ws.ticker_worker import TickerWorker
 from bot.ws.trade_worker import TradeWorker
@@ -3023,26 +3024,26 @@ class App:
                     tf_map = k.get(sym) or {}
                     tf_items = []
                     for tf in sorted(tf_map.keys()):
-                        tf_items.append(f"{tf}({_fmt_status(tf_map.get(tf) or {})})")
+                        tf_items.append(f"{tf}({fmt_ws_status(tf_map.get(tf) or {})})")
                     lines.append(f"- {sym}: " + ", ".join(tf_items))
             # TICKER
             t = out.get("ticker") or {}
             if t:
                 lines.append("\n[TICKER]")
                 for sym in sorted(t.keys()):
-                    lines.append(f"- {sym}: {_fmt_status(t.get(sym) or {})}")
+                    lines.append(f"- {sym}: {fmt_ws_status(t.get(sym) or {})}")
             # TRADE
             tr = out.get("trade") or {}
             if tr:
                 lines.append("\n[TRADE]")
                 for sym in sorted(tr.keys()):
-                    lines.append(f"- {sym}: {_fmt_status(tr.get(sym) or {})}")
+                    lines.append(f"- {sym}: {fmt_ws_status(tr.get(sym) or {})}")
             # LIQUIDATIONS
             liq = out.get("liquidations") or {}
             if liq:
                 lines.append("\n[LIQUIDATIONS]")
                 for sym in sorted(liq.keys()):
-                    lines.append(f"- {sym}: {_fmt_status(liq.get(sym) or {})}")
+                    lines.append(f"- {sym}: {fmt_ws_status(liq.get(sym) or {})}")
             # PRIVATE (fills)
             priv = out.get("private") or {}
             if priv:
@@ -3051,7 +3052,7 @@ class App:
                     tname = str(priv.get('topic') or 'execution')
                 except Exception:
                     tname = 'execution'
-                lines.append(f"- {tname}: {_fmt_status(priv)}")
+                lines.append(f"- {tname}: {fmt_ws_status(priv)}")
             if not k and not t and not tr and not liq and not priv:
                 lines.append("No hay conexiones activas.")
         except Exception as e:
