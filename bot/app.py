@@ -14,6 +14,8 @@ import logging
 import time
 from typing import Dict, Tuple, Any, List
 
+from pybit.unified_trading import HTTP
+
 from bot.alerts.manager import AlertManager
 from bot.alerts.liquidations import LiquidationManager
 from bot.config import Config, INTERVAL_MAP, is_tf_ge_1h, is_production_env
@@ -147,6 +149,11 @@ class App:
                 self.notifier.set_margin_mode = self.tg_set_margin_mode
                 # Nuevo: cerrar posición desde Telegram
                 self.notifier.close_user_position = self.tg_close_position
+                # Trades en vivo sincronizados con Bybit y Spot
+                self.notifier.get_live_trades = self.get_live_trades_text
+                self.notifier.list_live_linear_positions = self.list_live_linear_position_symbols
+                self.notifier.bybit_close_symbol = self.tg_bybit_close_symbol
+                self.notifier.get_spot_trades = self.get_spot_trades_text
             except Exception:
                 pass
             self._use_on_demand = True
@@ -346,6 +353,12 @@ class App:
         except Exception:
             logging.exception("Barrido final post-close falló para %s", sym)
 
+        # Liberar locks de símbolo tras cierre manual (best-effort)
+        try:
+            self._release_symbol_entry_lock(sym, 'BUY')
+            self._release_symbol_entry_lock(sym, 'SELL')
+        except Exception:
+            pass
         return ev
 
     async def _on_tick_price(self, symbol: str, last: float, bid: float, ask: float):
@@ -1137,6 +1150,313 @@ class App:
             "tp2_frac": tp2_frac,
         }
 
+    async def list_live_linear_position_symbols(self) -> list[tuple[str, str]]:
+        """Retorna lista de (symbol, side) con posiciones abiertas reales en Bybit (linear).
+        Incluye símbolos seguidos y, si no hay ninguno, hace fallback a consulta global.
+        """
+        if not getattr(self, 'trader', None) or str(self.cfg.market).lower() != 'linear':
+            return []
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        # 1) Iterar símbolos actualmente en seguimiento
+        for sym in sorted(self.symbol_refs.keys()):
+            try:
+                info = await asyncio.to_thread(self.trader.get_position, sym)
+            except Exception:
+                info = None
+            items = (info or {}).get('result', {}).get('list') or (info or {}).get('list') or []
+            for it in items:
+                try:
+                    sz = float(it.get('size') or it.get('positionQty') or it.get('qty') or 0)
+                except Exception:
+                    sz = 0.0
+                if sz and sz > 0:
+                    side_raw = (it.get('side') or it.get('positionSide') or '').strip().lower()
+                    side = 'long' if side_raw.startswith('buy') or side_raw.startswith('long') else 'short'
+                    out.append((sym, side))
+                    seen.add(sym.upper())
+                    break
+        # 2) Fallback global si no hay nada detectado en símbolos seguidos
+        if not out:
+            def _get_all_positions():
+                http = getattr(self.trader, '_http', None)
+                if http is None:
+                    return []
+                # 1) Sin filtros
+                try:
+                    resp = http.get_positions(category='linear')
+                    result = (resp or {}).get('result') or {}
+                    items = result.get('list') or []
+                    if items:
+                        return items
+                except Exception:
+                    items = []
+                # 2) settleCoin=USDT/USDC
+                for coin in ('USDT', 'USDC'):
+                    try:
+                        resp = http.get_positions(category='linear', settleCoin=coin)
+                        result = (resp or {}).get('result') or {}
+                        items = result.get('list') or []
+                        if items:
+                            return items
+                    except Exception:
+                        continue
+                # 3) Por símbolo conocido (best‑effort)
+                agg = []
+                try:
+                    syms = set()
+                    try:
+                        syms.update((self.last_prices or {}).keys())
+                    except Exception:
+                        pass
+                    try:
+                        syms.update((self.symbol_refs or {}).keys())
+                    except Exception:
+                        pass
+                    for s in sorted({str(x).upper() for x in syms if x}):
+                        try:
+                            resp = http.get_positions(category='linear', symbol=s)
+                            result = (resp or {}).get('result') or {}
+                            items = result.get('list') or []
+                            for it in items:
+                                try:
+                                    sz = float(it.get('size') or it.get('positionQty') or it.get('qty') or 0)
+                                except Exception:
+                                    sz = 0.0
+                                if sz and sz > 0:
+                                    agg.append(it)
+                        except Exception:
+                            continue
+                except Exception:
+                    agg = []
+                return agg
+            items = await asyncio.to_thread(_get_all_positions)
+            for it in items:
+                try:
+                    sz = float(it.get('size') or it.get('positionQty') or it.get('qty') or 0)
+                except Exception:
+                    sz = 0.0
+                if sz and sz > 0:
+                    sym = str(it.get('symbol') or '?').upper()
+                    if sym in seen:
+                        continue
+                    side_raw = (it.get('side') or it.get('positionSide') or '').strip().lower()
+                    side = 'long' if side_raw.startswith('buy') or side_raw.startswith('long') else 'short'
+                    out.append((sym, side))
+        return out
+
+    async def get_live_trades_text(self) -> str:
+        """Lista TODAS las posiciones abiertas reales en Bybit (Futuros Lineales),
+        igual que en tu snippet de consola con pybit:
+          session.get_positions(category="linear")
+        No depende de símbolos seguidos ni del market configurado.
+        """
+        # 1) Preparar cliente HTTP autenticado (usar el existente o crear uno temporal)
+        http = None
+        tr = getattr(self, 'trader', None)
+        if tr is not None:
+            http = getattr(tr, '_http', None)
+        if http is None:
+            api_key = (getattr(self.cfg, 'bybit_api_key', '') or '').strip()
+            api_secret = (getattr(self.cfg, 'bybit_api_secret', '') or '').strip()
+            if not api_key or not api_secret:
+                return "Ejecución deshabilitada: no hay conexión privada a Bybit."
+            try:
+                http = HTTP(api_key=api_key, api_secret=api_secret, testnet=bool(getattr(self.cfg, 'bybit_testnet', False)))
+            except Exception as e:
+                return f"No se pudo inicializar cliente Bybit: {e}"
+
+        # 2) Consultar posiciones LINEAR globales (todas)
+        def _fetch_all_positions():
+            """Intenta varias formas de listar posiciones abiertas (LINEAR):
+            1) Sin filtros.
+            2) settleCoin=USDT, luego USDC.
+            3) Consulta por símbolo (símbolos vistos en last_prices y seguidos) y agrega las que tengan size>0.
+            """
+            # 1) Sin filtros
+            try:
+                resp = http.get_positions(category='linear')
+                res = (resp or {}).get('result') or {}
+                items = res.get('list') or []
+                if items:
+                    return items
+            except Exception:
+                items = []
+            # 2) Con settleCoin
+            for coin in ('USDT', 'USDC'):
+                try:
+                    resp = http.get_positions(category='linear', settleCoin=coin)
+                    res = (resp or {}).get('result') or {}
+                    items = res.get('list') or []
+                    if items:
+                        return items
+                except Exception:
+                    continue
+            # 3) Por símbolo conocido (best-effort)
+            agg = []
+            try:
+                syms = set()
+                try:
+                    syms.update((self.last_prices or {}).keys())
+                except Exception:
+                    pass
+                try:
+                    syms.update((self.symbol_refs or {}).keys())
+                except Exception:
+                    pass
+                for s in sorted({str(x).upper() for x in syms if x}):
+                    try:
+                        resp = http.get_positions(category='linear', symbol=s)
+                        res = (resp or {}).get('result') or {}
+                        items = res.get('list') or []
+                        for it in items:
+                            try:
+                                sz = float(it.get('size') or it.get('positionQty') or it.get('qty') or 0)
+                            except Exception:
+                                sz = 0.0
+                            if sz and sz > 0:
+                                agg.append(it)
+                    except Exception:
+                        continue
+            except Exception:
+                agg = []
+            return agg
+
+        items = await asyncio.to_thread(_fetch_all_positions)
+        # 3) Filtrar solo posiciones con size > 0
+        pos = []
+        for it in items or []:
+            try:
+                sz = float(it.get('size') or it.get('positionQty') or it.get('qty') or 0)
+            except Exception:
+                sz = 0.0
+            if sz and sz > 0:
+                pos.append(it)
+        if not pos:
+            return "📂 Trades: no hay posiciones abiertas en Bybit (linear)."
+
+        # 4) Formatear resultado
+        lines = ["📂 Trades (Bybit — Futuros Lineales):\n"]
+        included: set[tuple[str, str]] = set()
+        for it in pos:
+            sym = str(it.get('symbol') or '?').upper()
+            try:
+                sz = float(it.get('size') or it.get('positionQty') or it.get('qty') or 0)
+            except Exception:
+                sz = 0.0
+            side_raw = (it.get('side') or it.get('positionSide') or '').strip().lower()
+            side = 'long' if side_raw.startswith('buy') or side_raw.startswith('long') else 'short'
+            key = (sym, side)
+            if key in included:
+                continue
+            included.add(key)
+            entry = 0.0
+            with contextlib.suppress(Exception):
+                entry = float(it.get('avgPrice') or it.get('entryPrice') or it.get('avgEntryPrice') or 0)
+            mark_val = 0.0
+            with contextlib.suppress(Exception):
+                mark_val = float(it.get('markPrice') or it.get('lastPrice') or 0.0)
+            if not mark_val:
+                with contextlib.suppress(Exception):
+                    mark_val = float(self.last_prices.get(sym) or 0.0)
+            # Calcular ROE aproximado y uPnL
+            roe = 0.0
+            upnl = None
+            # 1) Preferir uPnL provisto por Bybit
+            with contextlib.suppress(Exception):
+                upnl = float(it.get('unrealisedPnl') or it.get('unrealizedPnl'))
+            # 2) Si no viene, calcularlo con entry/mark/size (lineal)
+            if (upnl is None or upnl == 0.0) and entry and mark_val and sz:
+                try:
+                    upnl = (mark_val - entry) * sz if side == 'long' else (entry - mark_val) * sz
+                except Exception:
+                    upnl = None
+            # ROE% ≈ (mark-entry)/entry * leverage
+            if entry and mark_val:
+                with contextlib.suppress(Exception):
+                    base = (mark_val - entry) / entry * 100.0 if side == 'long' else (entry - mark_val) / entry * 100.0
+                    lev = None
+                    with contextlib.suppress(Exception):
+                        lev = float(it.get('leverage') or 0) or None
+                    if lev and lev > 1:
+                        base *= lev
+                    roe = base
+            lev_s = it.get('leverage') or ''
+            upnl_disp = f"{upnl:.4f}" if isinstance(upnl, (int, float)) and upnl is not None else "—"
+            lines.append(
+                f"\n• {sym} ({side})\n  Tamaño={sz}  Lev=x{lev_s}\n  Entrada={entry:.4f}\n  Mark={mark_val:.4f}\n  uPnL={upnl_disp}\n  ROE≈{roe:.2f}%"
+            )
+        return "\n".join(lines)
+
+    async def tg_bybit_close_symbol(self, symbol: str) -> str:
+        """Cierra todas las piernas abiertas del símbolo en Bybit (linear) y retorna un resumen en texto."""
+        sym = str(symbol or '').upper()
+        if not getattr(self, 'trader', None) or str(self.cfg.market).lower() != 'linear':
+            return "Cierre no disponible: ejecución deshabilitada o mercado no es linear."
+        try:
+            summary = await asyncio.to_thread(self.trader.close_all_positions_market, sym)
+        except Exception as e:
+            return f"Error cerrando {sym}: {e}"
+        legs = (summary or {}).get('legs') or []
+        closed = int((summary or {}).get('closed') or 0)
+        lines = [f"✅ Cierre a MARKET en {sym}"]
+        for lg in legs:
+            try:
+                src = lg.get('src_side')
+                qty = lg.get('qty')
+                cs = lg.get('close_side')
+                ok = 'resp' in lg and lg.get('resp') is not None and (lg.get('error') is None)
+                lines.append(f"  - {src} {qty} → {cs} — {'OK' if ok else ('ERR: ' + str(lg.get('error')))}")
+            except Exception:
+                continue
+        # Liberar locks por seguridad
+        try:
+            self._release_symbol_entry_lock(sym, 'BUY')
+            self._release_symbol_entry_lock(sym, 'SELL')
+        except Exception:
+            pass
+        return "\n".join(lines)
+
+    async def get_spot_trades_text(self) -> str:
+        """Muestra órdenes abiertas y holdings relevantes por símbolo para SPOT."""
+        if not getattr(self, 'trader', None):
+            return "Ejecución deshabilitada: no hay conexión privada a Bybit."
+        if str(self.cfg.market).lower() != 'spot':
+            return "📂 Trades (Spot): configure el mercado en SPOT para ver órdenes/holdings."
+        lines = ["📂 Trades (Bybit — Spot):\n"]
+        any_info = False
+        # Por cada símbolo en seguimiento
+        for sym in sorted(self.symbol_refs.keys()):
+            # Órdenes abiertas
+            try:
+                await asyncio.to_thread(self.trader.set_category, 'spot')
+                orders = await asyncio.to_thread(self.trader.list_open_orders, sym)
+            except Exception:
+                orders = []
+            if orders:
+                any_info = True
+                lines.append(f"• {sym} — Órdenes abiertas:")
+                for od in orders[:5]:
+                    try:
+                        side = (od.get('side') or '').title()
+                        otype = od.get('orderType') or '—'
+                        qty = od.get('qty') or od.get('orderQty') or '—'
+                        price = od.get('price') or '—'
+                        lines.append(f"  - {side} {otype} qty={qty} @ {price}")
+                    except Exception:
+                        continue
+            # Holdings base
+            try:
+                avail = await asyncio.to_thread(self.trader.get_spot_available_base, sym)
+            except Exception:
+                avail = None
+            if avail is not None:
+                any_info = True
+                lines.append(f"  Disponibles: {sym[:-4]} ≈ {avail}")
+        if not any_info:
+            return "📂 Trades (Spot): sin órdenes abiertas ni balances relevantes detectados."
+        return "\n".join(lines)
+
     def _compute_order_qty(self, symbol: str, price_hint: float | None) -> float:
         """Calcula la cantidad a ordenar en función de la config (ORDER_QTY/ORDER_USD/ORDER_PCT).
 
@@ -1786,12 +2106,24 @@ class App:
                 order_details = await self._validate_and_place(sym, sig)
                 if isinstance(order_details, dict) and order_details.get("reason") != "locked_wait_close":
                     sig["order"] = await self._build_order_msg_with_wait(order_details)
+                # Set lock after successful open to prevent re-entries from other TFs
+                try:
+                    if stype in ('BUY', 'SELL'):
+                        self._set_symbol_entry_lock(sym, stype)
+                except Exception:
+                    pass
                 return sig
 
         # Otros mercados o misma dirección
         order_details = await self._validate_and_place(sym, sig)
         if isinstance(order_details, dict) and order_details.get("reason") != "locked_wait_close":
             sig["order"] = await self._build_order_msg_with_wait(order_details)
+        # Set lock after successful open to prevent re-entries from other TFs
+        try:
+            if stype in ('BUY', 'SELL'):
+                self._set_symbol_entry_lock(sym, stype)
+        except Exception:
+            pass
         return sig
 
     async def _handle_no_signal_close(self, sym: str, tf: str, price: float, t: int,
@@ -2105,6 +2437,12 @@ class App:
                     await self.notifier.create_and_send_trade_card(cid2, close_ev2, thread_key2, caption=None)
                 except Exception:
                     pass
+        # Liberar locks de símbolo tras cierre (best-effort)
+        try:
+            self._release_symbol_entry_lock(sym, 'BUY')
+            self._release_symbol_entry_lock(sym, 'SELL')
+        except Exception:
+            pass
 
     async def _broadcast_condition_if_needed(self, sym: str, tf: str, strat, has_targets: bool):
         cond = getattr(strat, 'last_condition', None)
@@ -2208,6 +2546,23 @@ class App:
                                 pass
                             sig = None
 
+                # Gateo por símbolo: 1 posición por símbolo/lado (Bybit + lock)
+                if sig:
+                    try:
+                        stype = str(sig.get('type', '')).upper()
+                        # Bybit: si ya hay posición abierta del mismo lado, bloquear
+                        sym_has_pos = self._has_open_position_linear(sym, stype, pos_info)
+                        sym_locked = self._is_symbol_entry_locked(sym, stype)
+                        if sym_has_pos or sym_locked:
+                            cond_cur = getattr(strat, 'last_condition', {}) or {}
+                            reasons = list(cond_cur.get('waiting_reasons') or [])
+                            reasons.append("Posición abierta/lock por símbolo: no se permiten nuevas entradas")
+                            cond_cur['waiting_reasons'] = reasons
+                            strat.last_condition = cond_cur
+                            sig = None
+                    except Exception:
+                        pass
+
                 # 1) Ejecutar orden si hay señal
                 if sig and cfg.execute_orders and trader:
                     sig = await self._execute_signal(sym, tf, sig, c, t, mode, market, pos_info)
@@ -2242,6 +2597,54 @@ class App:
         try:
             blk = getattr(self, '_reentry_block', {})
             return (sym.upper(), str(tf), str(dir_key).upper()) in blk
+        except Exception:
+            return False
+
+    # ===== Symbol-level entry locks to enforce 1 position per symbol/side =====
+    def _set_symbol_entry_lock(self, sym: str, dir_key: str):
+        try:
+            d = getattr(self, '_symbol_entry_lock', {})
+            d[(sym.upper(), str(dir_key).upper())] = {'since': int(time.time())}
+            self._symbol_entry_lock = d
+        except Exception:
+            pass
+
+    def _release_symbol_entry_lock(self, sym: str, dir_key: str):
+        try:
+            d = getattr(self, '_symbol_entry_lock', {})
+            d.pop((sym.upper(), str(dir_key).upper()), None)
+            self._symbol_entry_lock = d
+        except Exception:
+            pass
+
+    def _is_symbol_entry_locked(self, sym: str, dir_key: str) -> bool:
+        try:
+            d = getattr(self, '_symbol_entry_lock', {})
+            return (sym.upper(), str(dir_key).upper()) in d
+        except Exception:
+            return False
+
+    def _has_open_position_linear(self, sym: str, dir_key: str, pos_info: dict | None) -> bool:
+        """Retorna True si hay posición abierta en Bybit Linear del mismo lado (BUY/SELL)."""
+        trader = getattr(self, 'trader', None)
+        if not trader or str(self.cfg.market).lower() != 'linear':
+            return False
+        side_need = 'Buy' if str(dir_key).upper() == 'BUY' else 'Sell'
+        try:
+            info = pos_info or trader.get_position(sym)
+            items = (info or {}).get('result', {}).get('list') or (info or {}).get('list') or []
+            for it in items:
+                try:
+                    sz = float(it.get('size') or it.get('positionQty') or it.get('qty') or 0)
+                except Exception:
+                    sz = 0.0
+                if sz <= 0:
+                    continue
+                side_raw = (it.get('side') or it.get('positionSide') or '').strip()
+                side_now = 'Buy' if str(side_raw).lower().startswith('buy') or str(side_raw).lower().startswith('long') else 'Sell'
+                if side_now == side_need:
+                    return True
+            return False
         except Exception:
             return False
 

@@ -582,7 +582,7 @@ class BybitTrader:
                 return {"uta2_account_switch": True, "resp": resp}
         except Exception:
             pass
-        
+
         trade_mode = 1 if m == "isolated" else 0
         lev = None
         if leverage is not None:
@@ -638,6 +638,22 @@ class BybitTrader:
     def set_cross(self, symbol: str, leverage: int | None = None) -> dict:
         """Convenience: cambia a CROSS (tradeMode=0)."""
         return self.switch_margin_mode(symbol, "cross", leverage)
+
+    def list_open_orders(self, symbol: str | None = None) -> list[dict]:
+        """Lista órdenes abiertas para la categoría actual. Si `symbol` es None, retorna todas (si el API lo permite).
+        Estructura: lista de dicts crudos tal como los entrega Bybit v5 (result.list).
+        """
+        try:
+            sym = str(symbol or "").upper() if symbol else None
+            kwargs = {"category": self.category}
+            if sym:
+                kwargs["symbol"] = sym
+            resp = self._http.get_open_orders(**kwargs)
+            result = (resp or {}).get("result") or {}
+            return result.get("list") or []
+        except Exception as e:
+            self._log.warning("list_open_orders error: %s", e)
+            return []
 
     def cancel_all_orders(self, symbol: str) -> dict:
         """Cancela todas las órdenes abiertas para el símbolo en la categoría actual.
@@ -1089,20 +1105,24 @@ class BybitTrader:
                     continue
                 remaining += sz
                 side_raw = (it.get("side") or it.get("positionSide") or "").strip()
-                side = "BUY" if str(side_raw).lower().startswith("buy") or str(side_raw).lower().startswith("long") else "SELL"
+                side = "BUY" if str(side_raw).lower().startswith("buy") or str(side_raw).lower().startswith(
+                    "long") else "SELL"
                 close_side = "SELL" if side == "BUY" else "BUY"
 
                 q_to_send = _ceil_to_step_val(sz)
                 try:
                     r = self.place_reduce_only_market(sym, close_side, q_to_send)
-                    legs.append({"src_side": side, "qty": q_to_send, "close_side": close_side, "resp": r, "sweep": sweeps})
+                    legs.append(
+                        {"src_side": side, "qty": q_to_send, "close_side": close_side, "resp": r, "sweep": sweeps})
                     # Considerar 'closed' solo en primer barrido para compatibilidad con resumen previo
                     if sweeps == 1:
                         closed += 1
                     did_any = True
                 except Exception as e:
-                    legs.append({"src_side": side, "qty": q_to_send, "close_side": close_side, "error": str(e), "sweep": sweeps})
-                    self._log.info("close_all_positions_market: error cerrando %s %s (sweep %s): %s", sym, side, sweeps, e)
+                    legs.append({"src_side": side, "qty": q_to_send, "close_side": close_side, "error": str(e),
+                                 "sweep": sweeps})
+                    self._log.info("close_all_positions_market: error cerrando %s %s (sweep %s): %s", sym, side, sweeps,
+                                   e)
 
             # Si no había nada que hacer, salir
             if not did_any:
@@ -1116,7 +1136,6 @@ class BybitTrader:
                 break
 
         return {"symbol": sym, "closed": closed, "legs": legs, "sweeps": sweeps}
-
 
     def place_market_order(self, symbol: str, side: str, qty: float) -> dict:
         """Crea una orden MARKET (apertura) respetando los pasos de cantidad por instrumento.

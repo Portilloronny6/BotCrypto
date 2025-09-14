@@ -1484,9 +1484,66 @@ class TelegramNotifier:
 
         @self.dp.message(F.text == "📂 Trades")
         async def handle_open_positions(msg: Message):
-            """Responde con el listado de posiciones abiertas usando el proveedor configurado.
-            Agrega botones para seleccionar y cerrar una posición a mercado.
+            """Responde con el listado de posiciones/órdenes abiertas.
+            - Linear (Futuros): consulta Bybit en vivo si la ejecución está habilitada y ofrece cierre por símbolo.
+            - Spot: muestra órdenes abiertas y holdings relevantes (base coin) por símbolo.
+            - Fallback: muestra posiciones locales del PositionManager.
             """
+            # Leer ajustes actuales
+            market = 'spot'
+            exec_enabled = False
+            settings = {}
+            if self.get_current_settings:
+                try:
+                    settings = await self.get_current_settings() or {}
+                    market = str(settings.get('market', 'spot')).lower()
+                    exec_enabled = bool(settings.get('execute_orders'))
+                except Exception:
+                    market = 'spot'
+                    exec_enabled = False
+
+            # 1) Futuros (linear) con ejecución real: intentar consulta en vivo SIEMPRE que la ejecución esté activa
+            # (independientemente del mercado configurado), para incluir posiciones abiertas manualmente.
+            if exec_enabled and callable(getattr(self, 'get_live_trades', None)):
+                try:
+                    text = await self.get_live_trades()
+                except Exception as e:
+                    text = f"No se pudieron obtener posiciones en vivo: {html.escape(str(e))}"
+                # Construir teclado: un botón de cierre por símbolo detectado (si tenemos callback)
+                kb = None
+                if callable(getattr(self, 'list_live_linear_positions', None)) and callable(
+                        getattr(self, 'bybit_close_symbol', None)):
+                    try:
+                        pairs = await self.list_live_linear_positions()
+                        if pairs:
+                            rows = []
+                            # Un botón por símbolo (cerrar TODAS las piernas a MARKET)
+                            syms_added = set()
+                            for sym, side in pairs:
+                                if sym in syms_added:
+                                    continue
+                                syms_added.add(sym)
+                                rows.append([InlineKeyboardButton(text=f"❌ Cerrar {sym}",
+                                                                 callback_data=f"pos:bybitcls:{sym}")])
+                            rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+                            kb = InlineKeyboardMarkup(inline_keyboard=rows)
+                    except Exception:
+                        kb = None
+                if kb is None:
+                    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú",
+                                                                                    callback_data="back:main")]])
+                return await msg.answer(text, reply_markup=kb)
+
+            # 2) Spot con ejecución real: mostrar órdenes abiertas + holdings
+            if market == 'spot' and exec_enabled and callable(getattr(self, 'get_spot_trades', None)):
+                try:
+                    text = await self.get_spot_trades()
+                except Exception as e:
+                    text = f"No se pudieron obtener órdenes/balances Spot: {html.escape(str(e))}"
+                return await msg.answer(text, reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]))
+
+            # 3) Fallback: usar posiciones locales del PositionManager
             if not self.get_open_positions:
                 await msg.answer("No hay soporte para listar posiciones en este bot.")
                 return
@@ -1502,17 +1559,6 @@ class TelegramNotifier:
                     snapshot = self.get_indicators() or None
                 except Exception:
                     snapshot = None
-
-            # Determinar si la ejecución real (Bybit) está habilitada para decidir visibilidad de botones
-            exec_enabled = False
-            try:
-                if self.get_current_settings:
-                    s = await self.get_current_settings()
-                else:
-                    s = None
-                exec_enabled = bool((s or {}).get('execute_orders'))
-            except Exception:
-                exec_enabled = False
 
             def _build_positions_kb(pos_list: List[Any]) -> Optional[InlineKeyboardMarkup]:
                 try:
@@ -1534,20 +1580,16 @@ class TelegramNotifier:
                             meta = {}
                         sym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None) or '?'
                         tf = meta.get('interval') if isinstance(meta, dict) else None
-                        # Fila con botones: Card, Gráfica y (si exec habilitado) Cerrar
+                        # Fila con botones: Card, Gráfica y (si exec habilitada) Cerrar local
                         row: List[InlineKeyboardButton] = []
-                        # Botón de tarjeta
                         row.append(InlineKeyboardButton(text=f"🖼 {sym}{' · ' + tf if tf else ''}",
                                                         callback_data=f"pos:card:{sym}:{tf or 'ALL'}"))
-                        # Botón de gráfica de velas con TP/TSL
                         row.append(InlineKeyboardButton(text=f"📈 {sym}{' · ' + tf if tf else ''}",
                                                         callback_data=f"pos:chart:{sym}:{tf or 'ALL'}"))
-                        # Botón de cierre si ejecución real está habilitada
                         if exec_enabled:
                             row.append(InlineKeyboardButton(text=f"❌ Cerrar {sym}{' · ' + tf if tf else ''}",
                                                             callback_data=f"pos:close:{sym}:{tf or 'ALL'}"))
                         btns.append(row)
-                    # Fila de navegación
                     btns.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
                     return InlineKeyboardMarkup(inline_keyboard=btns)
                 except Exception:
@@ -1556,10 +1598,9 @@ class TelegramNotifier:
             text = self.fmt_positions(positions, indicators=snapshot)
             kb = _build_positions_kb(positions)
             if kb:
-                # Mostrar siempre los botones de tarjeta; el botón Cerrar solo aparece si la ejecución está habilitada
-                await msg.answer(text, reply_markup=kb)
+                return await msg.answer(text, reply_markup=kb)
             else:
-                await msg.answer(text, reply_markup=InlineKeyboardMarkup(
+                return await msg.answer(text, reply_markup=InlineKeyboardMarkup(
                     inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]))
 
         @self.dp.callback_query(F.data.startswith("pos:close:"))
@@ -1646,6 +1687,51 @@ class TelegramNotifier:
             with contextlib.suppress(Exception):
                 self.record_trade(chat_id, ev)
             await call.answer("Cerrado")
+
+        @self.dp.callback_query(F.data.startswith("pos:bybitcls:"))
+        async def handle_bybit_close_symbol_prompt(call: CallbackQuery):
+            """Solicita confirmación antes de cerrar todas las piernas del símbolo en Bybit (linear)."""
+            try:
+                _, _, sym = call.data.split(":", 2)
+            except Exception:
+                return await call.answer("Dato inválido", show_alert=True)
+            # Teclado de confirmación
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=f"✅ Confirmar cierre {sym} a MARKET", callback_data=f"pos:bybitcfm:{sym}")],
+                [InlineKeyboardButton(text="⬅️ Cancelar", callback_data="back:main")],
+            ])
+            try:
+                if call.message:
+                    await call.message.edit_text(
+                        f"Vas a cerrar todas las piernas abiertas en {sym} (Bybit — Linear) a MARKET (reduce-only). ¿Confirmas?",
+                        reply_markup=kb,
+                    )
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data.startswith("pos:bybitcfm:"))
+        async def handle_bybit_close_symbol_confirm(call: CallbackQuery):
+            """Confirma y ejecuta el cierre a MARKET en Bybit para el símbolo dado."""
+            try:
+                _, _, sym = call.data.split(":", 2)
+            except Exception:
+                return await call.answer("Dato inválido", show_alert=True)
+            if not callable(getattr(self, 'bybit_close_symbol', None)):
+                return await call.answer("No disponible en esta versión", show_alert=True)
+            # Ejecutar y responder
+            try:
+                result_text = await self.bybit_close_symbol(sym)
+            except Exception as e:
+                result_text = f"Error: {html.escape(str(e))}"
+            try:
+                if call.message:
+                    await call.message.edit_text(result_text, reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]))
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await call.message.answer(result_text)
+            await call.answer()
 
         @self.dp.callback_query(F.data.startswith("pos:card:"))
         async def handle_pos_card(call: CallbackQuery):
