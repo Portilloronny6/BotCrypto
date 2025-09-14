@@ -2532,11 +2532,33 @@ class App:
                             allowed_tf = self._mtf_pick_entry_tf(active)
                         except Exception:
                             allowed_tf = None
-                        if allowed_tf and allowed_tf != tf:
+                        if allowed_tf != tf:
                             try:
                                 cond_cur = getattr(strat, 'last_condition', {}) or {}
                                 reasons = list(cond_cur.get('waiting_reasons') or [])
-                                reasons.append(f"Prioridad MTF: operar en {allowed_tf}, no en {tf}")
+                                if not allowed_tf:
+                                    deps = {
+                                        '5m': ['15m', '1h'],
+                                        '15m': ['1h', '4h', '1d'],
+                                        '1h': ['4h', '1d'],
+                                        '4h': ['1d'],
+                                        '1d': ['1w'],
+                                    }
+                                    need = deps.get(str(tf), [])
+                                    active = set()
+                                    with contextlib.suppress(Exception):
+                                        active = self._mtf_active_set(sym, stype)
+                                    missing = [d for d in need if d not in active]
+                                    dir_key = 'cond_long' if stype == 'BUY' else 'cond_short'
+                                    if need:
+                                        if missing:
+                                            reasons.append(
+                                                f"Dependencias MTF no activas: faltan {', '.join(missing)} con {dir_key}=True")
+                                        else:
+                                            reasons.append(
+                                                f"Dependencias MTF no activas para {tf}: se requieren {', '.join(need)} con {dir_key}=True")
+                                else:
+                                    reasons.append(f"Prioridad MTF: operar en {allowed_tf}, no en {tf}")
                                 cond_cur['waiting_reasons'] = reasons
                                 strat.last_condition = cond_cur
                             except Exception:
