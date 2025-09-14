@@ -207,11 +207,37 @@ class TelegramNotifier:
         )
 
         # Helpers para construir teclados inline reutilizables
-        def _build_symbols_kb() -> InlineKeyboardMarkup:
+        def _build_symbols_kb(chat_id: Optional[int] = None) -> InlineKeyboardMarkup:
             rows: List[List[InlineKeyboardButton]] = []
             row: List[InlineKeyboardButton] = []
+            # Prepara helper para saber si el símbolo tiene alguna TF activa
+            def _sym_has_active_tf(sym: str) -> bool:
+                # 1) Estado global de KLINE inyectado desde App
+                getter = getattr(self, "get_kline_status_for_symbol", None)
+                try:
+                    if callable(getter):
+                        st = getter(sym) or {}
+                        if isinstance(st, dict) and len(st) > 0:
+                            return True
+                except Exception:
+                    pass
+                # 2) Fallback: planes del usuario actual (si se proporcionó chat_id)
+                try:
+                    if chat_id is not None:
+                        subs = self.subscriptions.get(int(chat_id), set())
+                        su = str(sym).upper()
+                        for s, _tf in subs:
+                            if str(s).upper() == su:
+                                return True
+                except Exception:
+                    pass
+                return False
             for i, sym in enumerate(self.allowed_symbols, start=1):
-                row.append(InlineKeyboardButton(text=sym, callback_data=f"sym:{sym}"))
+                label = str(sym)
+                with contextlib.suppress(Exception):
+                    if _sym_has_active_tf(sym):
+                        label = f"{label} ✅"
+                row.append(InlineKeyboardButton(text=label, callback_data=f"sym:{sym}"))
                 if i % 2 == 0:
                     rows.append(row)
                     row = []
@@ -556,7 +582,7 @@ class TelegramNotifier:
                 self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
             chat_id = msg.chat.id
             cur = str(self.user_modes.get(chat_id, "BUY")).upper()
-            await msg.answer(f"Modo actual: {cur}\nElige el símbolo:", reply_markup=_build_symbols_kb())
+            await msg.answer(f"Modo actual: {cur}\nElige el símbolo:", reply_markup=_build_symbols_kb(msg.chat.id))
 
         @self.dp.callback_query(F.data.startswith("sym:"))
         async def handle_sym(call: CallbackQuery):
@@ -1509,29 +1535,63 @@ class TelegramNotifier:
                     text = await self.get_live_trades()
                 except Exception as e:
                     text = f"No se pudieron obtener posiciones en vivo: {html.escape(str(e))}"
-                # Construir teclado: un botón de cierre por símbolo detectado (si tenemos callback)
+                # Construir teclado: botones de cierre por símbolo (Bybit) y, solo para posiciones
+                # gestionadas por el bot (PM del usuario), botones de Trade Card y Gráfica.
                 kb = None
-                if callable(getattr(self, 'list_live_linear_positions', None)) and callable(
-                        getattr(self, 'bybit_close_symbol', None)):
-                    try:
-                        pairs = await self.list_live_linear_positions()
+                try:
+                    rows = []
+                    # 1) Botones de cierre por símbolo (Bybit en vivo)
+                    if callable(getattr(self, 'list_live_linear_positions', None)) and callable(getattr(self, 'bybit_close_symbol', None)):
+                        try:
+                            pairs = await self.list_live_linear_positions()
+                        except Exception:
+                            pairs = []
                         if pairs:
-                            rows = []
-                            # Un botón por símbolo (cerrar TODAS las piernas a MARKET)
                             syms_added = set()
                             for sym, side in pairs:
                                 if sym in syms_added:
                                     continue
                                 syms_added.add(sym)
-                                rows.append([InlineKeyboardButton(text=f"❌ Cerrar {sym}",
-                                                                 callback_data=f"pos:bybitcls:{sym}")])
-                            rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
-                            kb = InlineKeyboardMarkup(inline_keyboard=rows)
+                                rows.append([InlineKeyboardButton(text=f"❌ Cerrar {sym}", callback_data=f"pos:bybitcls:{sym}")])
+                    # 2) Botones de Trade Card y Chart SOLO para posiciones abiertas por el bot (PM del usuario)
+                    try:
+                        chat_id = msg.chat.id
                     except Exception:
-                        kb = None
+                        chat_id = None
+                    if chat_id is not None and callable(getattr(self, 'get_open_positions', None)):
+                        try:
+                            pos_list = self.get_open_positions(chat_id)
+                        except Exception:
+                            pos_list = []
+                        for p in pos_list or []:
+                            try:
+                                # Filtrar solo posiciones realmente abiertas
+                                is_open = getattr(p, 'open', True) if hasattr(p, 'open') else bool((p or {}).get('open', True))
+                                if not is_open:
+                                    continue
+                                # Extraer symbol y TF (interval) desde meta
+                                sym = getattr(p, 'symbol', None) or (p.get('symbol') if isinstance(p, dict) else None)
+                                if not sym:
+                                    continue
+                                meta = getattr(p, 'meta', None) if hasattr(p, 'meta') else (p.get('meta') if isinstance(p, dict) else None)
+                                tf = None
+                                if isinstance(meta, dict):
+                                    tf = meta.get('interval') or None
+                                # Fila con botones de Card y Chart
+                                label_tf = f" · {tf}" if tf else ""
+                                rows.append([
+                                    InlineKeyboardButton(text=f"🖼 {sym}{label_tf}", callback_data=f"pos:card:{sym}:{tf or 'ALL'}"),
+                                    InlineKeyboardButton(text=f"📈 {sym}{label_tf}", callback_data=f"pos:chart:{sym}:{tf or 'ALL'}"),
+                                ])
+                            except Exception:
+                                continue
+                    # 3) Botón de retorno al menú
+                    rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+                    kb = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+                except Exception:
+                    kb = None
                 if kb is None:
-                    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú",
-                                                                                    callback_data="back:main")]])
+                    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
                 return await msg.answer(text, reply_markup=kb)
 
             # 2) Spot con ejecución real: mostrar órdenes abiertas + holdings
@@ -2335,7 +2395,7 @@ class TelegramNotifier:
                 self._pending_symbol.pop(chat_id, None)
             try:
                 if call.message:
-                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb())
+                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb(chat_id))
             except Exception:
                 pass
             await call.answer()
@@ -5331,15 +5391,14 @@ class TelegramNotifier:
 
     @staticmethod
     def fmt_positions(positions: List[Any], indicators: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
-        """Formatea una lista de posiciones abiertas para su envío por Telegram.
+        """Formatea posiciones abiertas en un layout alineado (monoespaciado) para Telegram.
 
-        Acepta objetos con atributos (dataclasses) o diccionarios con claves:
-        symbol, side, meta, open.
-        Además, si se provee `indicators`, se espera formato {sym: {tf: {"price": ...}}}
-        para calcular el % vs precio de entrada al momento de la solicitud.
+        - Soporta objetos o diccionarios con: symbol, side, meta, open.
+        - Si `indicators` se provee, se usa para aproximar el precio "Mark" actual por símbolo/TF.
+        - Para futuros (category=='linear') la ROE incluye apalancamiento.
         """
         if not positions:
-            return "📂 No hay posiciones abiertas."
+            return "📊 Posiciones abiertas\n—"
 
         def _get(obj, name, default=None):
             if hasattr(obj, name):
@@ -5358,8 +5417,7 @@ class TelegramNotifier:
                 if tf and isinstance(bucket.get(tf), dict):
                     val = bucket[tf].get("price")
                     return float(val) if val is not None else None
-                # fallback: primer TF con price
-                for tfk, vals in bucket.items():
+                for _, vals in bucket.items():
                     if isinstance(vals, dict) and (vals.get("price") is not None):
                         return float(vals.get("price"))
             except Exception:
@@ -5375,133 +5433,107 @@ class TelegramNotifier:
                 s = str(side).lower()
                 if s in ("short", "sell"):
                     return (e - c) / e * 100.0
-                # default long/buy
                 return (c - e) / e * 100.0
             except Exception:
                 return None
 
-        def _ts_str(ts: Optional[int]) -> Optional[str]:
+        def _fmt_price_fut(x: Any) -> str:
             try:
-                if ts is None:
-                    return None
-                t = int(ts)
-                if t > 10_000_000_000:
-                    t //= 1000
-                return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+                return f"{float(x):.4f}"
             except Exception:
-                return None
+                return "—"
 
-        lines = ["📂 <b>Trades</b>:\n"]
+        def _fmt_price_spot(x: Any) -> str:
+            try:
+                v = float(x)
+                return f"{v:,.2f}".replace(",", "_").replace("_", " ")
+            except Exception:
+                return "—"
+
+        def _fmt_qty(x: Any) -> str:
+            try:
+                # Usar helper para una cantidad legible
+                return _fmt_num(float(x))
+            except Exception:
+                return "—"
+
+        def _pad_rows(rows: List[tuple[str, str]]) -> List[str]:
+            # Alinea 'Label  :  Value' dejándolo bonito en monoespaciado
+            label_w = max((len(k) for k, _ in rows), default=0)
+            # longitud objetivo de valores para alinear a la derecha (opcional)
+            val_w = max((len(v) for _, v in rows), default=0)
+            out = []
+            for k, v in rows:
+                out.append(f"{k.ljust(label_w)} : {v.rjust(val_w)}")
+            return out
+
+        lines = ["📊 Posiciones abiertas", ""]
         for p in positions:
             if not _get(p, "open", True):
                 continue
-            sym = _get(p, "symbol", "?")
-            side = _get(p, "side", "?")
+            sym = str(_get(p, "symbol", "?")).upper()
+            side_raw = str(_get(p, "side", "?")).lower()
+            side_disp = "Long" if side_raw.startswith("long") or side_raw.startswith("buy") else ("Short" if side_raw.startswith("short") or side_raw.startswith("sell") else side_raw.title())
             meta = _get(p, "meta", {}) or {}
             interval = meta.get("interval") if isinstance(meta, dict) else None
             entry = meta.get("entry") if isinstance(meta, dict) else None
-            iv_s = f"\nTF={interval}" if interval else ""
-            en_s = f"\nEntrada={entry}" if entry is not None else ""
-            # calcular tiempo transcurrido desde apertura
-            dur_s = ""
-            try:
-                ent_t = (meta or {}).get("entry_at")
-                if ent_t is not None and int(ent_t) > 0:
-                    et = int(ent_t)
-                    if et > 10_000_000_000:
-                        et //= 1000
-                    now = int(time.time())
-                    sec = max(0, now - et)
-                    m, _s = divmod(sec, 60)
-                    h, m = divmod(m, 60)
-                    d, h = divmod(h, 24)
-                    if d > 0:
-                        dur_str = f"{d}d {h}h {m}m"
-                    elif h > 0:
-                        dur_str = f"{h}h {m}m"
-                    else:
-                        dur_str = f"{m}m"
-                    dur_s = f"\nAbierta hace: {dur_str}"
-            except Exception:
-                pass
-            # calcular % si tenemos entry y precio actual (ajustado por apalancamiento en futuros)
-            delta_s = ""
-            try:
-                cur = _current_price(str(sym), str(interval) if interval else None)
-                pct = _pct_change(entry, cur, side) if (entry is not None and cur is not None) else None
-                if pct is not None:
-                    # Ajuste por apalancamiento si la posición es de futuros (linear)
-                    lev_mult = 1.0
-                    try:
-                        cat = str((meta or {}).get("category", "")).lower()
-                        if cat == "linear":
-                            lev_val = (meta or {}).get("leverage")
-                            # Aceptar int/float/str; si falta o inválido, usar 1
-                            if lev_val is not None:
-                                lev_mult = float(lev_val)
-                                if lev_mult < 1:
-                                    lev_mult = 1.0
-                    except Exception:
-                        lev_mult = 1.0
-                    pct = pct * lev_mult
-                    delta_s = f"\nROI={pct:+.2f}%"
-            except Exception:
-                pass
+            qty = meta.get("qty") if isinstance(meta, dict) else None
+            lev = meta.get("leverage") if isinstance(meta, dict) else None
+            cat = str((meta or {}).get("category", "")).lower()
 
-            # Cálculo de TP1/TP2 y Trailing Stop
-            tp1_line = tp2_line = tsl_line = ""
-            try:
-                e = float(entry) if entry is not None else None
-                tp1_pct = float((meta or {}).get("tp1_pct") or (meta or {}).get("TP1_PCT") or 0.02)
-                tp2_pct = float((meta or {}).get("tp2_pct") or (meta or {}).get("TP2_PCT") or 0.05)
-                trailing_type = str((meta or {}).get("trailing_type") or "percent").lower()
-                trail_pct = float((meta or {}).get("trail_pct") or 0.015)
-                chand_k = float((meta or {}).get("chandelier_k") or 3.0)
-                atr_entry = (meta or {}).get("atr") or (meta or {}).get("atr_entry")
-                try:
-                    atr_entry = float(atr_entry) if atr_entry is not None else None
-                except Exception:
-                    atr_entry = None
-                tp1_done = bool((meta or {}).get("tp1_done", False))
-                tp2_done = bool((meta or {}).get("tp2_done", False))
-                trail_cur = (meta or {}).get("trail_stop")
-                trail_updated = (meta or {}).get("trail_updated_at")
-                if e and e > 0:
-                    if str(side).lower() == 'short':
-                        tp1_price = e * (1.0 - tp1_pct)
-                        tp2_price = e * (1.0 - tp2_pct)
-                        trail_init = e * (1.0 + trail_pct) if trailing_type == 'percent' else (
-                            (e + chand_k * atr_entry) if atr_entry is not None else None)
-                    else:
-                        tp1_price = e * (1.0 + tp1_pct)
-                        tp2_price = e * (1.0 + tp2_pct)
-                        trail_init = e * (1.0 - trail_pct) if trailing_type == 'percent' else (
-                            (e - chand_k * atr_entry) if atr_entry is not None else None)
-                    tp1_line = f"TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '➖'}"
-                    tp2_line = f"TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '➖'}"
-                # Trailing actual
-                if trail_cur is not None:
-                    try:
-                        tsl_val = float(trail_cur)
-                        tsl_s = _fmt_num(tsl_val)
-                    except Exception:
-                        tsl_s = str(trail_cur)
-                    ts_s = _ts_str(trail_updated)
-                    tsl_line = f"TSL: {tsl_s}" + (f"  ·  Últ. act.: {ts_s}\n" if ts_s else "\n")
-                elif e and e > 0:
-                    # mostrar stop inicial si no hay trailing actual
-                    if 'trail_init' in locals() and (trail_init is not None):
-                        tsl_line = f"TSL inicial: {_fmt_num(trail_init)}"
-            except Exception:
-                pass
+            # Precio actual (Mark) e ROI
+            cur = _current_price(sym, str(interval) if interval else None)
+            roe = None
+            if entry is not None and cur is not None:
+                base = _pct_change(entry, cur, side_raw)
+                if base is not None:
+                    if cat == "linear":
+                        try:
+                            lm = float(lev) if lev is not None else 1.0
+                            if lm < 1:
+                                lm = 1.0
+                        except Exception:
+                            lm = 1.0
+                        base *= lm
+                    roe = base
 
-            # Render
-            lines.append(f"• <b>{sym}</b> ({side}){iv_s}{en_s}{delta_s}")
-            if tp1_line or tp2_line:
-                lines.append(f"{tp1_line}\n{tp2_line}")
-            if tsl_line:
-                lines.append(f"{tsl_line}")
-        return "\n".join(lines)
+            # uPnL aproximado
+            upnl = None
+            try:
+                if entry is not None and cur is not None and qty is not None:
+                    e = float(entry); c = float(cur); q = float(qty)
+                    if str(side_raw).lower().startswith('short'):
+                        upnl = (e - c) * q
+                    else:
+                        upnl = (c - e) * q
+            except Exception:
+                upnl = None
+
+            # Armar filas dependiendo del mercado
+            if cat == "linear":
+                rows = [
+                    ("Tamaño", _fmt_qty(qty)),
+                    ("Leverage", f"x{int(float(lev))}" if lev not in (None, "", 0, "0") else "x1"),
+                    ("Entrada", _fmt_price_fut(entry)),
+                    ("Mark", _fmt_price_fut(cur) if cur is not None else "—"),
+                    ("uPnL", (f"{upnl:+.4f}" if isinstance(upnl, (int, float)) and upnl is not None else "—")),
+                    ("ROE", (f"{roe:+.2f}%" if isinstance(roe, (int, float)) and roe is not None else "—")),
+                ]
+            else:
+                # Spot
+                rows = [
+                    ("Tamaño", _fmt_qty(qty)),
+                    ("Precio", _fmt_price_spot(entry)),
+                    ("Mark", _fmt_price_spot(cur) if cur is not None else "—"),
+                    ("uPnL", (f"{upnl:+.2f}" if isinstance(upnl, (int, float)) and upnl is not None else "—")),
+                    ("ROE", (f"{roe:+.2f}%" if isinstance(roe, (int, float)) and roe is not None else "—")),
+                ]
+
+            body = "\n".join(_pad_rows(rows))
+            header = f"{sym} ({'Spot' if cat == 'spot' else side_disp})"
+            sep = "────────────────────────────"
+            lines.append(f"<pre>{header}\n{sep}\n{body}</pre>")
+        return "\n\n".join(lines)
 
     @staticmethod
     def fmt_stats(stats: Dict[str, Dict[str, int]]) -> str:

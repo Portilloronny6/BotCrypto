@@ -542,9 +542,11 @@ class App:
                                 close_ev['order'] = ev['order']
                             # Barrido final (lineal) para garantizar 100%
                             try:
-                                if self.cfg.execute_orders and getattr(self, 'trader', None) and str(self.cfg.market).lower() == 'linear':
+                                if self.cfg.execute_orders and getattr(self, 'trader', None) and str(
+                                        self.cfg.market).lower() == 'linear':
                                     if await asyncio.to_thread(self.trader.has_open_position, symbol.upper()):
-                                        sweep = await asyncio.to_thread(self.trader.close_all_positions_market, symbol.upper())
+                                        sweep = await asyncio.to_thread(self.trader.close_all_positions_market,
+                                                                        symbol.upper())
                                         close_ev.setdefault('order', {})
                                         close_ev['order']['final_sweep'] = sweep
                             except Exception:
@@ -1230,6 +1232,7 @@ class App:
                 except Exception:
                     agg = []
                 return agg
+
             items = await asyncio.to_thread(_get_all_positions)
             for it in items:
                 try:
@@ -1262,7 +1265,8 @@ class App:
             if not api_key or not api_secret:
                 return "Ejecución deshabilitada: no hay conexión privada a Bybit."
             try:
-                http = HTTP(api_key=api_key, api_secret=api_secret, testnet=bool(getattr(self.cfg, 'bybit_testnet', False)))
+                http = HTTP(api_key=api_key, api_secret=api_secret,
+                            testnet=bool(getattr(self.cfg, 'bybit_testnet', False)))
             except Exception as e:
                 return f"No se pudo inicializar cliente Bybit: {e}"
 
@@ -1333,10 +1337,15 @@ class App:
             if sz and sz > 0:
                 pos.append(it)
         if not pos:
-            return "📂 Trades: no hay posiciones abiertas en Bybit (linear)."
+            return "📊 Posiciones abiertas\n—"
 
-        # 4) Formatear resultado
-        lines = ["📂 Trades (Bybit — Futuros Lineales):\n"]
+        # 4) Formatear resultado con layout alineado
+        def _pad_rows(rows: list[tuple[str, str]]) -> list[str]:
+            lw = max((len(k) for k, _ in rows), default=0)
+            vw = max((len(v) for _, v in rows), default=0)
+            return [f"{k.ljust(lw)} : {v.rjust(vw)}" for k, v in rows]
+
+        lines = ["📊 Posiciones abiertas", ""]
         included: set[tuple[str, str]] = set()
         for it in pos:
             sym = str(it.get('symbol') or '?').upper()
@@ -1345,8 +1354,8 @@ class App:
             except Exception:
                 sz = 0.0
             side_raw = (it.get('side') or it.get('positionSide') or '').strip().lower()
-            side = 'long' if side_raw.startswith('buy') or side_raw.startswith('long') else 'short'
-            key = (sym, side)
+            side_disp = 'Long' if side_raw.startswith('buy') or side_raw.startswith('long') else 'Short'
+            key = (sym, side_disp.lower())
             if key in included:
                 continue
             included.add(key)
@@ -1360,32 +1369,44 @@ class App:
                 with contextlib.suppress(Exception):
                     mark_val = float(self.last_prices.get(sym) or 0.0)
             # Calcular ROE aproximado y uPnL
-            roe = 0.0
+            roe = None
             upnl = None
             # 1) Preferir uPnL provisto por Bybit
             with contextlib.suppress(Exception):
                 upnl = float(it.get('unrealisedPnl') or it.get('unrealizedPnl'))
             # 2) Si no viene, calcularlo con entry/mark/size (lineal)
-            if (upnl is None or upnl == 0.0) and entry and mark_val and sz:
+            if (upnl is None) and entry and mark_val and sz:
                 try:
-                    upnl = (mark_val - entry) * sz if side == 'long' else (entry - mark_val) * sz
+                    upnl = (mark_val - entry) * sz if side_disp.lower() == 'long' else (entry - mark_val) * sz
                 except Exception:
                     upnl = None
             # ROE% ≈ (mark-entry)/entry * leverage
             if entry and mark_val:
                 with contextlib.suppress(Exception):
-                    base = (mark_val - entry) / entry * 100.0 if side == 'long' else (entry - mark_val) / entry * 100.0
+                    base = (mark_val - entry) / entry * 100.0 if side_disp.lower() == 'long' else (
+                                                                                                          entry - mark_val) / entry * 100.0
                     lev = None
                     with contextlib.suppress(Exception):
                         lev = float(it.get('leverage') or 0) or None
                     if lev and lev > 1:
                         base *= lev
                     roe = base
-            lev_s = it.get('leverage') or ''
-            upnl_disp = f"{upnl:.4f}" if isinstance(upnl, (int, float)) and upnl is not None else "—"
-            lines.append(
-                f"\n• {sym} ({side})\n  Tamaño={sz}  Lev=x{lev_s}\n  Entrada={entry:.4f}\n  Mark={mark_val:.4f}\n  uPnL={upnl_disp}\n  ROE≈{roe:.2f}%"
-            )
+            lev_val = None
+            with contextlib.suppress(Exception):
+                lev_val = float(it.get('leverage') or 0)
+            lev_s = f"x{int(lev_val)}" if lev_val and lev_val > 0 else "x1"
+            rows = [
+                ("Tamaño", f"{sz:g}" if sz == int(sz) else f"{sz}"),
+                ("Leverage", lev_s),
+                ("Entrada", f"{entry:.4f}" if entry else "—"),
+                ("Mark", f"{mark_val:.4f}" if mark_val else "—"),
+                ("uPnL", f"{upnl:+.4f}" if isinstance(upnl, (int, float)) and upnl is not None else "—"),
+                ("ROE", f"{roe:+.2f}%" if isinstance(roe, (int, float)) and roe is not None else "—"),
+            ]
+            header = f"{sym} ({side_disp})"
+            sep = "────────────────────────────"
+            body = "\n".join(_pad_rows(rows))
+            lines.append(f"<pre>{header}\n{sep}\n{body}</pre>")
         return "\n".join(lines)
 
     async def tg_bybit_close_symbol(self, symbol: str) -> str:
@@ -1398,7 +1419,6 @@ class App:
         except Exception as e:
             return f"Error cerrando {sym}: {e}"
         legs = (summary or {}).get('legs') or []
-        closed = int((summary or {}).get('closed') or 0)
         lines = [f"✅ Cierre a MARKET en {sym}"]
         for lg in legs:
             try:
@@ -1479,7 +1499,6 @@ class App:
             # Prioridad 3: Porcentaje del capital total
             pct = float(getattr(self.cfg, 'order_pct', 0.0) or 0.0)
             if pct > 0:
-                total_usd = 0.0
                 try:
                     total_usd = float((getattr(self, '_wallet_cache', None) or {}).get('total', 0.0))
                 except Exception:
@@ -2641,7 +2660,8 @@ class App:
                 if sz <= 0:
                     continue
                 side_raw = (it.get('side') or it.get('positionSide') or '').strip()
-                side_now = 'Buy' if str(side_raw).lower().startswith('buy') or str(side_raw).lower().startswith('long') else 'Sell'
+                side_now = 'Buy' if str(side_raw).lower().startswith('buy') or str(side_raw).lower().startswith(
+                    'long') else 'Sell'
                 if side_now == side_need:
                     return True
             return False
