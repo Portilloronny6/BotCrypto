@@ -25,8 +25,8 @@ from bot.positions.manager import PositionManager
 from bot.rest.bybit_rest import fetch_ohlcv, fetch_last_price, fetch_instrument_info
 from bot.rest.bybit_trader import BybitTrader
 from bot.strategy.realtime import StrategyRT
-from bot.utils.logging import setup_logging
 from bot.utils.helpers import fmt_ws_status
+from bot.utils.logging import setup_logging
 from bot.ws.kline_worker import KlineWorker
 from bot.ws.ticker_worker import TickerWorker
 from bot.ws.trade_worker import TradeWorker
@@ -926,6 +926,36 @@ class App:
                 pass
         return {"accountType": "N/A", "total": 0.0, "available": 0.0}
 
+    async def _set_leverage_bulk(self, symbols: List[str], leverage: int, max_concurrency: int = 6,
+                                  batch_size: int = 5, batch_sleep: float = 0.2) -> Dict[str, dict]:
+        """Aplica apalancamiento en paralelo (best-effort) con límite de concurrencia y en lotes.
+        Devuelve un dict por símbolo con el resultado devuelto por pybit o el error capturado.
+        """
+        sem = asyncio.Semaphore(max_concurrency)
+        results: Dict[str, dict] = {}
+
+        async def worker(sym: str):
+            try:
+                async with sem:
+                    res = await asyncio.to_thread(self.trader.set_leverage, sym, int(leverage))
+                    if isinstance(res, dict):
+                        results[sym] = res
+                    else:
+                        results[sym] = {"ok": True, "resp": res}
+            except Exception as e:
+                results[sym] = {"error": str(e)}
+                with contextlib.suppress(Exception):
+                    logging.info("set_leverage fallo para %s: %s", sym, e)
+
+        # procesar en lotes pequeños para ser más conservadores con rate limits
+        for i in range(0, len(symbols), max(1, int(batch_size))):
+            batch = symbols[i:i + max(1, int(batch_size))]
+            tasks = [asyncio.create_task(worker(sym)) for sym in batch]
+            await asyncio.gather(*tasks, return_exceptions=True)
+            # pequeña pausa entre lotes
+            await asyncio.sleep(max(0.0, float(batch_sleep)))
+        return results
+
     async def tg_set_market_and_leverage(self, market: str, leverage: int | None) -> Tuple[str, int]:
         m = str(market or self.cfg.market).lower()
         if m not in {"spot", "linear"}:
@@ -967,13 +997,76 @@ class App:
                             )
                         except Exception:
                             logging.exception("No se pudo inicializar BybitTrader para establecer leverage")
-                # Aplicar Best-effort por cada símbolo configurado
+                # Aplicar Best-effort por todos los símbolos en paralelo (lotes)
                 if getattr(self, 'trader', None):
                     symbols = list((self.cfg.symbols_by_tf or {}).keys())
-                    for sym in symbols:
-                        with contextlib.suppress(Exception):
-                            await asyncio.to_thread(self.trader.set_leverage, sym,
-                                                    int(getattr(self.cfg, 'futures_leverage', 10)))
+                    lev = int(getattr(self.cfg, 'futures_leverage', 10))
+
+                    # Notificación a Telegram: mensaje de progreso
+                    progress_thread = "CFG:LEV"
+                    target_chat_ids: List[int] = []
+                    try:
+                        if hasattr(self, 'notifier') and getattr(self.notifier, 'chat_ids', None):
+                            target_chat_ids = list(self.notifier.chat_ids)
+                            if target_chat_ids:
+                                for cid in target_chat_ids:
+                                    # Enviar inmediatamente y registrar como último del hilo para poder editar
+                                    if hasattr(self.notifier, '_send_and_pin_to_thread'):
+                                        with contextlib.suppress(Exception):
+                                            await self.notifier._send_and_pin_to_thread(
+                                                cid, progress_thread,
+                                                f"⚙️ Aplicando leverage a {len(symbols)} símbolos…")
+                                    elif hasattr(self.notifier, 'send_to_chat_thread'):
+                                        with contextlib.suppress(Exception):
+                                            await self.notifier.send_to_chat_thread(
+                                                cid, progress_thread,
+                                                f"⚙️ Aplicando leverage a {len(symbols)} símbolos…")
+                                    elif hasattr(self.notifier, 'send_to_chat'):
+                                        with contextlib.suppress(Exception):
+                                            await self.notifier.send_to_chat(cid,
+                                                                             f"⚙️ Aplicando leverage a {len(symbols)} símbolos…")
+                    except Exception:
+                        pass
+
+                    results = await self._set_leverage_bulk(symbols, lev, max_concurrency=6, batch_size=5, batch_sleep=0.2)
+
+                    # Resumen ok/fail y registro de errores para reintento manual
+                    ok = sum(1 for r in results.values() if isinstance(r, dict) and not r.get('error'))
+                    fail = len(results) - ok
+                    failed_syms = [s for s, r in results.items() if isinstance(r, dict) and r.get('error')]
+                    if failed_syms:
+                        logging.warning("set_leverage paralelo: errores en símbolos: %s", ", ".join(failed_syms))
+                    try:
+                        logging.info("set_leverage paralelo: ok=%s fail=%s", ok, fail)
+                    except Exception:
+                        pass
+
+                    # Editar mensaje en Telegram con el resumen o enviar uno nuevo si no se puede editar
+                    if target_chat_ids:
+                        summary = (
+                            f"✅ Apalancamiento {lev}x aplicado: ok={ok} • fail={fail}" +
+                            ("\n❗ Fallaron: " + ", ".join(failed_syms) if failed_syms else "")
+                        )
+                        for cid in target_chat_ids:
+                            edited = False
+                            try:
+                                if hasattr(self.notifier, 'bot') and hasattr(self.notifier, '_last_msg_by_chat_thread'):
+                                    mid = None
+                                    with contextlib.suppress(Exception):
+                                        mid = self.notifier._last_msg_by_chat_thread.get(cid, {}).get(progress_thread)
+                                    if isinstance(mid, int):
+                                        with contextlib.suppress(Exception):
+                                            await self.notifier.bot.edit_message_text(summary, cid, mid, parse_mode="HTML")
+                                            edited = True
+                            except Exception:
+                                edited = False
+                            if not edited:
+                                # fallback: enviar mensaje nuevo
+                                with contextlib.suppress(Exception):
+                                    if hasattr(self.notifier, 'send_to_chat_thread'):
+                                        await self.notifier.send_to_chat_thread(cid, progress_thread, summary)
+                                    elif hasattr(self.notifier, 'send_to_chat'):
+                                        await self.notifier.send_to_chat(cid, summary)
 
         # Refrescar balance cache
         with contextlib.suppress(Exception):
@@ -2522,6 +2615,11 @@ class App:
                             reasons.append("Reentrada: esperando pullback a EMA55 y continuación")
                             cond_cur['waiting_reasons'] = reasons
                             strat.last_condition = cond_cur
+                            # Log: reentry gate blocked
+                            try:
+                                log.info("Reentry gate blocked: sym=%s tf=%s stype=%s", sym, tf, stype)
+                            except Exception:
+                                pass
                         except Exception:
                             pass
                         sig = None
@@ -2532,6 +2630,16 @@ class App:
                             allowed_tf = self._mtf_pick_entry_tf(active)
                         except Exception:
                             allowed_tf = None
+                        # Log: snapshot of active_set and allowed_tf
+                        try:
+                            log.debug(
+                                "MTF gate: sym=%s tf=%s stype=%s active_set=%s allowed_tf=%s",
+                                sym, tf, stype,
+                                sorted(list(active)) if isinstance(active, set) else active,
+                                allowed_tf,
+                            )
+                        except Exception:
+                            pass
                         if allowed_tf != tf:
                             try:
                                 cond_cur = getattr(strat, 'last_condition', {}) or {}
@@ -2561,6 +2669,16 @@ class App:
                                     reasons.append(f"Prioridad MTF: operar en {allowed_tf}, no en {tf}")
                                 cond_cur['waiting_reasons'] = reasons
                                 strat.last_condition = cond_cur
+                                # Log: MTF blocked due to priority/deps with reasons
+                                try:
+                                    log.info(
+                                        "MTF gate blocked (priority/deps): sym=%s tf=%s stype=%s allowed_tf=%s active_set=%s reasons=%s",
+                                        sym, tf, stype, allowed_tf,
+                                        sorted(list(active)) if isinstance(active, set) else active,
+                                        " | ".join(reasons),
+                                    )
+                                except Exception:
+                                    pass
                             except Exception:
                                 pass
                             sig = None
@@ -2572,9 +2690,51 @@ class App:
                                 cond_cur = getattr(strat, 'last_condition', {}) or {}
                                 cond_cur['waiting_reasons'] = list(reasons)
                                 strat.last_condition = cond_cur
+                                # Log: MTF gate blocked due to regime alignment, include per-dependency snapshot
+                                try:
+                                    deps = {
+                                        '5m': ['15m', '1h'],
+                                        '15m': ['1h', '4h', '1d'],
+                                        '1h': ['4h', '1d'],
+                                        '4h': ['1d'],
+                                        '1d': ['1w'],
+                                    }
+                                    need = deps.get(str(tf), [])
+                                    dep_lines = []
+                                    for htf in need:
+                                        hstrat = self.strategies.get((sym, htf))
+                                        if not hstrat:
+                                            dep_lines.append(f"{htf}: (no strategy)")
+                                            continue
+                                        try:
+                                            last_flag = bool(getattr(hstrat,
+                                                                     'last_cond_long' if stype == 'BUY' else 'last_cond_short',
+                                                                     False))
+                                        except Exception:
+                                            last_flag = False
+                                        cond_htf = getattr(hstrat, 'last_condition', {}) or {}
+                                        line = (
+                                            f"{htf}: last_cond={last_flag} lb={cond_htf.get('lb_color')} "
+                                            f"adx={cond_htf.get('adx_trend')} section={cond_htf.get('section')} "
+                                            f"closed_at={cond_htf.get('closed_at')}"
+                                        )
+                                        dep_lines.append(line)
+                                    log.info(
+                                        "MTF gate blocked (regime): sym=%s tf=%s stype=%s reasons=%s | deps=[%s]",
+                                        sym, tf, stype, " | ".join(reasons), ", ".join(dep_lines)
+                                    )
+                                except Exception:
+                                    pass
                             except Exception:
                                 pass
                             sig = None
+                        else:
+                            # Log: MTF gates passed (priority/deps and regime)
+                            try:
+                                log.debug("MTF gates passed: sym=%s tf=%s stype=%s allowed_tf=%s", sym, tf, stype,
+                                          allowed_tf)
+                            except Exception:
+                                pass
 
                 # Gateo por símbolo: 1 posición por símbolo/lado (Bybit + lock)
                 if sig:
@@ -2589,6 +2749,13 @@ class App:
                             reasons.append("Posición abierta/lock por símbolo: no se permiten nuevas entradas")
                             cond_cur['waiting_reasons'] = reasons
                             strat.last_condition = cond_cur
+                            try:
+                                log.info(
+                                    "Symbol gate blocked: sym=%s stype=%s has_pos=%s locked=%s",
+                                    sym, stype, sym_has_pos, sym_locked
+                                )
+                            except Exception:
+                                pass
                             sig = None
                     except Exception:
                         pass
@@ -3060,7 +3227,7 @@ class App:
                     tf_map = k.get(sym) or {}
                     tf_items = []
                     for tf in sorted(tf_map.keys()):
-                        tf_items.append(f"{tf}({fmt_ws_status(tf_map.get(tf) or {})})")
+                        tf_items.append(f"{tf}({_fmt_status(tf_map.get(tf) or {})})")
                     lines.append(f"- {sym}: " + ", ".join(tf_items))
             # TICKER
             t = out.get("ticker") or {}
