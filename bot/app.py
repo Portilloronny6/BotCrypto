@@ -25,7 +25,7 @@ from bot.positions.manager import PositionManager
 from bot.rest.bybit_rest import fetch_ohlcv, fetch_last_price, fetch_instrument_info
 from bot.rest.bybit_trader import BybitTrader
 from bot.strategy.realtime import StrategyRT
-from bot.utils.helpers import fmt_ws_status, dependencies
+from bot.utils.helpers import fmt_ws_status, DEPENDENCY_PROFILES
 from bot.utils.logging import setup_logging
 from bot.ws.kline_worker import KlineWorker
 from bot.ws.ticker_worker import TickerWorker
@@ -82,6 +82,10 @@ class App:
         self.strategies: Dict[Tuple[str, str], StrategyRT] = {}
         self.stream_refs: Dict[Tuple[str, str], int] = {}
         self.symbol_refs: Dict[str, int] = {}
+        # Perfiles MTF por símbolo
+        self.dep_profiles = dict(DEPENDENCY_PROFILES)
+        self.default_dep_profile_name: str = 'light'
+        self.profile_by_symbol: Dict[str, str] = {}
         # Últimos precios en vivo por símbolo (desde TickerWorker)
         self.last_prices: Dict[str, float] = {}
         # Trader de Bybit si ejecución está habilitada
@@ -143,6 +147,12 @@ class App:
                 # Exponer condiciones de mercado en vivo para comandos Telegram
                 self.notifier.get_last_condition = self.get_last_condition
                 self.notifier.get_all_last_conditions = self.get_all_last_conditions
+                # Perfiles MTF por símbolo
+                self.notifier.get_dependencies_for_symbol = self.get_dependencies_for_symbol
+                self.notifier.get_symbol_dependency_profile = self.get_symbol_dependency_profile
+                self.notifier.get_dependency_profile_names = lambda: list(self.dep_profiles.keys())
+                import asyncio as _asyncio
+                self.notifier.on_set_symbol_dependency_profile = lambda sym, name: _asyncio.to_thread(self.set_symbol_dependency_profile, sym, name)
             except Exception:
                 pass
             self._use_on_demand = True
@@ -2629,7 +2639,7 @@ class App:
                     if sig:
                         try:
                             active = self._mtf_active_set(sym, stype)
-                            allowed_tf = self._mtf_pick_entry_tf(active)
+                            allowed_tf = self._mtf_pick_entry_tf(sym, active)
                         except Exception:
                             allowed_tf = None
                         # Log: snapshot of active_set and allowed_tf
@@ -2647,7 +2657,7 @@ class App:
                                 cond_cur = getattr(strat, 'last_condition', {}) or {}
                                 reasons = list(cond_cur.get('waiting_reasons') or [])
                                 if not allowed_tf:
-                                    need = dependencies.get(str(tf), [])
+                                    need = self._deps(sym, str(tf))
                                     active = set()
                                     with contextlib.suppress(Exception):
                                         active = self._mtf_active_set(sym, stype)
@@ -2687,7 +2697,7 @@ class App:
                                 strat.last_condition = cond_cur
                                 # Log: MTF gate blocked due to regime alignment, include per-dependency snapshot
                                 try:
-                                    need = dependencies.get(str(tf), [])
+                                    need = self._deps(sym, str(tf))
                                     dep_lines = []
                                     for htf in need:
                                         hstrat = self.strategies.get((sym, htf))
@@ -2852,9 +2862,57 @@ class App:
         except Exception:
             pass
 
+    def _deps(self, sym: str, tf: str) -> list[str]:
+        """Obtiene dependencias MTF para (símbolo, tf) usando el perfil por símbolo si existe.
+        Si no hay perfil, usa el perfil por defecto configurado en la app (no legacy).
+        """
+        try:
+            prof_map = self.get_dependencies_for_symbol(sym) or {}
+            deps = (prof_map or {}).get(str(tf), [])
+            if isinstance(deps, list):
+                return deps
+        except Exception:
+            pass
+        return []
+
+    def set_symbol_dependency_profile(self, sym: str, name: str) -> bool:
+        try:
+            s = (sym or "").upper()
+            n = str(name or "").strip()
+            if not s or n not in self.dep_profiles:
+                return False
+            self.profile_by_symbol[s] = n
+            try:
+                log.info("Set dependency profile: %s -> %s", s, n)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def get_symbol_dependency_profile(self, sym: str) -> str | None:
+        try:
+            return self.profile_by_symbol.get((sym or "").upper())
+        except Exception:
+            return None
+
+    def get_dependencies_for_symbol(self, sym: str) -> Dict[str, List[str]]:
+        try:
+            s = (sym or "").upper()
+            name = self.profile_by_symbol.get(s)
+            if name and name in self.dep_profiles:
+                return dict(self.dep_profiles[name])
+        except Exception:
+            pass
+        # Fallback: perfil por defecto (no legacy)
+        try:
+            return dict(self.dep_profiles.get(self.default_dep_profile_name, {}))
+        except Exception:
+            return {}
+
     def _mtf_gate_ok(self, sym: str, tf: str, sig_dir: str) -> bool:
         # Reglas de dependencias
-        need = dependencies.get(str(tf), [])
+        need = self._deps(sym, str(tf))
         if not need:
             return True
         # Todas las dependencias deben tener estrategia activa y estar alineadas con la dirección de la señal
@@ -2884,7 +2942,7 @@ class App:
         Returns: (ok: bool, reasons: List[str])
         """
         reasons = []
-        need = dependencies.get(str(tf), [])
+        need = self._deps(sym, str(tf))
         if not need:
             return True, reasons
         for htf in need:
@@ -2927,13 +2985,13 @@ class App:
             pass
         return active
 
-    def _mtf_pick_entry_tf(self, active_set: set[str]) -> str | None:
+    def _mtf_pick_entry_tf(self, sym: str, active_set: set[str]) -> str | None:
         """Elige la TF más pequeña que esté activa y cumpla sus dependencias."""
         priority = ['5m', '15m', '1h', '4h', '1d', '1w']
         for tf in priority:
             if tf not in active_set:
                 continue
-            need = dependencies.get(tf, [])
+            need = self._deps(sym, tf)
             if all(dep in active_set for dep in need):
                 return tf
         return None
@@ -3494,6 +3552,15 @@ class App:
             tf_set = set()
             for tfs in self.cfg.symbols_by_tf.values():
                 tf_set.update(tfs)
+            # Incluir TFs presentes en perfiles de dependencias (claves y valores)
+            try:
+                for _prof in self.dep_profiles.values():
+                    for _tfk, _deps in (_prof or {}).items():
+                        tf_set.add(str(_tfk))
+                        for _d in (_deps or []):
+                            tf_set.add(str(_d))
+            except Exception:
+                pass
             # Asegurar que 5m esté disponible en la UI (si no está en config por defecto)
             tf_set.add("5m")
             prod = is_production_env(getattr(self.cfg, 'app_env', None))

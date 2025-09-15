@@ -142,10 +142,28 @@ def fmt_ws_status(d: Dict[str, Any]) -> str:
     return ' '.join(parts) if parts else '{}'
 
 
-dependencies = {
-    '5m': ['15m', '1h'],
+# Perfiles de dependencias MTF (solo perfiles; no hay dependencias legacy)
+
+# Perfil ligero: 15m depende de 1h y 4h
+PROFILE_LIGHT = {
     '15m': ['1h', '4h'],
-    '1h': ['4h', '1d'],
-    '4h': ['1d'],
+}
+
+# Perfil intradía: validaciones más estrictas con 12h y 1d
+PROFILE_INTRADAY = {
+    '15m': ['1h', '4h', '12h'],
+    '1h': ['4h', '12h', '1d'],
+}
+
+# Perfil swing: entradas en 4h validadas por 12h y 1d; 1d por 1w
+PROFILE_SWING = {
+    '4h': ['12h', '1d'],
     '1d': ['1w'],
+}
+
+# Catálogo de perfiles
+DEPENDENCY_PROFILES = {
+    'light': PROFILE_LIGHT,
+    'intraday': PROFILE_INTRADAY,
+    'swing': PROFILE_SWING,
 }

@@ -29,7 +29,7 @@ from bot.utils.generate_trade_cards import generate_trade_card_with_icons
 from bot.utils.generate_candle_chart import generate_candle_chart
 from bot.rest.bybit_rest import fetch_ohlcv
 from bot.config import symbol_to_display, INTERVAL_MAP
-from bot.utils.helpers import _fmt_num, ts_to_str, fmt_duration, adx_trend_arrow, dependencies
+from bot.utils.helpers import _fmt_num, ts_to_str, fmt_duration, adx_trend_arrow
 
 
 @dataclass
@@ -615,9 +615,196 @@ class TelegramNotifier:
                     lbl = str(chat_id)
                 self._recent_subscribed.append((chat_id, lbl))
             self._pending_symbol[chat_id] = sym
-            await call.message.edit_text(f"Símbolo: <b>{sym}</b>\nAhora elige la temporalidad:",
-                                         reply_markup=_build_tf_kb(sym))
+            # Preguntar por el perfil MTF antes de elegir TFs
+            names: List[str] = ["light", "intraday", "swing"]
+            getter_names = getattr(self, 'get_dependency_profile_names', None)
+            if callable(getter_names):
+                with contextlib.suppress(Exception):
+                    nm = getter_names()
+                    if isinstance(nm, list) and nm:
+                        names = nm
+            cur_prof = None
+            getter_cur = getattr(self, 'get_symbol_dependency_profile', None)
+            if callable(getter_cur):
+                with contextlib.suppress(Exception):
+                    cur_prof = getter_cur(sym)
+            rows: List[List[InlineKeyboardButton]] = []
+            for p in names:
+                mark = "✅ " if cur_prof == p else ""
+                rows.append([InlineKeyboardButton(text=f"{mark}{p}", callback_data=f"SYMPROFILE:{p}")])
+            if cur_prof:
+                rows.append([InlineKeyboardButton(text=f"➡️ Continuar con perfil actual: {cur_prof}", callback_data="SYMPROFILE_USE_CUR")])
+            kb = InlineKeyboardMarkup(inline_keyboard=rows)
+            await call.message.edit_text(
+                f"Símbolo: <b>{sym}</b>\nElige el perfil MTF para este símbolo:",
+                reply_markup=kb,
+            )
             await call.answer()
+
+        @self.dp.callback_query(F.data.startswith("SYMPROFILE:"))
+        async def handle_symprofile(call: CallbackQuery):
+            name = call.data.split(":", 1)[1]
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            sym = self._pending_symbol.get(chat_id)
+            if not sym:
+                return await call.answer("Primero elige un símbolo.", show_alert=True)
+            ok = False
+            setter = getattr(self, 'on_set_symbol_dependency_profile', None)
+            if callable(setter):
+                with contextlib.suppress(Exception):
+                    ok = await setter(sym, name)
+            if not ok:
+                return await call.answer("No se pudo actualizar el perfil", show_alert=True)
+            # Obtener mapa de dependencias para este símbolo y determinar raíces (TFs de entrada)
+            deps_map: Dict[str, List[str]] = {}
+            getter_map = getattr(self, 'get_dependencies_for_symbol', None)
+            if callable(getter_map):
+                with contextlib.suppress(Exception):
+                    deps_map = getter_map(sym) or {}
+            roots: List[str] = list((deps_map or {}).keys())
+            # Si hay más de una raíz, pedir elegir TF de entrada
+            if len(roots) > 1:
+                rows: List[List[InlineKeyboardButton]] = []
+                for r in sorted(roots):
+                    rows.append([InlineKeyboardButton(text=f"Entrar en {r}", callback_data=f"SYMENTRY:{r}")])
+                rows.append([InlineKeyboardButton(text="⬅️ Símbolos", callback_data="back:symbols")])
+                kb = InlineKeyboardMarkup(inline_keyboard=rows)
+                with contextlib.suppress(Exception):
+                    if call.message:
+                        await call.message.edit_text(
+                            f"Símbolo: <b>{sym}</b>\nPerfil: <b>{name}</b>\nElige la TF de entrada:",
+                            reply_markup=kb,
+                        )
+                return await call.answer()
+            # Si solo hay una raíz, activar esa raíz + dependencias y volver a símbolos
+            # 1) TF permitidas por entorno/menú
+            try:
+                allowed_tfs = {v for (_lbl, v) in (self.tf_choices or [])}
+            except Exception:
+                allowed_tfs = set()
+            # 2) TFs activas globalmente (para no duplicar mensajes innecesarios)
+            active_tfs: Set[str] = set()
+            getter_st = getattr(self, "get_kline_status_for_symbol", None)
+            if callable(getter_st):
+                with contextlib.suppress(Exception):
+                    st = getter_st(sym) or {}
+                    active_tfs = set(st.keys())
+            # 3) Calcular dependencias DIRECTAS desde la única raíz (sin cierre transitivo)
+            tfs_needed: Set[str] = set()
+            if roots:
+                root_tf = roots[0]
+                tfs_needed.add(root_tf)
+                for dep in (deps_map.get(root_tf, []) or []):
+                    tfs_needed.add(dep)
+            # 4) Suscribir usuario e iniciar streams necesarios
+            subs = self.subscriptions.setdefault(chat_id, set())
+            for tf_a in sorted(tfs_needed):
+                if allowed_tfs and tf_a not in allowed_tfs:
+                    continue
+                if (sym, tf_a) not in subs:
+                    subs.add((sym, tf_a))
+                    if self.on_subscribe:
+                        with contextlib.suppress(Exception):
+                            await self.on_subscribe(sym, tf_a)
+            # 5) Volver a lista de símbolos con check
+            try:
+                if call.message:
+                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb(chat_id))
+            except Exception:
+                pass
+            await call.answer("Perfil aplicado y TFs activados")
+
+        @self.dp.callback_query(F.data == "SYMPROFILE_USE_CUR")
+        async def handle_symprofile_use_cur(call: CallbackQuery):
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            sym = self._pending_symbol.get(chat_id)
+            if not sym:
+                return await call.answer("Primero elige un símbolo.", show_alert=True)
+            # Obtener mapa y raíces
+            deps_map: Dict[str, List[str]] = {}
+            getter_map = getattr(self, 'get_dependencies_for_symbol', None)
+            if callable(getter_map):
+                with contextlib.suppress(Exception):
+                    deps_map = getter_map(sym) or {}
+            roots: List[str] = list((deps_map or {}).keys())
+            if len(roots) > 1:
+                rows: List[List[InlineKeyboardButton]] = []
+                for r in sorted(roots):
+                    rows.append([InlineKeyboardButton(text=f"Entrar en {r}", callback_data=f"SYMENTRY:{r}")])
+                rows.append([InlineKeyboardButton(text="⬅️ Símbolos", callback_data="back:symbols")])
+                kb = InlineKeyboardMarkup(inline_keyboard=rows)
+                with contextlib.suppress(Exception):
+                    if call.message:
+                        await call.message.edit_text(
+                            f"Símbolo: <b>{sym}</b>\nElige la TF de entrada:",
+                            reply_markup=kb,
+                        )
+                return await call.answer()
+            # Si hay una sola raíz (o ninguna), activar esa raíz + dependencias DIRECTAS
+            try:
+                allowed_tfs = {v for (_lbl, v) in (self.tf_choices or [])}
+            except Exception:
+                allowed_tfs = set()
+            tfs_needed: Set[str] = set()
+            if roots:
+                root_tf = roots[0]
+                tfs_needed.add(root_tf)
+                for dep in (deps_map.get(root_tf, []) or []):
+                    tfs_needed.add(dep)
+            subs = self.subscriptions.setdefault(chat_id, set())
+            for tf_a in sorted(tfs_needed):
+                if allowed_tfs and tf_a not in allowed_tfs:
+                    continue
+                if (sym, tf_a) not in subs:
+                    subs.add((sym, tf_a))
+                    if self.on_subscribe:
+                        with contextlib.suppress(Exception):
+                            await self.on_subscribe(sym, tf_a)
+            try:
+                if call.message:
+                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb(chat_id))
+            except Exception:
+                pass
+            await call.answer("Perfil aplicado")
+
+        @self.dp.callback_query(F.data.startswith("SYMENTRY:"))
+        async def handle_symentry(call: CallbackQuery):
+            tf_root = call.data.split(":", 1)[1]
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            sym = self._pending_symbol.get(chat_id)
+            if not sym:
+                return await call.answer("Primero elige un símbolo.", show_alert=True)
+            # Validar TF contra opciones visibles actuales
+            try:
+                allowed_tfs = {v for (_lbl, v) in (self.tf_choices or [])}
+            except Exception:
+                allowed_tfs = set()
+            if allowed_tfs and tf_root not in allowed_tfs:
+                return await call.answer("Timeframe no permitido en este entorno.", show_alert=True)
+            # Construir dependencias DIRECTAS sólo desde la raíz seleccionada (sin cierre transitivo)
+            deps_map: Dict[str, List[str]] = {}
+            getter_map = getattr(self, 'get_dependencies_for_symbol', None)
+            if callable(getter_map):
+                with contextlib.suppress(Exception):
+                    deps_map = getter_map(sym) or {}
+            tfs_needed: Set[str] = set([tf_root])
+            for dep in (deps_map.get(tf_root, []) or []):
+                tfs_needed.add(dep)
+            # Suscribir usuario e iniciar streams necesarios
+            subs = self.subscriptions.setdefault(chat_id, set())
+            for tf_a in sorted(tfs_needed):
+                if allowed_tfs and tf_a not in allowed_tfs:
+                    continue
+                if (sym, tf_a) not in subs:
+                    subs.add((sym, tf_a))
+                    if self.on_subscribe:
+                        with contextlib.suppress(Exception):
+                            await self.on_subscribe(sym, tf_a)
+            # Volver a símbolos
+            with contextlib.suppress(Exception):
+                if call.message:
+                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb(chat_id))
+            return await call.answer("TF de entrada activada")
 
         @self.dp.callback_query(F.data.startswith("tf:"))
         async def handle_tf(call: CallbackQuery):
@@ -659,13 +846,19 @@ class TelegramNotifier:
                     active_tfs = set()
 
             # Dependencias por TF (para habilitar MTF automáticamente)
+            # Obtener dependencias dinámicas por símbolo si hay callback
+            deps_map: Dict[str, List[str]] = {}
+            getter = getattr(self, 'get_dependencies_for_symbol', None)
+            if callable(getter):
+                with contextlib.suppress(Exception):
+                    deps_map = getter(sym) or {}
 
             # Lista de TFs a activar (incluye la seleccionada)
             to_activate: List[str] = [tf_internal]
             disclaimer_lines: List[str] = []
-
+            
             # Agregar dependencias si no están activas globalmente ni ya suscritas por el usuario
-            for dep in dependencies.get(tf_internal, []):
+            for dep in (deps_map.get(tf_internal, []) or []):
                 if allowed_tfs and dep not in allowed_tfs:
                     continue
                 if dep in active_tfs:
@@ -765,6 +958,52 @@ class TelegramNotifier:
             except Exception:
                 pass
             await call.answer(f"Modo: {mode}")
+
+        # ==============================
+        # Perfil MTF por símbolo (comandos)
+        # ==============================
+        @self.dp.message(Command("set_profile"))
+        async def handle_set_profile(msg: Message):
+            # Uso: /set_profile SYMBOL PROFILE
+            try:
+                parts = (msg.text or "").strip().split()
+                if len(parts) != 3:
+                    names = []
+                    getter = getattr(self, 'get_dependency_profile_names', None)
+                    if callable(getter):
+                        with contextlib.suppress(Exception):
+                            names = getter() or []
+                    return await msg.answer(
+                        "Uso: /set_profile SYMBOL PROFILE\nPerfiles disponibles: " + (", ".join(names) if names else "light, intraday, swing"))
+                _, sym, prof = parts
+                ok = False
+                setter = getattr(self, 'on_set_symbol_dependency_profile', None)
+                if callable(setter):
+                    with contextlib.suppress(Exception):
+                        ok = await setter(sym.upper(), prof.strip())
+                await msg.answer("Perfil actualizado" if ok else "No se pudo cambiar el perfil (verifica símbolo/perfil)")
+            except Exception:
+                await msg.answer("Error procesando el comando. Uso: /set_profile SYMBOL PROFILE")
+
+        @self.dp.message(Command("get_profile"))
+        async def handle_get_profile(msg: Message):
+            # Uso: /get_profile SYMBOL
+            try:
+                parts = (msg.text or "").strip().split()
+                if len(parts) != 2:
+                    return await msg.answer("Uso: /get_profile SYMBOL")
+                _, sym = parts
+                cur = None
+                getter = getattr(self, 'get_symbol_dependency_profile', None)
+                if callable(getter):
+                    with contextlib.suppress(Exception):
+                        cur = getter(sym.upper())
+                if not cur:
+                    await msg.answer(f"{sym.upper()}: perfil no establecido (usando default)")
+                else:
+                    await msg.answer(f"{sym.upper()}: perfil actual = {cur}")
+            except Exception:
+                await msg.answer("Error procesando el comando. Uso: /get_profile SYMBOL")
 
         @self.dp.callback_query(F.data.startswith("MARKET:"))
         async def handle_market_select(call: CallbackQuery):
