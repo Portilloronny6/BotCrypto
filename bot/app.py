@@ -25,7 +25,7 @@ from bot.positions.manager import PositionManager
 from bot.rest.bybit_rest import fetch_ohlcv, fetch_last_price, fetch_instrument_info
 from bot.rest.bybit_trader import BybitTrader
 from bot.strategy.realtime import StrategyRT
-from bot.utils.helpers import fmt_ws_status
+from bot.utils.helpers import fmt_ws_status, dependencies
 from bot.utils.logging import setup_logging
 from bot.ws.kline_worker import KlineWorker
 from bot.ws.ticker_worker import TickerWorker
@@ -927,7 +927,7 @@ class App:
         return {"accountType": "N/A", "total": 0.0, "available": 0.0}
 
     async def _set_leverage_bulk(self, symbols: List[str], leverage: int, max_concurrency: int = 6,
-                                  batch_size: int = 5, batch_sleep: float = 0.2) -> Dict[str, dict]:
+                                 batch_size: int = 5, batch_sleep: float = 0.2) -> Dict[str, dict]:
         """Aplica apalancamiento en paralelo (best-effort) con límite de concurrencia y en lotes.
         Devuelve un dict por símbolo con el resultado devuelto por pybit o el error capturado.
         """
@@ -1028,7 +1028,8 @@ class App:
                     except Exception:
                         pass
 
-                    results = await self._set_leverage_bulk(symbols, lev, max_concurrency=6, batch_size=5, batch_sleep=0.2)
+                    results = await self._set_leverage_bulk(symbols, lev, max_concurrency=6, batch_size=5,
+                                                            batch_sleep=0.2)
 
                     # Resumen ok/fail y registro de errores para reintento manual
                     ok = sum(1 for r in results.values() if isinstance(r, dict) and not r.get('error'))
@@ -1044,8 +1045,8 @@ class App:
                     # Editar mensaje en Telegram con el resumen o enviar uno nuevo si no se puede editar
                     if target_chat_ids:
                         summary = (
-                            f"✅ Apalancamiento {lev}x aplicado: ok={ok} • fail={fail}" +
-                            ("\n❗ Fallaron: " + ", ".join(failed_syms) if failed_syms else "")
+                                f"✅ Apalancamiento {lev}x aplicado: ok={ok} • fail={fail}" +
+                                ("\n❗ Fallaron: " + ", ".join(failed_syms) if failed_syms else "")
                         )
                         for cid in target_chat_ids:
                             edited = False
@@ -1056,7 +1057,8 @@ class App:
                                         mid = self.notifier._last_msg_by_chat_thread.get(cid, {}).get(progress_thread)
                                     if isinstance(mid, int):
                                         with contextlib.suppress(Exception):
-                                            await self.notifier.bot.edit_message_text(summary, cid, mid, parse_mode="HTML")
+                                            await self.notifier.bot.edit_message_text(summary, cid, mid,
+                                                                                      parse_mode="HTML")
                                             edited = True
                             except Exception:
                                 edited = False
@@ -2645,14 +2647,7 @@ class App:
                                 cond_cur = getattr(strat, 'last_condition', {}) or {}
                                 reasons = list(cond_cur.get('waiting_reasons') or [])
                                 if not allowed_tf:
-                                    deps = {
-                                        '5m': ['15m', '1h'],
-                                        '15m': ['1h', '4h', '1d'],
-                                        '1h': ['4h', '1d'],
-                                        '4h': ['1d'],
-                                        '1d': ['1w'],
-                                    }
-                                    need = deps.get(str(tf), [])
+                                    need = dependencies.get(str(tf), [])
                                     active = set()
                                     with contextlib.suppress(Exception):
                                         active = self._mtf_active_set(sym, stype)
@@ -2669,10 +2664,10 @@ class App:
                                     reasons.append(f"Prioridad MTF: operar en {allowed_tf}, no en {tf}")
                                 cond_cur['waiting_reasons'] = reasons
                                 strat.last_condition = cond_cur
-                                # Log: MTF blocked due to priority/deps with reasons
+                                # Log: MTF blocked due to priority/dependencies with reasons
                                 try:
                                     log.info(
-                                        "MTF gate blocked (priority/deps): sym=%s tf=%s stype=%s allowed_tf=%s active_set=%s reasons=%s",
+                                        "MTF gate blocked (priority/dependencies): sym=%s tf=%s stype=%s allowed_tf=%s active_set=%s reasons=%s",
                                         sym, tf, stype, allowed_tf,
                                         sorted(list(active)) if isinstance(active, set) else active,
                                         " | ".join(reasons),
@@ -2692,14 +2687,7 @@ class App:
                                 strat.last_condition = cond_cur
                                 # Log: MTF gate blocked due to regime alignment, include per-dependency snapshot
                                 try:
-                                    deps = {
-                                        '5m': ['15m', '1h'],
-                                        '15m': ['1h', '4h', '1d'],
-                                        '1h': ['4h', '1d'],
-                                        '4h': ['1d'],
-                                        '1d': ['1w'],
-                                    }
-                                    need = deps.get(str(tf), [])
+                                    need = dependencies.get(str(tf), [])
                                     dep_lines = []
                                     for htf in need:
                                         hstrat = self.strategies.get((sym, htf))
@@ -2720,7 +2708,7 @@ class App:
                                         )
                                         dep_lines.append(line)
                                     log.info(
-                                        "MTF gate blocked (regime): sym=%s tf=%s stype=%s reasons=%s | deps=[%s]",
+                                        "MTF gate blocked (regime): sym=%s tf=%s stype=%s reasons=%s | dependencies=[%s]",
                                         sym, tf, stype, " | ".join(reasons), ", ".join(dep_lines)
                                     )
                                 except Exception:
@@ -2729,7 +2717,7 @@ class App:
                                 pass
                             sig = None
                         else:
-                            # Log: MTF gates passed (priority/deps and regime)
+                            # Log: MTF gates passed (priority/dependencies and regime)
                             try:
                                 log.debug("MTF gates passed: sym=%s tf=%s stype=%s allowed_tf=%s", sym, tf, stype,
                                           allowed_tf)
@@ -2866,14 +2854,7 @@ class App:
 
     def _mtf_gate_ok(self, sym: str, tf: str, sig_dir: str) -> bool:
         # Reglas de dependencias
-        deps = {
-            '5m': ['15m', '1h'],
-            '15m': ['1h', '4h', '1d'],
-            '1h': ['4h', '1d'],
-            '4h': ['1d'],
-            '1d': ['1w'],
-        }
-        need = deps.get(str(tf), [])
+        need = dependencies.get(str(tf), [])
         if not need:
             return True
         # Todas las dependencias deben tener estrategia activa y estar alineadas con la dirección de la señal
@@ -2903,14 +2884,7 @@ class App:
         Returns: (ok: bool, reasons: List[str])
         """
         reasons = []
-        deps = {
-            '5m': ['15m', '1h'],
-            '15m': ['1h', '4h', '1d'],
-            '1h': ['4h', '1d'],
-            '4h': ['1d'],
-            '1d': ['1w'],
-        }
-        need = deps.get(str(tf), [])
+        need = dependencies.get(str(tf), [])
         if not need:
             return True, reasons
         for htf in need:
@@ -2955,18 +2929,11 @@ class App:
 
     def _mtf_pick_entry_tf(self, active_set: set[str]) -> str | None:
         """Elige la TF más pequeña que esté activa y cumpla sus dependencias."""
-        deps = {
-            '5m': ['15m', '1h'],
-            '15m': ['1h', '4h', '1d'],
-            '1h': ['4h', '1d'],
-            '4h': ['1d'],
-            '1d': ['1w'],
-        }
         priority = ['5m', '15m', '1h', '4h', '1d', '1w']
         for tf in priority:
             if tf not in active_set:
                 continue
-            need = deps.get(tf, [])
+            need = dependencies.get(tf, [])
             if all(dep in active_set for dep in need):
                 return tf
         return None

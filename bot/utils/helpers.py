@@ -13,7 +13,6 @@ def _fmt_num(x):
         return str(x)
 
 
-
 def adx_trend_char(adx_pos_slope: bool, adx_neg_slope: bool) -> str:
     """Mapea las pendientes del ADX a un carácter de tendencia.
 
@@ -141,3 +140,12 @@ def fmt_ws_status(d: Dict[str, Any]) -> str:
     except Exception:
         pass
     return ' '.join(parts) if parts else '{}'
+
+
+dependencies = {
+    '5m': ['15m', '1h'],
+    '15m': ['1h', '4h'],
+    '1h': ['4h', '1d'],
+    '4h': ['1d'],
+    '1d': ['1w'],
+}

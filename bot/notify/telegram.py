@@ -29,7 +29,7 @@ from bot.utils.generate_trade_cards import generate_trade_card_with_icons
 from bot.utils.generate_candle_chart import generate_candle_chart
 from bot.rest.bybit_rest import fetch_ohlcv
 from bot.config import symbol_to_display, INTERVAL_MAP
-from bot.utils.helpers import _fmt_num, ts_to_str, fmt_duration, adx_trend_arrow
+from bot.utils.helpers import _fmt_num, ts_to_str, fmt_duration, adx_trend_arrow, dependencies
 
 
 @dataclass
@@ -659,20 +659,13 @@ class TelegramNotifier:
                     active_tfs = set()
 
             # Dependencias por TF (para habilitar MTF automáticamente)
-            deps_map: Dict[str, List[str]] = {
-                '5m': ['15m', '1h'],
-                '15m': ['1h', '4h', '1d'],
-                '1h': ['4h', '1d'],
-                '4h': ['1d'],
-                '1d': ['1w'],  # actualizado: 1d depende de 1w
-            }
 
             # Lista de TFs a activar (incluye la seleccionada)
             to_activate: List[str] = [tf_internal]
             disclaimer_lines: List[str] = []
 
             # Agregar dependencias si no están activas globalmente ni ya suscritas por el usuario
-            for dep in deps_map.get(tf_internal, []):
+            for dep in dependencies.get(tf_internal, []):
                 if allowed_tfs and dep not in allowed_tfs:
                     continue
                 if dep in active_tfs:
