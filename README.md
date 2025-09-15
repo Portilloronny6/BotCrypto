@@ -1,4 +1,4 @@
-# BotCrypto
+# Bot Criptomonedas
 
 Bot de trading con streaming en tiempo real para Bybit (spot y futuros), notificaciones por Telegram y visualización de
 señales/condiciones de mercado.
