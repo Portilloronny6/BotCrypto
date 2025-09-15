@@ -161,9 +161,14 @@ PROFILE_SWING = {
     '1d': ['1w'],
 }
 
+PROFILE_TEST = {
+    '1m': []
+}
+
 # Catálogo de perfiles
 DEPENDENCY_PROFILES = {
     'light': PROFILE_LIGHT,
     'intraday': PROFILE_INTRADAY,
     'swing': PROFILE_SWING,
+    'test': PROFILE_TEST,
 }

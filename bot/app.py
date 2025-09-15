@@ -3034,7 +3034,7 @@ class App:
         - Además, exige que sus dependencias estén activas en active_set.
         """
         try:
-            priority = ['5m', '15m', '1h', '4h', '12h', '1d', '1w']
+            priority = ['1m', '5m', '15m', '1h', '4h', '12h', '1d', '1w']
             # 1) Raíz elegida por usuario
             root = self.get_entry_root(sym)
             # 2) Raíces del perfil

@@ -152,15 +152,15 @@ class Config:
 
     # Trailing / Chandelier
     trailing_type: str = os.getenv("TRAILING_TYPE", "percent").lower()
-    trail_pct: float = float(os.getenv("TRAIL_PCT", 0.015))  # 1.5% por defecto
+    trail_pct: float = float(os.getenv("TRAIL_PCT", 0.010))  # 1.5% por defecto
     chandelier_k: float = float(os.getenv("CHAND_K", 3.0))
     chandelier_period: int = int(os.getenv("CHAND_PERIOD", 14))
 
     # TP parciales
-    tp1_pct: float = float(os.getenv("TP1_PCT", 0.02))
-    tp2_pct: float = float(os.getenv("TP2_PCT", 0.05))
+    tp1_pct: float = float(os.getenv("TP1_PCT", 0.01))
+    tp2_pct: float = float(os.getenv("TP2_PCT", 0.02))
     tp1_frac: float = float(os.getenv("TP1_FRAC", 0.5))
-    tp2_frac: float = float(os.getenv("TP2_FRAC", 0.25))
+    tp2_frac: float = float(os.getenv("TP2_FRAC", 0.40))
 
     # Entorno
     app_env: str = os.getenv("BOT_ENV", os.getenv("APP_ENV", os.getenv("ENV", "dev")))

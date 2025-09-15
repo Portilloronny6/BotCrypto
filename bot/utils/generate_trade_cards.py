@@ -233,5 +233,26 @@ def generate_trade_card_with_icons(
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     draw.text((W - 280, H - 70), ts, font=try_font(28), fill=(160, 170, 180))
 
+    # Watermark: similar to the chart, large, centered, rotated and subtle
+    try:
+        wm_text = "Portillos"
+        wm_font = try_font(200)
+        # Measure text bbox using a temporary draw context
+        tmp_img = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+        tmp_draw = ImageDraw.Draw(tmp_img)
+        left, top, right, bottom = tmp_draw.textbbox((0, 0), wm_text, font=wm_font)
+        tw, th = right - left, bottom - top
+        text_layer = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        text_draw = ImageDraw.Draw(text_layer)
+        # Very low alpha like matplotlib example (alpha ~0.08)
+        text_draw.text((-left, -top), wm_text, font=wm_font, fill=(255, 255, 255, 20))
+        rotated = text_layer.rotate(30, expand=True)
+        rx, ry = rotated.size
+        px = (W - rx) // 2
+        py = (H - ry) // 2
+        bg.paste(rotated, (px, py), rotated)
+    except Exception:
+        pass
+
     bg.save(outfile, quality=95)
     return outfile
