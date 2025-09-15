@@ -86,6 +86,8 @@ class App:
         self.dep_profiles = dict(DEPENDENCY_PROFILES)
         self.default_dep_profile_name: str = 'light'
         self.profile_by_symbol: Dict[str, str] = {}
+        # Raíz de entrada elegida por símbolo (TF de ejecución permitida)
+        self.entry_root_by_symbol: Dict[str, str] = {}
         # Últimos precios en vivo por símbolo (desde TickerWorker)
         self.last_prices: Dict[str, float] = {}
         # Trader de Bybit si ejecución está habilitada
@@ -152,7 +154,10 @@ class App:
                 self.notifier.get_symbol_dependency_profile = self.get_symbol_dependency_profile
                 self.notifier.get_dependency_profile_names = lambda: list(self.dep_profiles.keys())
                 import asyncio as _asyncio
-                self.notifier.on_set_symbol_dependency_profile = lambda sym, name: _asyncio.to_thread(self.set_symbol_dependency_profile, sym, name)
+                self.notifier.on_set_symbol_dependency_profile = lambda sym, name: _asyncio.to_thread(
+                    self.set_symbol_dependency_profile, sym, name)
+                # Nuevo: fijar raíz de entrada por símbolo
+                self.notifier.on_set_entry_root = lambda sym, tf: _asyncio.to_thread(self.set_entry_root, sym, tf)
             except Exception:
                 pass
             self._use_on_demand = True
@@ -2910,6 +2915,29 @@ class App:
         except Exception:
             return {}
 
+    # ========= Raíz de entrada por símbolo =========
+    def set_entry_root(self, sym: str, tf: str) -> bool:
+        """Define la TF de entrada (raíz) para un símbolo. Devuelve True si se guardó."""
+        try:
+            s = (sym or "").upper()
+            t = str(tf)
+            if not s or not t:
+                return False
+            self.entry_root_by_symbol[s] = t
+            try:
+                log.info("Entrada configurada: %s → %s", s, t)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def get_entry_root(self, sym: str) -> str | None:
+        try:
+            return self.entry_root_by_symbol.get((sym or "").upper())
+        except Exception:
+            return None
+
     def _mtf_gate_ok(self, sym: str, tf: str, sig_dir: str) -> bool:
         # Reglas de dependencias
         need = self._deps(sym, str(tf))
@@ -2920,6 +2948,11 @@ class App:
             strat = self.strategies.get((sym, htf))
             if not strat:
                 return False
+            # Señal de dependencia (condición explícita)
+            dep_flag = bool(
+                getattr(strat, 'last_cond_long' if str(sig_dir).upper() == 'BUY' else 'last_cond_short', False))
+            if not dep_flag:
+                return False
             cond = getattr(strat, 'last_condition', None)
             # Si no hay condición aún (warmup), bloquear
             if not cond:
@@ -2929,10 +2962,10 @@ class App:
             conf = float(
                 (cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
             thr = 0.3  # umbral de confianza mínima (ajustable)
-            if sig_dir == 'BUY':
+            if str(sig_dir).upper() == 'BUY':
                 if dir_reg != 'UP' or conf < thr:
                     return False
-            elif sig_dir == 'SELL':
+            elif str(sig_dir).upper() == 'SELL':
                 if dir_reg != 'DOWN' or conf < thr:
                     return False
         return True
@@ -2950,6 +2983,14 @@ class App:
             if not strat:
                 reasons.append(f"Activar TF superior {htf}")
                 continue
+            # Señal explícita en dependencia
+            try:
+                dep_flag = bool(
+                    getattr(strat, 'last_cond_long' if str(sig_dir).upper() == 'BUY' else 'last_cond_short', False))
+            except Exception:
+                dep_flag = False
+            if not dep_flag:
+                reasons.append(f"{htf}: condición {'long' if str(sig_dir).upper() == 'BUY' else 'short'} no activa")
             cond = getattr(strat, 'last_condition', None)
             if not cond:
                 reasons.append(f"Esperando datos en {htf} (warmup)")
@@ -2958,11 +2999,11 @@ class App:
             conf = float(
                 (cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
             thr = 0.3
-            if sig_dir == 'BUY':
+            if str(sig_dir).upper() == 'BUY':
                 if dir_reg != 'UP' or conf < thr:
                     reasons.append(
                         f"Alineación con {htf}: se requiere UP (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
-            elif sig_dir == 'SELL':
+            elif str(sig_dir).upper() == 'SELL':
                 if dir_reg != 'DOWN' or conf < thr:
                     reasons.append(
                         f"Alineación con {htf}: se requiere DOWN (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
@@ -2986,15 +3027,35 @@ class App:
         return active
 
     def _mtf_pick_entry_tf(self, sym: str, active_set: set[str]) -> str | None:
-        """Elige la TF más pequeña que esté activa y cumpla sus dependencias."""
-        priority = ['5m', '15m', '1h', '4h', '1d', '1w']
-        for tf in priority:
-            if tf not in active_set:
-                continue
-            need = self._deps(sym, tf)
-            if all(dep in active_set for dep in need):
-                return tf
-        return None
+        """Elige la TF de ENTRADA más pequeña permitida por la configuración actual.
+
+        - Si el usuario eligió explícitamente una raíz de entrada para el símbolo, sólo esa TF es candidata.
+        - En caso contrario, sólo se consideran como candidatas las claves del perfil (raíces del perfil).
+        - Además, exige que sus dependencias estén activas en active_set.
+        """
+        try:
+            priority = ['5m', '15m', '1h', '4h', '12h', '1d', '1w']
+            # 1) Raíz elegida por usuario
+            root = self.get_entry_root(sym)
+            # 2) Raíces del perfil
+            deps_map = self.get_dependencies_for_symbol(sym) or {}
+            profile_roots = set(deps_map.keys())
+            # 3) Candidatos permitidos
+            if root:
+                allowed_entries = {root}
+            else:
+                allowed_entries = profile_roots
+            for tf in priority:
+                if allowed_entries and tf not in allowed_entries:
+                    continue
+                if tf not in active_set:
+                    continue
+                need = self._deps(sym, tf)
+                if all(dep in active_set for dep in need):
+                    return tf
+            return None
+        except Exception:
+            return None
 
     async def start_stream(self, sym: str, tf: str):
         """Arranca WS para (sym, tf) y asegura ticker/trade por símbolo bajo demanda."""
@@ -3075,7 +3136,6 @@ class App:
         try:
             for (sym, tf), strat in self.strategies.items():
                 try:
-                    live = None
                     try:
                         live = float(
                             self.last_prices.get(sym)) if self.last_prices and sym in self.last_prices else None

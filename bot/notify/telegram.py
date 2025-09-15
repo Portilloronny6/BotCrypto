@@ -314,7 +314,14 @@ class TelegramNotifier:
                 label = f"{x}x ✅" if int(current_lev or 10) == x else f"{x}x"
                 row.append(InlineKeyboardButton(text=label, callback_data=f"LEV:{x}"))
             return InlineKeyboardMarkup(
-                inline_keyboard=[row, [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+                inline_keyboard=[
+                    row,
+                    [
+                        InlineKeyboardButton(text="⬅️ Atrás", callback_data="back:mode"),
+                        InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+                    ],
+                ]
+            )
 
         def _build_config_pct_kb(current_pct: float, exec_enabled: bool, market: str,
                                  margin_mode: Optional[str]) -> InlineKeyboardMarkup:
@@ -633,7 +640,8 @@ class TelegramNotifier:
                 mark = "✅ " if cur_prof == p else ""
                 rows.append([InlineKeyboardButton(text=f"{mark}{p}", callback_data=f"SYMPROFILE:{p}")])
             if cur_prof:
-                rows.append([InlineKeyboardButton(text=f"➡️ Continuar con perfil actual: {cur_prof}", callback_data="SYMPROFILE_USE_CUR")])
+                rows.append([InlineKeyboardButton(text=f"➡️ Continuar con perfil actual: {cur_prof}",
+                                                  callback_data="SYMPROFILE_USE_CUR")])
             kb = InlineKeyboardMarkup(inline_keyboard=rows)
             await call.message.edit_text(
                 f"Símbolo: <b>{sym}</b>\nElige el perfil MTF para este símbolo:",
@@ -781,6 +789,11 @@ class TelegramNotifier:
                 allowed_tfs = set()
             if allowed_tfs and tf_root not in allowed_tfs:
                 return await call.answer("Timeframe no permitido en este entorno.", show_alert=True)
+            # Guardar raíz de entrada en el orquestador
+            setter = getattr(self, 'on_set_entry_root', None)
+            if callable(setter):
+                with contextlib.suppress(Exception):
+                    await setter(sym, tf_root)
             # Construir dependencias DIRECTAS sólo desde la raíz seleccionada (sin cierre transitivo)
             deps_map: Dict[str, List[str]] = {}
             getter_map = getattr(self, 'get_dependencies_for_symbol', None)
@@ -856,7 +869,7 @@ class TelegramNotifier:
             # Lista de TFs a activar (incluye la seleccionada)
             to_activate: List[str] = [tf_internal]
             disclaimer_lines: List[str] = []
-            
+
             # Agregar dependencias si no están activas globalmente ni ya suscritas por el usuario
             for dep in (deps_map.get(tf_internal, []) or []):
                 if allowed_tfs and dep not in allowed_tfs:
@@ -974,14 +987,16 @@ class TelegramNotifier:
                         with contextlib.suppress(Exception):
                             names = getter() or []
                     return await msg.answer(
-                        "Uso: /set_profile SYMBOL PROFILE\nPerfiles disponibles: " + (", ".join(names) if names else "light, intraday, swing"))
+                        "Uso: /set_profile SYMBOL PROFILE\nPerfiles disponibles: " + (
+                            ", ".join(names) if names else "light, intraday, swing"))
                 _, sym, prof = parts
                 ok = False
                 setter = getattr(self, 'on_set_symbol_dependency_profile', None)
                 if callable(setter):
                     with contextlib.suppress(Exception):
                         ok = await setter(sym.upper(), prof.strip())
-                await msg.answer("Perfil actualizado" if ok else "No se pudo cambiar el perfil (verifica símbolo/perfil)")
+                await msg.answer(
+                    "Perfil actualizado" if ok else "No se pudo cambiar el perfil (verifica símbolo/perfil)")
             except Exception:
                 await msg.answer("Error procesando el comando. Uso: /set_profile SYMBOL PROFILE")
 
@@ -2268,15 +2283,110 @@ class TelegramNotifier:
         async def handle_card_alias(msg: Message):
             await handle_tradecard(msg)
 
-        # Comando para generar gráficos de velas de tus planes activos (suscripciones)
+        # Comando para generar gráficos de velas
         @self.dp.message(Command("charts"))
         async def handle_charts(msg: Message):
             chat_id = msg.chat.id
-            # Obtener planes activos (suscripciones) del usuario
+
+            # Extraer argumentos (lo que va después del comando)
+            text = (msg.text or "").strip()
+            # Posibles formatos:
+            #   /charts BTCUSDT 4h [spot|linear]
+            #   /charts BTCUSDT:4h
+            #   /charts
+            args_str = text.split(maxsplit=1)
+            args_str = args_str[1] if len(args_str) > 1 else ""
+
+            # Helper para normalizar y validar timeframe
+            def _norm_tf(tf_raw: str | None) -> str | None:
+                if not tf_raw:
+                    return None
+                tf = str(tf_raw).strip().lower()
+                # permitir "1H", "4H", etc.
+                tf = tf.replace(" ", "")
+                # si viene como "1hour" u otras variantes, dejarlas pasar al mapa existente
+                # Validar contra llaves o valores de INTERVAL_MAP
+                try:
+                    keys = {str(k).lower() for k in (INTERVAL_MAP or {}).keys()}
+                    vals = {str(v).lower() for v in (INTERVAL_MAP or {}).values()}
+                except Exception:
+                    keys, vals = set(), set()
+                if tf in keys or tf in vals:
+                    return tf
+                # Aceptar unidades comunes
+                allowed = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "3d", "1w", "1mo",
+                           "1month"}
+                if tf in allowed:
+                    return tf
+                return None
+
+            if args_str:
+                # Modo: un solo chart a demanda
+                sym = None
+                tf = None
+                cat = None
+
+                # Soportar "BTCUSDT 4h [spot|linear]" o "BTCUSDT:4h"
+                parts = []
+                if ":" in args_str and len(args_str.split()) == 1:
+                    # "BTCUSDT:4h"
+                    p1, p2 = args_str.split(":", 1)
+                    parts = [p1.strip(), p2.strip()]
+                else:
+                    parts = [p for p in args_str.split() if p.strip()]
+
+                if len(parts) >= 1:
+                    sym = parts[0].upper()
+                if len(parts) >= 2:
+                    tf = _norm_tf(parts[1])
+                    if tf is None:
+                        await msg.answer("Timeframe no reconocido. Ej: 15m, 1h, 4h, 1d")
+                        return
+                if len(parts) >= 3:
+                    m = str(parts[2]).lower()
+                    if m in ("spot", "linear"):
+                        cat = m
+
+                # Si falta símbolo, mostrar ayuda breve
+                if not sym:
+                    await msg.answer("Uso: /charts SYMBOL TF [spot|linear]\nEj: /charts BTCUSDT 4h")
+                    return
+
+                # Obtener categoría (market) actual si no fue pasada
+                if not cat:
+                    cat = "spot"
+                    if self.get_current_settings:
+                        try:
+                            s = await self.get_current_settings()
+                            cat = str((s or {}).get("market", "spot")).lower() or "spot"
+                        except Exception:
+                            cat = "spot"
+
+                # Asegurar timeframe por defecto si no fue pasado
+                tf = tf or "4h"  # puedes elegir otro default ("1h", etc.)
+
+                ev = {
+                    "symbol": sym,
+                    "side": "spot" if cat != "linear" else None,
+                    "meta": {
+                        "interval": tf,
+                        "category": cat,
+                        "_chart_on_demand": True,  # para mostrar min/max en la leyenda
+                    },
+                }
+                caption = f"{sym} {tf} — {'FUTUROS' if cat == 'linear' else 'SPOT'}"
+                try:
+                    await self.create_and_send_candle_chart(chat_id, ev, None, caption=caption)
+                except Exception as e:
+                    with contextlib.suppress(Exception):
+                        await msg.answer(f"No se pudo generar el gráfico: {e}")
+                return
+
+            # Sin argumentos: comportamiento actual (graficar subs del usuario)
             subs = self.subscriptions.get(chat_id, set())
             if not subs:
                 return await msg.answer("No tienes planes activas. Usa 🎯 Operar para agregarlas.")
-            # Determinar mercado actual para etiquetado SPOT/FUTUROS
+
             cat = 'spot'
             if self.get_current_settings:
                 try:
@@ -2302,7 +2412,6 @@ class TelegramNotifier:
                     caption = f"{sym} {tf} — {'FUTUROS' if cat == 'linear' else 'SPOT'}"
                     await self.create_and_send_candle_chart(chat_id, ev, None, caption=caption)
                 except Exception:
-                    # Continúa con los demás aunque uno falle
                     with contextlib.suppress(Exception):
                         await msg.answer(f"No se pudo generar el gráfico para {sym} {tf}.")
 
@@ -2688,6 +2797,30 @@ class TelegramNotifier:
             try:
                 if call.message:
                     await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb(chat_id))
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data == "back:mode")
+        async def handle_back_mode(call: CallbackQuery):
+            chat_id = call.message.chat.id if call.message else call.from_user.id
+            # Modo actual del usuario (BOTH/BUY/SELL)
+            try:
+                cur_mode = str(self.user_modes.get(chat_id, "BUY")).upper()
+            except Exception:
+                cur_mode = "BUY"
+            # Mercado actual (spot/linear)
+            mkt = "spot"
+            if self.get_current_settings:
+                with contextlib.suppress(Exception):
+                    s = await self.get_current_settings()
+                    mkt = str((s or {}).get("market", "spot"))
+            try:
+                if call.message:
+                    await call.message.edit_text(
+                        f"Selecciona el modo de operación (actual: {cur_mode}).",
+                        reply_markup=_build_mode_kb(cur_mode, mkt),
+                    )
             except Exception:
                 pass
             await call.answer()
