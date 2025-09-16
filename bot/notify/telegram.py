@@ -130,69 +130,490 @@ class TelegramNotifier:
     _FNG_CRYPTO_THREAD: str = "FNG:CRYPTO"
     _FNG_ANALYSIS_THREAD: str = "FNG:ANALYSIS"
 
+    # ------------------------------------------------------------------
+    # Helpers de uso general
+    # ------------------------------------------------------------------
+    def _label_from_message(self, msg: Message) -> str:
+        """Componer etiqueta legible para logs a partir de un mensaje."""
+        try:
+            user = getattr(msg, 'from_user', None)
+            if user:
+                username = getattr(user, 'username', None)
+                if username:
+                    return f"@{username}"
+                first = getattr(user, 'first_name', '') or ''
+                last = getattr(user, 'last_name', '') or ''
+                name = f"{first} {last}".strip()
+                if name:
+                    return name
+            chat = getattr(msg, 'chat', None)
+            if chat:
+                title = getattr(chat, 'title', None)
+                if title:
+                    return str(title)
+        except Exception:
+            pass
+        with contextlib.suppress(Exception):
+            return str(msg.chat.id)
+        return "unknown"
+
+    async def _subscriptions_logger_loop(self):
+        """Emite periódicamente resumen de altas/bajas."""
+        while True:
+            try:
+                await asyncio.sleep(self.log_interval_seconds)
+                subs = list(self._recent_subscribed)
+                unsubs = list(self._recent_unsubscribed)
+                if not subs and not unsubs:
+                    continue
+                self._recent_subscribed.clear()
+                self._recent_unsubscribed.clear()
+                mins = int(self.log_interval_seconds // 60) if self.log_interval_seconds >= 60 else self.log_interval_seconds
+                header = f"[Telegram] Altas/bajas en últimos {mins} {'min' if mins != 1 else 'min'}:"
+                lines = [header]
+                if subs:
+                    lines.append("Altas:")
+                    for cid, label in subs:
+                        lines.append(f"  + {label} (id={cid})")
+                else:
+                    lines.append("Altas: Ninguna")
+                if unsubs:
+                    lines.append("Bajas:")
+                    for cid, label in unsubs:
+                        lines.append(f"  - {label} (id={cid})")
+                else:
+                    lines.append("Bajas: Ninguna")
+                lines.append(f"Activos ahora: {len(self.chat_ids)}")
+                logging.info("\n".join(lines))
+            except Exception:
+                logging.exception("Error registrando resumen de suscripciones")
+
+    async def _fetch_current_settings(self) -> Dict[str, Any]:
+        """Obtiene snapshot de ajustes actuales con valores por defecto."""
+        base: Dict[str, Any] = {
+            "order_pct": 0.01,
+            "market": "spot",
+            "futures_leverage": 10,
+            "execute_orders": False,
+            "futures_margin_mode": "isolated",
+            "trailing_type": "percent",
+            "trail_pct": 0.015,
+            "chandelier_k": 3.0,
+            "chandelier_period": 14,
+            "tp1_pct": 0.02,
+            "tp2_pct": 0.05,
+            "tp1_frac": 0.5,
+            "tp2_frac": 0.25,
+        }
+        if self.get_current_settings:
+            with contextlib.suppress(Exception):
+                data = await self.get_current_settings()
+                if isinstance(data, dict):
+                    base.update(data)
+        return base
+
+    async def _fetch_wallet_overview(self) -> Dict[str, float]:
+        """Snapshot de billetera con fallback seguro."""
+        base: Dict[str, float] = {"total": 0.0, "available": 0.0}
+        if self.get_wallet_overview:
+            with contextlib.suppress(Exception):
+                data = await self.get_wallet_overview()
+                if isinstance(data, dict):
+                    base.update({
+                        "total": float(data.get("total", base["total"])),
+                        "available": float(data.get("available", base["available"])),
+                    })
+        return base
+
+    def _build_symbols_kb(self, chat_id: Optional[int] = None) -> InlineKeyboardMarkup:
+        rows: List[List[InlineKeyboardButton]] = []
+        row: List[InlineKeyboardButton] = []
+
+        def _sym_has_active_tf(sym: str) -> bool:
+            getter = getattr(self, "get_kline_status_for_symbol", None)
+            try:
+                if callable(getter):
+                    st = getter(sym) or {}
+                    if isinstance(st, dict) and len(st) > 0:
+                        return True
+            except Exception:
+                pass
+            if chat_id is not None:
+                try:
+                    subs = self.subscriptions.get(int(chat_id), set())
+                    su = str(sym).upper()
+                    for s, _tf in subs:
+                        if str(s).upper() == su:
+                            return True
+                except Exception:
+                    pass
+            return False
+
+        for i, sym in enumerate(self.allowed_symbols, start=1):
+            label = str(sym)
+            with contextlib.suppress(Exception):
+                if _sym_has_active_tf(sym):
+                    label = f"{label} ✅"
+            row.append(InlineKeyboardButton(text=label, callback_data=f"sym:{sym}"))
+            if i % 2 == 0:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _build_tf_kb(self, sym: Optional[str] = None) -> InlineKeyboardMarkup:
+        active_tfs: Set[str] = set()
+        if sym:
+            getter = getattr(self, "get_kline_status_for_symbol", None)
+            if callable(getter):
+                with contextlib.suppress(Exception):
+                    st = getter(sym) or {}
+                    active_tfs = set(st.keys())
+        rows: List[List[InlineKeyboardButton]] = []
+        row: List[InlineKeyboardButton] = []
+        for i, (label, tf_internal) in enumerate(self.tf_choices, start=1):
+            lab = str(label)
+            if tf_internal in active_tfs:
+                lab = f"{lab} ✅"
+            row.append(InlineKeyboardButton(text=lab, callback_data=f"tf:{tf_internal}"))
+            if i % 3 == 0:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([
+            InlineKeyboardButton(text="⬅️ Atrás", callback_data="back:symbols"),
+            InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+        ])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _build_mode_kb(self, current_mode: str, current_market: str) -> InlineKeyboardMarkup:
+        cur = (current_mode or "BUY").upper()
+        mkt_in = (current_market or "SPOT").upper()
+        mkt = "FUTUROS" if mkt_in in ("LINEAR", "FUTUROS") else "SPOT"
+        options = ["BOTH", "BUY", "SELL"]
+        row1: List[InlineKeyboardButton] = []
+        for opt in options:
+            label = f"{opt} ✅" if opt == cur else opt
+            row1.append(InlineKeyboardButton(text=label, callback_data=f"MODE:{opt}"))
+        mkts = ["SPOT", "FUTUROS"]
+        row2: List[InlineKeyboardButton] = []
+        for opt in mkts:
+            label = f"{opt} ✅" if opt == mkt else opt
+            row2.append(
+                InlineKeyboardButton(text=label, callback_data=f"MARKET:{'linear' if opt == 'FUTUROS' else 'spot'}")
+            )
+        return InlineKeyboardMarkup(inline_keyboard=[row1, row2, [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+
+    def _build_leverage_kb(self, current_lev: int) -> InlineKeyboardMarkup:
+        options = [5, 10, 20]
+        row: List[InlineKeyboardButton] = []
+        for x in options:
+            label = f"{x}x ✅" if int(current_lev or 10) == x else f"{x}x"
+            row.append(InlineKeyboardButton(text=label, callback_data=f"LEV:{x}"))
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                row,
+                [
+                    InlineKeyboardButton(text="⬅️ Atrás", callback_data="back:mode"),
+                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+                ],
+            ]
+        )
+
+    def _build_config_pct_kb(self, current_pct: float, exec_enabled: bool, market: str,
+                              margin_mode: Optional[str]) -> InlineKeyboardMarkup:
+        choices = [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.50, 1.00]
+        rows: List[List[InlineKeyboardButton]] = []
+        row: List[InlineKeyboardButton] = []
+        for i, p in enumerate(choices, start=1):
+            label = f"{int(p * 100)}%"
+            if p > 0.10:
+                label += " ⚠️"
+            if abs((current_pct or 0) - p) < 1e-6:
+                label += " ✅"
+            row.append(InlineKeyboardButton(text=label, callback_data=f"PCT:{p}"))
+            if i % 3 == 0:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        exec_label = "🟢 Ejecutar en Bybit: ON" if exec_enabled else "⚪️ Ejecutar en Bybit: OFF"
+        rows.append([InlineKeyboardButton(text=exec_label, callback_data="EXEC:TOGGLE")])
+        if str(market) == "linear":
+            mode = str(margin_mode or "isolated").upper()
+            next_label = "AISLADO" if mode != "ISOLATED" else "CROSS"
+            margin_text = f"🔀 {mode} (cambiar a {next_label})"
+            rows.append([InlineKeyboardButton(text=margin_text, callback_data="MARGIN:TOGGLE")])
+        rows.append([InlineKeyboardButton(text="🔧 Trailing/TPs", callback_data="CFG:TRAIL")])
+        rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _fmt_margin_label(self, mode: Optional[str]) -> str:
+        try:
+            m = str(mode or "").upper()
+            if "PORTFOLIO" in m:
+                return "PORTFOLIO"
+            if "REGULAR" in m:
+                return "REGULAR"
+            if "ISOLATED" in m:
+                return "ISOLATED"
+            if "CROSS" in m:
+                return "CROSS"
+            return m or "UNKNOWN"
+        except Exception:
+            return "UNKNOWN"
+
+    def _render_subs_view(self, chat_id: int, market: Optional[str] = None) -> Tuple[str, InlineKeyboardMarkup]:
+        subs = self.subscriptions.get(chat_id, set())
+        if not subs:
+            text = "No tienes planes activas. Usa 🎯 operar para agregarlas."
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+            return text, kb
+        items = sorted(list(subs), key=lambda x: (x[0], x[1]))
+        if market:
+            mkt_h = "FUTUROS" if str(market) == "linear" else "SPOT"
+            lines = [f"🧾 <b>Planes</b> — Mercado actual: <b>{mkt_h}</b>"]
+        else:
+            lines = ["🧾 <b>Planes</b>:"]
+        btn_rows: List[List[InlineKeyboardButton]] = []
+        row: List[InlineKeyboardButton] = []
+        for i, (sym, tf) in enumerate(items, start=1):
+            lines.append(f"• <b>{sym}</b> — TF=<b>{tf}</b>")
+            row.append(InlineKeyboardButton(text=f"❌ {sym} {tf}", callback_data=f"unsub:{sym}:{tf}"))
+            if i % 2 == 0:
+                btn_rows.append(row)
+                row = []
+        if row:
+            btn_rows.append(row)
+        btn_rows.append([InlineKeyboardButton(text="❎ Cancelar todas", callback_data="unsuball")])
+        btn_rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=btn_rows)
+
+    def _render_history_page(self, chat_id: int, page: int, per_page: int = 5) -> Tuple[str, InlineKeyboardMarkup]:
+        items = list(self.trade_history.get(chat_id, []) or [])
+        total = len(items)
+        if total == 0:
+            text = "🕘 <b>Historial</b>\n\nNo hay operaciones cerradas aún."
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+            return text, kb
+        items = list(reversed(items))
+        total_pages = (total + per_page - 1) // per_page
+        page = max(1, min(int(page or 1), total_pages))
+        start = (page - 1) * per_page
+        end = start + per_page
+        chunk = items[start:end]
+
+        lines: List[str] = [f"🕘 <b>Historial</b> — página {page}/{total_pages} (total {total})", ""]
+        for ev in chunk:
+            sym = ev.get('symbol')
+            side = ev.get('side')
+            meta = ev.get('meta') or {}
+            tf = meta.get('interval')
+            entry = ev.get('entry')
+            exitp = ev.get('exit')
+            pnl = ev.get('pnl')
+            outcome = str(ev.get('outcome', '')).upper()
+            icon = {"POS": "🟢", "NEG": "🔴", "EVEN": "➖"}.get(outcome, "ℹ️")
+            ent_t = meta.get('entry_at')
+            ext_t = meta.get('exit_at')
+            ent_s = ts_to_str(ent_t)
+            ext_s = ts_to_str(ext_t)
+            dur_s = None
+            if ent_t and ext_t:
+                with contextlib.suppress(Exception):
+                    et = int(ent_t)
+                    xt = int(ext_t)
+                    if et > 10_000_000_000:
+                        et //= 1000
+                    if xt > 10_000_000_000:
+                        xt //= 1000
+                    dur_s = fmt_duration(max(0, xt - et))
+            pnl_pct = None
+            with contextlib.suppress(Exception):
+                e = float(entry)
+                x = float(exitp)
+                if e > 0 and x > 0:
+                    if str(side).lower() in ("short", "sell"):
+                        pnl_pct = (e - x) / e * 100.0
+                    else:
+                        pnl_pct = (x - e) / e * 100.0
+            tf_s = f" · TF={tf}" if tf else ""
+            lines.append(f"{icon} <b>{sym}</b> ({side}){tf_s}")
+            if ent_s or ext_s or dur_s:
+                parts = []
+                if ent_s:
+                    parts.append(f"Abrió: {ent_s}")
+                if ext_s:
+                    parts.append(f"Cerró: {ext_s}")
+                if dur_s:
+                    parts.append(f"Duración: {dur_s}")
+                lines.append("\n".join(parts))
+            lines.append(f"Entrada: {entry}  →  Salida: <b>{exitp}</b>")
+            try:
+                tp1_pct = float((meta or {}).get('tp1_pct') or (meta or {}).get('TP1_PCT') or 0.02)
+                tp2_pct = float((meta or {}).get('tp2_pct') or (meta or {}).get('TP2_PCT') or 0.05)
+                trailing_type = str((meta or {}).get('trailing_type') or 'percent').lower()
+                trail_pct = float((meta or {}).get('trail_pct') or 0.015)
+                chand_k = float((meta or {}).get('chandelier_k') or 3.0)
+                atr_entry = (meta or {}).get('atr') or (meta or {}).get('atr_entry')
+                try:
+                    atr_entry = float(atr_entry) if atr_entry is not None else None
+                except Exception:
+                    atr_entry = None
+                tp1_done = bool((meta or {}).get('tp1_done', False))
+                tp2_done = bool((meta or {}).get('tp2_done', False))
+                e = float(entry) if entry is not None else None
+                if e and e > 0:
+                    if str(side).lower() in ('short', 'sell'):
+                        tp1_price = e * (1.0 - tp1_pct)
+                        tp2_price = e * (1.0 - tp2_pct)
+                    else:
+                        tp1_price = e * (1.0 + tp1_pct)
+                        tp2_price = e * (1.0 + tp2_pct)
+                    lines.append(
+                        f"🎯 TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '➖'}\n🎯 TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '➖'}"
+                    )
+                trail_final = (meta or {}).get('trail_stop')
+                if trail_final is not None:
+                    with contextlib.suppress(Exception):
+                        lines.append(f"🏹 TSL final: <b>{_fmt_num(float(trail_final))}</b>")
+            except Exception:
+                pass
+            try:
+                reason_key = str((ev.get('reason') or '')).upper()
+                reason_h = {
+                    'TRAIL_STOP': 'Trailing stop',
+                    'OPPOSITE_CONDITION': 'Condición contraria',
+                    'CLOSE_CONDITION': 'Condición de cierre',
+                }.get(reason_key)
+                if reason_h:
+                    lines.append(f"📕 Motivo: <b>{reason_h}</b>")
+            except Exception:
+                pass
+            if pnl_pct is not None:
+                sign = "+" if float(pnl) > 0 else ("" if float(pnl) == 0 else "")
+                lines.append(f"PnL: <b>{pnl} USDT</b>  ({pnl_pct:.2f}%)\nResultado: <b>{outcome}</b>")
+            else:
+                lines.append(f"PnL: <b>{pnl} USDT</b>\nResultado: <b>{outcome}</b>")
+            lines.append("")
+
+        btns: List[List[InlineKeyboardButton]] = []
+        nav: List[InlineKeyboardButton] = []
+        if page > 1:
+            nav.append(InlineKeyboardButton(text="⬅️ Anterior", callback_data=f"hist:{page - 1}"))
+        if page < total_pages:
+            nav.append(InlineKeyboardButton(text="Siguiente ➡️", callback_data=f"hist:{page + 1}"))
+        if nav:
+            btns.append(nav)
+        btns.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
+        return "\n".join(lines).strip(), InlineKeyboardMarkup(inline_keyboard=btns)
+
+    def _build_mc_toggle_kb(self, cid: int) -> InlineKeyboardMarkup:
+        enabled = bool(self.user_market_updates_enabled.get(cid, False))
+        label = "🔕 Desactivar" if enabled else "🔔 Activar"
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=label, callback_data="MC:TOGGLE")],
+            [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")],
+        ])
+
+    async def _get_settings_overview(self) -> Tuple[str, InlineKeyboardMarkup, Dict[str, Any], Dict[str, float]]:
+        wallet = await self._fetch_wallet_overview()
+        settings = await self._fetch_current_settings()
+        pct = float(settings.get("order_pct", 0.01))
+        mkt = str(settings.get("market", "spot"))
+        lev = int(settings.get("futures_leverage", 10))
+        exec_on = bool(settings.get("execute_orders", False))
+        mmode = str(settings.get("futures_margin_mode", "isolated"))
+        pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
+        lines = [
+            "⚙️ Ajustes",
+            f"• Saldo total: <b>{wallet.get('total', 0.0):.4f} USDT</b>",
+            f"• Disponible: <b>{wallet.get('available', 0.0):.4f} USDT</b>",
+            f"• Por operación: <b>{pct_label}</b>",
+            f"• Monto por operación: <b>{float(wallet.get('total', 0.0)) * float(pct):.4f} USDT</b>",
+            f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
+            f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
+        ]
+        if mkt == "linear":
+            lines.append(f"• Apalancamiento: <b>{lev}x</b>")
+            lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
+        if pct > 0.10:
+            lines.append("")
+            lines.append(
+                "⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución."
+            )
+        text = "\n".join(lines)
+        kb = self._build_config_pct_kb(pct, exec_on, mkt, mmode)
+        return text, kb, settings, wallet
+
+    async def _get_trailing_settings_content(self) -> Tuple[str, InlineKeyboardMarkup, Dict[str, Any]]:
+        settings = await self._fetch_current_settings()
+        ttype = str(settings.get("trailing_type", "percent")).lower()
+        trail_pct = float(settings.get("trail_pct", 0.015))
+        chand_k = float(settings.get("chandelier_k", 3.0))
+        tp1_pct = float(settings.get("tp1_pct", 0.02))
+        tp2_pct = float(settings.get("tp2_pct", 0.05))
+        tp1_frac = float(settings.get("tp1_frac", 0.5))
+        tp2_frac = float(settings.get("tp2_frac", 0.25))
+        chand_p = int(settings.get("chandelier_period", 14))
+        txt = (
+            "⚙️ Ajustes de Trailing/TP actuales:\n"
+            f"• Tipo: <b>{ttype}</b>\n"
+            f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
+            f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
+            f"• Chandelier period: <b>{chand_p}</b>\n"
+            f"• TP1: al <b>{tp1_pct * 100:.2f}%</b> el <b>{tp1_frac * 100:.0f}%</b>\n"
+            f"• TP2: al <b>{tp2_pct * 100:.2f}%</b> el <b>{tp2_frac * 100:.0f}%</b>\n"
+            "\nElige el tipo de trailing o ajusta parámetros:"
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text=("✅ Percent" if ttype == "percent" else "Percent"),
+                                     callback_data="TRAILTYPE:percent"),
+                InlineKeyboardButton(text=("✅ Chandelier" if ttype == "chandelier" else "Chandelier"),
+                                     callback_data="TRAILTYPE:chandelier"),
+            ],
+            [
+                InlineKeyboardButton(text="TP1% -0.5", callback_data="TPADJ:tp1_pct:-0.005"),
+                InlineKeyboardButton(text="TP1% +0.5", callback_data="TPADJ:tp1_pct:0.005"),
+            ],
+            [
+                InlineKeyboardButton(text="TP2% -0.5", callback_data="TPADJ:tp2_pct:-0.005"),
+                InlineKeyboardButton(text="TP2% +0.5", callback_data="TPADJ:tp2_pct:0.005"),
+            ],
+            [
+                InlineKeyboardButton(text="TP1 frac -5%", callback_data="TPADJ:tp1_frac:-0.05"),
+                InlineKeyboardButton(text="TP1 frac +5%", callback_data="TPADJ:tp1_frac:0.05"),
+            ],
+            [
+                InlineKeyboardButton(text="TP2 frac -5%", callback_data="TPADJ:tp2_frac:-0.05"),
+                InlineKeyboardButton(text="TP2 frac +5%", callback_data="TPADJ:tp2_frac:0.05"),
+            ],
+            [
+                InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
+                InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
+            ],
+            [
+                InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
+                InlineKeyboardButton(text="Chand k +0.5", callback_data="TPADJ:chand_k:0.5"),
+            ],
+            [
+                InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
+                InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")
+            ],
+        ])
+        return txt, kb, settings
+
     async def start(self):
         """Inicializa bot/dispatcher, registra handlers y lanza el polling."""
         self.bot = Bot(self.token, default=DefaultBotProperties(parse_mode='HTML'))
         self.dp = Dispatcher()
-
-        # Helper para obtener una etiqueta legible del usuario/chat (para logs)
-        def _label_from_message(msg: Message) -> str:
-            try:
-                user = getattr(msg, 'from_user', None)
-                if user:
-                    username = getattr(user, 'username', None)
-                    if username:
-                        return f"@{username}"
-                    first = getattr(user, 'first_name', '') or ''
-                    last = getattr(user, 'last_name', '') or ''
-                    name = f"{first} {last}".strip()
-                    if name:
-                        return name
-                chat = getattr(msg, 'chat', None)
-                if chat:
-                    title = getattr(chat, 'title', None)
-                    if title:
-                        return str(title)
-            except Exception:
-                pass
-            try:
-                return str(msg.chat.id)
-            except Exception:
-                return "unknown"
-
-        # Tarea en segundo plano que emite resumen de altas/bajas cada X minutos
-        async def _subscriptions_logger_loop():
-            while True:
-                try:
-                    await asyncio.sleep(self.log_interval_seconds)
-                    subs = list(self._recent_subscribed)
-                    unsubs = list(self._recent_unsubscribed)
-                    # Solo reportar si hay cambios nuevos en este periodo
-                    if not subs and not unsubs:
-                        continue
-                    # Limpiar buffers para el próximo ciclo
-                    self._recent_subscribed.clear()
-                    self._recent_unsubscribed.clear()
-                    mins = int(
-                        self.log_interval_seconds // 60) if self.log_interval_seconds >= 60 else self.log_interval_seconds
-                    header = f"[Telegram] Altas/bajas en últimos {mins} {'min' if mins != 1 else 'min'}:"
-                    lines = [header]
-                    if subs:
-                        lines.append("Altas:")
-                        for cid, label in subs:
-                            lines.append(f"  + {label} (id={cid})")
-                    else:
-                        lines.append("Altas: Ninguna")
-                    if unsubs:
-                        lines.append("Bajas:")
-                        for cid, label in unsubs:
-                            lines.append(f"  - {label} (id={cid})")
-                    else:
-                        lines.append("Bajas: Ninguna")
-                    lines.append(f"Activos ahora: {len(self.chat_ids)}")
-                    logging.info("\n".join(lines))
-                except Exception:
-                    logging.exception("Error registrando resumen de suscripciones")
 
         keyboard = ReplyKeyboardMarkup(
             keyboard=
@@ -216,348 +637,6 @@ class TelegramNotifier:
             resize_keyboard=True,
         )
 
-        # Helpers para construir teclados inline reutilizables
-        def _build_symbols_kb(chat_id: Optional[int] = None) -> InlineKeyboardMarkup:
-            rows: List[List[InlineKeyboardButton]] = []
-            row: List[InlineKeyboardButton] = []
-
-            # Prepara helper para saber si el símbolo tiene alguna TF activa
-            def _sym_has_active_tf(sym: str) -> bool:
-                # 1) Estado global de KLINE inyectado desde App
-                getter = getattr(self, "get_kline_status_for_symbol", None)
-                try:
-                    if callable(getter):
-                        st = getter(sym) or {}
-                        if isinstance(st, dict) and len(st) > 0:
-                            return True
-                except Exception:
-                    pass
-                # 2) Fallback: planes del usuario actual (si se proporcionó chat_id)
-                try:
-                    if chat_id is not None:
-                        subs = self.subscriptions.get(int(chat_id), set())
-                        su = str(sym).upper()
-                        for s, _tf in subs:
-                            if str(s).upper() == su:
-                                return True
-                except Exception:
-                    pass
-                return False
-
-            for i, sym in enumerate(self.allowed_symbols, start=1):
-                label = str(sym)
-                with contextlib.suppress(Exception):
-                    if _sym_has_active_tf(sym):
-                        label = f"{label} ✅"
-                row.append(InlineKeyboardButton(text=label, callback_data=f"sym:{sym}"))
-                if i % 2 == 0:
-                    rows.append(row)
-                    row = []
-            if row:
-                rows.append(row)
-            rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
-            return InlineKeyboardMarkup(inline_keyboard=rows)
-
-        def _build_tf_kb(sym: Optional[str] = None) -> InlineKeyboardMarkup:
-            # Obtener estado actual de TFs activas para el símbolo
-            active_tfs: Set[str] = set()
-            if sym:
-                getter = getattr(self, "get_kline_status_for_symbol", None)
-                if callable(getter):
-                    try:
-                        st = getter(sym) or {}
-                        active_tfs = set(st.keys())
-                    except Exception:
-                        active_tfs = set()
-            rows: List[List[InlineKeyboardButton]] = []
-            row: List[InlineKeyboardButton] = []
-            for i, (label, tf_internal) in enumerate(self.tf_choices, start=1):
-                lab = str(label)
-                if tf_internal in active_tfs:
-                    lab = f"{lab} ✅"
-                row.append(InlineKeyboardButton(text=lab, callback_data=f"tf:{tf_internal}"))
-                if i % 3 == 0:
-                    rows.append(row)
-                    row = []
-            if row:
-                rows.append(row)
-            rows.append([
-                InlineKeyboardButton(text="⬅️ Atrás", callback_data="back:symbols"),
-                InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
-            ])
-            return InlineKeyboardMarkup(inline_keyboard=rows)
-
-        def _build_mode_kb(current_mode: str, current_market: str) -> InlineKeyboardMarkup:
-            cur = (current_mode or "BUY").upper()
-            mkt_in = (current_market or "SPOT").upper()
-            # Normalizar: "linear" -> "FUTUROS"; cualquier otro -> "SPOT"
-            mkt = "FUTUROS" if mkt_in in ("LINEAR", "FUTUROS") else "SPOT"
-            options = ["BOTH", "BUY", "SELL"]
-            row1: List[InlineKeyboardButton] = []
-            for opt in options:
-                label = f"{opt} ✅" if opt == cur else opt
-                row1.append(InlineKeyboardButton(text=label, callback_data=f"MODE:{opt}"))
-            # Mercado row
-            mkts = ["SPOT", "FUTUROS"]
-            row2: List[InlineKeyboardButton] = []
-            for opt in mkts:
-                label = f"{opt} ✅" if opt == mkt else opt
-                row2.append(InlineKeyboardButton(text=label,
-                                                 callback_data=f"MARKET:{'linear' if opt == 'FUTUROS' else 'spot'}"))
-            return InlineKeyboardMarkup(
-                inline_keyboard=[row1, row2, [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
-
-        def _build_leverage_kb(current_lev: int) -> InlineKeyboardMarkup:
-            options = [5, 10, 20]
-            row: List[InlineKeyboardButton] = []
-            for x in options:
-                label = f"{x}x ✅" if int(current_lev or 10) == x else f"{x}x"
-                row.append(InlineKeyboardButton(text=label, callback_data=f"LEV:{x}"))
-            return InlineKeyboardMarkup(
-                inline_keyboard=[
-                    row,
-                    [
-                        InlineKeyboardButton(text="⬅️ Atrás", callback_data="back:mode"),
-                        InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
-                    ],
-                ]
-            )
-
-        def _build_config_pct_kb(current_pct: float, exec_enabled: bool, market: str,
-                                 margin_mode: Optional[str]) -> InlineKeyboardMarkup:
-            choices = [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.50, 1.00]
-            rows: List[List[InlineKeyboardButton]] = []
-            row: List[InlineKeyboardButton] = []
-            for i, p in enumerate(choices, start=1):
-                label = f"{int(p * 100)}%"
-                if p > 0.10:
-                    label += " ⚠️"
-                if abs((current_pct or 0) - p) < 1e-6:
-                    label += " ✅"
-                row.append(InlineKeyboardButton(text=label, callback_data=f"PCT:{p}"))
-                if i % 3 == 0:
-                    rows.append(row)
-                    row = []
-            if row:
-                rows.append(row)
-            # Botón de alternar ejecución real en Bybit
-            exec_label = "🟢 Ejecutar en Bybit: ON" if exec_enabled else "⚪️ Ejecutar en Bybit: OFF"
-            exec_row = [InlineKeyboardButton(text=exec_label, callback_data="EXEC:TOGGLE")]
-            rows.append(exec_row)
-            # Botón de modo de margen cuando es futuros
-            if str(market) == "linear":
-                mode = str(margin_mode or "isolated").upper()
-                # Siempre mostrar alternancia ISOLATED/CROSS; no sugerir REGULAR/PORTFOLIO
-                next_label = "AISLADO" if mode != "ISOLATED" else "CROSS"
-                margin_text = f"🔀 {mode} (cambiar a {next_label})"
-                rows.append([InlineKeyboardButton(text=margin_text, callback_data="MARGIN:TOGGLE")])
-            # Acceso directo a Trailing/TPs
-            rows.append([InlineKeyboardButton(text="🔧 Trailing/TPs", callback_data="CFG:TRAIL")])
-            rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
-            return InlineKeyboardMarkup(inline_keyboard=rows)
-
-        def _fmt_margin_label(mode: Optional[str]) -> str:
-            try:
-                m = str(mode or "").upper()
-                if "PORTFOLIO" in m:
-                    return "PORTFOLIO"
-                if "REGULAR" in m:
-                    return "REGULAR"
-                if "ISOLATED" in m:
-                    return "ISOLATED"
-                if "CROSS" in m:
-                    return "CROSS"
-                return m or "UNKNOWN"
-            except Exception:
-                return "UNKNOWN"
-
-        def _render_subs_view(chat_id: int, market: Optional[str] = None) -> Tuple[str, InlineKeyboardMarkup]:
-            subs = self.subscriptions.get(chat_id, set())
-            if not subs:
-                text = "No tienes planes activas. Usa 🎯 operar para agregarlas."
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
-                return text, kb
-            items = sorted(list(subs), key=lambda x: (x[0], x[1]))
-            # Encabezado con mercado (si disponible)
-            if market:
-                mkt_h = "FUTUROS" if str(market) == "linear" else "SPOT"
-                lines = [f"🧾 <b>Planes</b> — Mercado actual: <b>{mkt_h}</b>"]
-            else:
-                lines = ["🧾 <b>Planes</b>:"]
-            btn_rows: List[List[InlineKeyboardButton]] = []
-            row: List[InlineKeyboardButton] = []
-            for i, (sym, tf) in enumerate(items, start=1):
-                lines.append(f"• <b>{sym}</b> — TF=<b>{tf}</b>")
-                row.append(InlineKeyboardButton(text=f"❌ {sym} {tf}", callback_data=f"unsub:{sym}:{tf}"))
-                if i % 2 == 0:
-                    btn_rows.append(row)
-                    row = []
-            if row:
-                btn_rows.append(row)
-            # Fila de acciones
-            btn_rows.append([InlineKeyboardButton(text="❎ Cancelar todas", callback_data="unsuball")])
-            btn_rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
-            return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=btn_rows)
-
-        def _ts_to_str(ts: Optional[int]) -> Optional[str]:
-            if ts is None:
-                return None
-            try:
-                t = int(ts)
-                # Detectar milisegundos
-                if t > 10_000_000_000:
-                    t = t // 1000
-                return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
-            except Exception:
-                return None
-
-        def _fmt_duration(sec: Optional[int]) -> Optional[str]:
-            try:
-                s = int(sec)
-                if s < 0:
-                    s = 0
-                m, s = divmod(s, 60)
-                h, m = divmod(m, 60)
-                d, h = divmod(h, 24)
-                if d > 0:
-                    return f"{d}d {h}h {m}m"
-                if h > 0:
-                    return f"{h}h {m}m"
-                return f"{m}m"
-            except Exception:
-                return None
-
-        def _render_history_page(chat_id: int, page: int, per_page: int = 5) -> Tuple[str, InlineKeyboardMarkup]:
-            items = list(self.trade_history.get(chat_id, []) or [])
-            total = len(items)
-            if total == 0:
-                text = "🕘 <b>Historial</b>\n\nNo hay operaciones cerradas aún."
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
-                return text, kb
-            # Mostrar más recientes primero
-            items = list(reversed(items))
-            total_pages = (total + per_page - 1) // per_page
-            page = max(1, min(int(page or 1), total_pages))
-            start = (page - 1) * per_page
-            end = start + per_page
-            chunk = items[start:end]
-
-            lines: List[str] = [f"🕘 <b>Historial</b> — página {page}/{total_pages} (total {total})", ""]
-            for ev in chunk:
-                sym = ev.get('symbol')
-                side = ev.get('side')
-                meta = ev.get('meta') or {}
-                tf = meta.get('interval')
-                entry = ev.get('entry')
-                exitp = ev.get('exit')
-                pnl = ev.get('pnl')
-                outcome = str(ev.get('outcome', '')).upper()
-                icon = {"POS": "🟢", "NEG": "🔴", "EVEN": "➖"}.get(outcome, "ℹ️")
-                ent_t = meta.get('entry_at')
-                ext_t = meta.get('exit_at')
-                ent_s = ts_to_str(ent_t)
-                ext_s = ts_to_str(ext_t)
-                dur_s = None
-                if ent_t and ext_t:
-                    try:
-                        et = int(ent_t)
-                        xt = int(ext_t)
-                        if et > 10_000_000_000:
-                            et //= 1000
-                        if xt > 10_000_000_000:
-                            xt //= 1000
-                        dur_s = fmt_duration(max(0, xt - et))
-                    except Exception:
-                        dur_s = None
-                # PnL %
-                pnl_pct = None
-                try:
-                    e = float(entry)
-                    x = float(exitp)
-                    if e > 0 and x > 0:
-                        if str(side).lower() in ("short", "sell"):
-                            pnl_pct = (e - x) / e * 100.0
-                        else:
-                            pnl_pct = (x - e) / e * 100.0
-                except Exception:
-                    pnl_pct = None
-                tf_s = f" · TF={tf}" if tf else ""
-                lines.append(f"{icon} <b>{sym}</b> ({side}){tf_s}")
-                if ent_s or ext_s or dur_s:
-                    parts = []
-                    if ent_s:
-                        parts.append(f"Abrió: {ent_s}")
-                    if ext_s:
-                        parts.append(f"Cerró: {ext_s}")
-                    if dur_s:
-                        parts.append(f"Duración: {dur_s}")
-                    lines.append("\n".join(parts))
-                lines.append(f"Entrada: {entry}  →  Salida: <b>{exitp}</b>")
-                # TPs y Trailing final
-                try:
-                    tp1_pct = float((meta or {}).get('tp1_pct') or (meta or {}).get('TP1_PCT') or 0.02)
-                    tp2_pct = float((meta or {}).get('tp2_pct') or (meta or {}).get('TP2_PCT') or 0.05)
-                    trailing_type = str((meta or {}).get('trailing_type') or 'percent').lower()
-                    trail_pct = float((meta or {}).get('trail_pct') or 0.015)
-                    chand_k = float((meta or {}).get('chandelier_k') or 3.0)
-                    atr_entry = (meta or {}).get('atr') or (meta or {}).get('atr_entry')
-                    try:
-                        atr_entry = float(atr_entry) if atr_entry is not None else None
-                    except Exception:
-                        atr_entry = None
-                    tp1_done = bool((meta or {}).get('tp1_done', False))
-                    tp2_done = bool((meta or {}).get('tp2_done', False))
-                    e = float(entry) if entry is not None else None
-                    if e and e > 0:
-                        if str(side).lower() in ('short', 'sell'):
-                            tp1_price = e * (1.0 - tp1_pct)
-                            tp2_price = e * (1.0 - tp2_pct)
-                        else:
-                            tp1_price = e * (1.0 + tp1_pct)
-                            tp2_price = e * (1.0 + tp2_pct)
-                        lines.append(
-                            f"🎯 TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '➖'}\n🎯 TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '➖'}")
-                    trail_final = (meta or {}).get('trail_stop')
-                    if trail_final is not None:
-                        try:
-                            lines.append(f"🏹 TSL final: <b>{_fmt_num(float(trail_final))}</b>")
-                        except Exception:
-                            lines.append(f"🏹 TSL final: <b>{trail_final}</b>")
-                except Exception:
-                    pass
-                # Motivo de cierre (si disponible)
-                try:
-                    reason_key = str((ev.get('reason') or '')).upper()
-                    reason_h = {
-                        'TRAIL_STOP': 'Trailing stop',
-                        'OPPOSITE_CONDITION': 'Condición contraria',
-                        'CLOSE_CONDITION': 'Condición de cierre',
-                    }.get(reason_key)
-                    if reason_h:
-                        lines.append(f"📕 Motivo: <b>{reason_h}</b>")
-                except Exception:
-                    pass
-                if pnl_pct is not None:
-                    sign = "+" if float(pnl) > 0 else ("" if float(pnl) == 0 else "")
-                    lines.append(f"PnL: <b>{pnl} USDT</b>  ({pnl_pct:.2f}%)\nResultado: <b>{outcome}</b>")
-                else:
-                    lines.append(f"PnL: <b>{pnl} USDT</b>\nResultado: <b>{outcome}</b>")
-                lines.append("")
-
-            # Build pagination keyboard
-            btns: List[List[InlineKeyboardButton]] = []
-            nav: List[InlineKeyboardButton] = []
-            if page > 1:
-                nav.append(InlineKeyboardButton(text="⬅️ Anterior", callback_data=f"hist:{page - 1}"))
-            if page < total_pages:
-                nav.append(InlineKeyboardButton(text="Siguiente ➡️", callback_data=f"hist:{page + 1}"))
-            if nav:
-                btns.append(nav)
-            btns.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
-            return "\n".join(lines).strip(), InlineKeyboardMarkup(inline_keyboard=btns)
-
         @self.dp.message(CommandStart())
         async def handle_start(msg: Message):
             """Suscribe el chat que envía /start y confirma por mensaje."""
@@ -567,7 +646,7 @@ class TelegramNotifier:
             if msg.chat.id not in self.user_market_updates_enabled:
                 self.user_market_updates_enabled[msg.chat.id] = False
             if not prev:
-                self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
+                self._recent_subscribed.append((msg.chat.id, self._label_from_message(msg)))
             await msg.answer(
                 "Bienvenido a <b>Bot Portillo</b>\n\n"
                 "🔎 <i>Disclaimer:</i> este bot funciona mejor en temporalidades altas (≥ 4h).",
@@ -580,7 +659,7 @@ class TelegramNotifier:
             was = msg.chat.id in self.chat_ids
             self.chat_ids.discard(msg.chat.id)
             if was:
-                self._recent_unsubscribed.append((msg.chat.id, _label_from_message(msg)))
+                self._recent_unsubscribed.append((msg.chat.id, self._label_from_message(msg)))
             chat_id = msg.chat.id
             removed = list(self.subscriptions.pop(chat_id, set()))
             # Notificar al orquestador por cada (sym, tf) removido
@@ -598,10 +677,10 @@ class TelegramNotifier:
             prev = msg.chat.id in self.chat_ids
             self.chat_ids.add(msg.chat.id)
             if not prev:
-                self._recent_subscribed.append((msg.chat.id, _label_from_message(msg)))
+                self._recent_subscribed.append((msg.chat.id, self._label_from_message(msg)))
             chat_id = msg.chat.id
             cur = str(self.user_modes.get(chat_id, "BUY")).upper()
-            await msg.answer(f"Modo actual: {cur}\nElige el símbolo:", reply_markup=_build_symbols_kb(msg.chat.id))
+            await msg.answer(f"Modo actual: {cur}\nElige el símbolo:", reply_markup=self._build_symbols_kb(msg.chat.id))
 
         @self.dp.callback_query(F.data.startswith("sym:"))
         async def handle_sym(call: CallbackQuery):
@@ -615,7 +694,7 @@ class TelegramNotifier:
                 label_msg = call.message if call and call.message else None
                 if label_msg is not None:
                     try:
-                        lbl = _label_from_message(label_msg)
+                        lbl = self._label_from_message(label_msg)
                     except Exception:
                         lbl = str(chat_id)
                 else:
@@ -717,7 +796,7 @@ class TelegramNotifier:
             # 5) Volver a lista de símbolos con check
             try:
                 if call.message:
-                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb(chat_id))
+                    await call.message.edit_text("Elige el símbolo:", reply_markup=self._build_symbols_kb(chat_id))
             except Exception:
                 pass
             await call.answer("Perfil aplicado y TFs activados")
@@ -770,7 +849,7 @@ class TelegramNotifier:
                             await self.on_subscribe(sym, tf_a)
             try:
                 if call.message:
-                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb(chat_id))
+                    await call.message.edit_text("Elige el símbolo:", reply_markup=self._build_symbols_kb(chat_id))
             except Exception:
                 pass
             await call.answer("Perfil aplicado")
@@ -816,7 +895,7 @@ class TelegramNotifier:
             # Volver a símbolos
             with contextlib.suppress(Exception):
                 if call.message:
-                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb(chat_id))
+                    await call.message.edit_text("Elige el símbolo:", reply_markup=self._build_symbols_kb(chat_id))
             return await call.answer("TF de entrada activada")
 
         @self.dp.callback_query(F.data.startswith("tf:"))
@@ -844,7 +923,7 @@ class TelegramNotifier:
                     if call.message:
                         await call.message.edit_text(
                             f"Símbolo: <b>{sym}</b>\nAhora elige la temporalidad:",
-                            reply_markup=_build_tf_kb(sym))
+                            reply_markup=self._build_tf_kb(sym))
                 return await call.answer('Esta temporalidad ya está activa. Para desactivarla, ve a "Planes".',
                                          show_alert=True)
 
@@ -896,7 +975,7 @@ class TelegramNotifier:
                 header = header + "\n\n" + "\n".join(disclaimer_lines)
             with contextlib.suppress(Exception):
                 if call.message:
-                    await call.message.edit_text(header, reply_markup=_build_tf_kb(sym))
+                    await call.message.edit_text(header, reply_markup=self._build_tf_kb(sym))
             await call.answer("Listo")
 
         # ==============================
@@ -916,7 +995,7 @@ class TelegramNotifier:
                     mkt = "spot"
             await msg.answer(
                 f"Selecciona el modo de operación (actual: {cur}).\nEste ajuste aplica SOLO para tu cuenta.",
-                reply_markup=_build_mode_kb(cur, mkt),
+                reply_markup=self._build_mode_kb(cur, mkt),
             )
 
         @self.dp.message(Command("mode"))
@@ -932,7 +1011,7 @@ class TelegramNotifier:
                     mkt = "spot"
             await msg.answer(
                 f"Selecciona el modo de operación (actual: {cur}).\nEste ajuste aplica SOLO para tu cuenta.",
-                reply_markup=_build_mode_kb(cur, mkt),
+                reply_markup=self._build_mode_kb(cur, mkt),
             )
 
         @self.dp.callback_query(F.data.startswith("MODE:"))
@@ -967,7 +1046,7 @@ class TelegramNotifier:
             try:
                 txt = f"Modo actualizado: {mode}. Selecciona para cambiar:"
                 if call.message:
-                    await call.message.edit_text(txt, reply_markup=_build_mode_kb(str(mode).upper(), mkt))
+                    await call.message.edit_text(txt, reply_markup=self._build_mode_kb(str(mode).upper(), mkt))
             except Exception:
                 pass
             await call.answer(f"Modo: {mode}")
@@ -1068,7 +1147,7 @@ class TelegramNotifier:
                 try:
                     if call.message:
                         await call.message.edit_text(
-                            f"Mercado: FUTUROS. Elige apalancamiento:", reply_markup=_build_leverage_kb(lev))
+                            f"Mercado: FUTUROS. Elige apalancamiento:", reply_markup=self._build_leverage_kb(lev))
                 except Exception:
                     pass
                 return await call.answer("Mercado: Futuros")
@@ -1078,7 +1157,7 @@ class TelegramNotifier:
                 if call.message:
                     await call.message.edit_text(
                         f"Mercado: SPOT. Selecciona el modo de operación (actual: {cur}).",
-                        reply_markup=_build_mode_kb(cur, "spot"))
+                        reply_markup=self._build_mode_kb(cur, "spot"))
             except Exception:
                 pass
             await call.answer("Mercado: Spot")
@@ -1153,7 +1232,7 @@ class TelegramNotifier:
                     f"Ahora puedes cambiar a <b>{'FUTUROS' if cat == 'linear' else 'SPOT'}</b> sin problemas."
                 )
                 if call.message:
-                    await call.message.edit_text(msg, reply_markup=_build_mode_kb(cur_mode, mkt))
+                    await call.message.edit_text(msg, reply_markup=self._build_mode_kb(cur_mode, mkt))
             except Exception:
                 pass
             return await call.answer("Listo")
@@ -1163,68 +1242,7 @@ class TelegramNotifier:
         # ==============================
         @self.dp.message(Command("trailing"))
         async def handle_trailing_cmd(msg: Message):
-            # Obtener ajustes actuales
-            s = {}
-            if self.get_current_settings:
-                with contextlib.suppress(Exception):
-                    s = await self.get_current_settings()
-            ttype = str((s or {}).get("trailing_type", "percent")).lower()
-            trail_pct = float((s or {}).get("trail_pct", 0.015))
-            chand_k = float((s or {}).get("chandelier_k", 3.0))
-            tp1_pct = float((s or {}).get("tp1_pct", 0.02))
-            tp2_pct = float((s or {}).get("tp2_pct", 0.05))
-            tp1_frac = float((s or {}).get("tp1_frac", 0.5))
-            tp2_frac = float((s or {}).get("tp2_frac", 0.25))
-            chand_p = int((s or {}).get("chandelier_period", 14))
-            txt = (
-                "⚙️ Ajustes de Trailing/TP actuales:\n"
-                f"• Tipo: <b>{ttype}</b>\n"
-                f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
-                f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
-                f"• Chandelier period: <b>{chand_p}</b>\n"
-                f"• TP1: al <b>{tp1_pct * 100:.2f}%</b> el <b>{tp1_frac * 100:.0f}%</b>\n"
-                f"• TP2: al <b>{tp2_pct * 100:.2f}%</b> el <b>{tp2_frac * 100:.0f}%</b>\n"
-                "\nElige el tipo de trailing o ajusta parámetros:"
-            )
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [
-                    InlineKeyboardButton(text=("✅ Percent" if ttype == "percent" else "Percent"),
-                                         callback_data="TRAILTYPE:percent"),
-                    InlineKeyboardButton(text=("✅ Chandelier" if ttype == "chandelier" else "Chandelier"),
-                                         callback_data="TRAILTYPE:chandelier"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP1% -0.5", callback_data="TPADJ:tp1_pct:-0.005"),
-                    InlineKeyboardButton(text="TP1% +0.5", callback_data="TPADJ:tp1_pct:0.005"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP2% -0.5", callback_data="TPADJ:tp2_pct:-0.005"),
-                    InlineKeyboardButton(text="TP2% +0.5", callback_data="TPADJ:tp2_pct:0.005"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP1 frac -5%", callback_data="TPADJ:tp1_frac:-0.05"),
-                    InlineKeyboardButton(text="TP1 frac +5%", callback_data="TPADJ:tp1_frac:0.05"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP2 frac -5%", callback_data="TPADJ:tp2_frac:-0.05"),
-                    InlineKeyboardButton(text="TP2 frac +5%", callback_data="TPADJ:tp2_frac:0.05"),
-                ],
-                [
-                    InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
-                    InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
-                ],
-                [
-                    InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
-                    InlineKeyboardButton(text="Chand k +0.5", callback_data="TPADJ:chand_k:0.5"),
-                ],
-                [
-                    InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
-                    InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
-                ],
-                [
-                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")
-                ],
-            ])
+            txt, kb, _ = await self._get_trailing_settings_content()
             await msg.answer(txt, reply_markup=kb)
 
         @self.dp.callback_query(F.data.startswith("TRAILTYPE:"))
@@ -1240,68 +1258,9 @@ class TelegramNotifier:
             # Aplicar cambio
             with contextlib.suppress(Exception):
                 await self.set_trailing_type(ttype)
-            # Refrescar ajustes
-            s = {}
-            if self.get_current_settings:
-                with contextlib.suppress(Exception):
-                    s = await self.get_current_settings()
-            ttype_cur = str((s or {}).get("trailing_type", ttype)).lower()
-            trail_pct = float((s or {}).get("trail_pct", 0.015))
-            chand_k = float((s or {}).get("chandelier_k", 3.0))
-            tp1_pct = float((s or {}).get("tp1_pct", 0.02))
-            tp2_pct = float((s or {}).get("tp2_pct", 0.05))
-            tp1_frac = float((s or {}).get("tp1_frac", 0.5))
-            tp2_frac = float((s or {}).get("tp2_frac", 0.25))
-            chand_p = int((s or {}).get("chandelier_period", 14))
-            txt = (
-                "⚙️ Ajustes de Trailing/TP actuales:\n"
-                f"• Tipo: <b>{ttype_cur}</b>\n"
-                f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
-                f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
-                f"• Chandelier period: <b>{chand_p}</b>\n"
-                f"• TP1: <b>{tp1_pct * 100:.2f}%</b> x <b>{tp1_frac * 100:.0f}%</b>\n"
-                f"• TP2: <b>{tp2_pct * 100:.2f}%</b> x <b>{tp2_frac * 100:.0f}%</b>\n"
-                "\nElige el tipo de trailing o ajusta parámetros:"
-            )
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [
-                    InlineKeyboardButton(text=("✅ Percent" if ttype_cur == "percent" else "Percent"),
-                                         callback_data="TRAILTYPE:percent"),
-                    InlineKeyboardButton(text=("✅ Chandelier" if ttype_cur == "chandelier" else "Chandelier"),
-                                         callback_data="TRAILTYPE:chandelier"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP1% -0.5", callback_data="TPADJ:tp1_pct:-0.005"),
-                    InlineKeyboardButton(text="TP1% +0.5", callback_data="TPADJ:tp1_pct:0.005"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP2% -0.5", callback_data="TPADJ:tp2_pct:-0.005"),
-                    InlineKeyboardButton(text="TP2% +0.5", callback_data="TPADJ:tp2_pct:0.005"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP1 frac -5%", callback_data="TPADJ:tp1_frac:-0.05"),
-                    InlineKeyboardButton(text="TP1 frac +5%", callback_data="TPADJ:tp1_frac:0.05"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP2 frac -5%", callback_data="TPADJ:tp2_frac:-0.05"),
-                    InlineKeyboardButton(text="TP2 frac +5%", callback_data="TPADJ:tp2_frac:0.05"),
-                ],
-                [
-                    InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
-                    InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
-                ],
-                [
-                    InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
-                    InlineKeyboardButton(text="Chand k +0.5", callback_data="TPADJ:chand_k:0.5"),
-                ],
-                [
-                    InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
-                    InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
-                ],
-                [
-                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")
-                ],
-            ])
+            # Refrescar ajustes utilizando helper compartido
+            txt, kb, settings = await self._get_trailing_settings_content()
+            ttype_cur = str((settings or {}).get("trailing_type", ttype)).lower()
             try:
                 if call.message:
                     await call.message.edit_text(txt, reply_markup=kb)
@@ -1363,68 +1322,8 @@ class TelegramNotifier:
                 await setters[param](new_val)
             except Exception:
                 return await call.answer("No se pudo aplicar", show_alert=True)
-            # Refrescar carta
-            s2 = {}
-            if self.get_current_settings:
-                with contextlib.suppress(Exception):
-                    s2 = await self.get_current_settings()
-            ttype_cur = str((s2 or {}).get("trailing_type", "percent")).lower()
-            trail_pct = float((s2 or {}).get("trail_pct", 0.015))
-            chand_k = float((s2 or {}).get("chandelier_k", 3.0))
-            tp1_pct = float((s2 or {}).get("tp1_pct", 0.02))
-            tp2_pct = float((s2 or {}).get("tp2_pct", 0.05))
-            tp1_frac = float((s2 or {}).get("tp1_frac", 0.5))
-            tp2_frac = float((s2 or {}).get("tp2_frac", 0.25))
-            chand_p = int((s2 or {}).get("chandelier_period", 14))
-            txt = (
-                "⚙️ Ajustes de Trailing/TP actuales:\n"
-                f"• Tipo: <b>{ttype_cur}</b>\n"
-                f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
-                f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
-                f"• Chandelier period: <b>{chand_p}</b>\n"
-                f"• TP1: <b>{tp1_pct * 100:.2f}%</b> x <b>{tp1_frac * 100:.0f}%</b>\n"
-                f"• TP2: <b>{tp2_pct * 100:.2f}%</b> x <b>{tp2_frac * 100:.0f}%</b>\n"
-                "\nElige el tipo de trailing o ajusta parámetros:"
-            )
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [
-                    InlineKeyboardButton(text=("✅ Percent" if ttype_cur == "percent" else "Percent"),
-                                         callback_data="TRAILTYPE:percent"),
-                    InlineKeyboardButton(text=("✅ Chandelier" if ttype_cur == "chandelier" else "Chandelier"),
-                                         callback_data="TRAILTYPE:chandelier"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP1% -0.5", callback_data="TPADJ:tp1_pct:-0.005"),
-                    InlineKeyboardButton(text="TP1% +0.5", callback_data="TPADJ:tp1_pct:0.005"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP2% -0.5", callback_data="TPADJ:tp2_pct:-0.005"),
-                    InlineKeyboardButton(text="TP2% +0.5", callback_data="TPADJ:tp2_pct:0.005"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP1 frac -5%", callback_data="TPADJ:tp1_frac:-0.05"),
-                    InlineKeyboardButton(text="TP1 frac +5%", callback_data="TPADJ:tp1_frac:0.05"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP2 frac -5%", callback_data="TPADJ:tp2_frac:-0.05"),
-                    InlineKeyboardButton(text="TP2 frac +5%", callback_data="TPADJ:tp2_frac:0.05"),
-                ],
-                [
-                    InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
-                    InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
-                ],
-                [
-                    InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
-                    InlineKeyboardButton(text="Chand k +0.5", callback_data="TPADJ:chand_k:0.5"),
-                ],
-                [
-                    InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
-                    InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
-                ],
-                [
-                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")
-                ],
-            ])
+            txt, kb, settings = await self._get_trailing_settings_content()
+            ttype_cur = str((settings or {}).get("trailing_type", "percent")).lower()
             try:
                 if call.message:
                     await call.message.edit_text(txt, reply_markup=kb)
@@ -1447,112 +1346,20 @@ class TelegramNotifier:
                 if call.message:
                     await call.message.edit_text(
                         f"Apalancamiento establecido: {lev}x. Selecciona el modo de operación (actual: {cur}).",
-                        reply_markup=_build_mode_kb(cur, "linear"))
+                        reply_markup=self._build_mode_kb(cur, "linear"))
             except Exception:
                 pass
             await call.answer(f"Apalancamiento: {lev}x")
 
         @self.dp.message(F.text == "⚙️ Ajustes")
         async def handle_settings(msg: Message):
-            # Mostrar resumen de billetera y selector de porcentaje y ejecución real
-            wb = {"total": 0.0, "available": 0.0}
-            if self.get_wallet_overview:
-                with contextlib.suppress(Exception):
-                    wb = await self.get_wallet_overview()
-            s = {"order_pct": 0.01, "market": "spot", "futures_leverage": 10, "execute_orders": False,
-                 "futures_margin_mode": "isolated"}
-            if self.get_current_settings:
-                with contextlib.suppress(Exception):
-                    s = await self.get_current_settings()
-            pct = float(s.get("order_pct", 0.01))
-            mkt = str(s.get("market", "spot"))
-            lev = int(s.get("futures_leverage", 10))
-            exec_on = bool(s.get("execute_orders", False))
-            mmode = str(s.get("futures_margin_mode", "isolated"))
-            pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
-            lines = [
-                "⚙️ Ajustes",
-                f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
-                f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
-                f"• Por operación: <b>{pct_label}</b>",
-                f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
-                f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
-                f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
-            ]
-            if mkt == "linear":
-                lines.append(f"• Apalancamiento: <b>{lev}x</b>")
-                lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
-            if pct > 0.10:
-                lines.append("")
-                lines.append(
-                    "⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
-            text = "\n".join(lines)
-            await msg.answer(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
+            text, kb, _, _ = await self._get_settings_overview()
+            await msg.answer(text, reply_markup=kb)
 
         @self.dp.callback_query(F.data == "CFG:TRAIL")
         async def handle_cfg_trail(call: CallbackQuery):
             # Mostrar la misma tarjeta de Trailing/TPs que /trailing pero desde Ajustes
-            s = {}
-            if self.get_current_settings:
-                with contextlib.suppress(Exception):
-                    s = await self.get_current_settings()
-            ttype = str((s or {}).get("trailing_type", "percent")).lower()
-            trail_pct = float((s or {}).get("trail_pct", 0.015))
-            chand_k = float((s or {}).get("chandelier_k", 3.0))
-            tp1_pct = float((s or {}).get("tp1_pct", 0.02))
-            tp2_pct = float((s or {}).get("tp2_pct", 0.05))
-            tp1_frac = float((s or {}).get("tp1_frac", 0.5))
-            tp2_frac = float((s or {}).get("tp2_frac", 0.25))
-            chand_p = int((s or {}).get("chandelier_period", 14))
-            txt = (
-                "⚙️ Ajustes de Trailing/TP actuales:\n"
-                f"• Tipo: <b>{ttype}</b>\n"
-                f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
-                f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
-                f"• Chandelier period: <b>{chand_p}</b>\n"
-                f"• TP1: <b>{tp1_pct * 100:.2f}%</b> x <b>{tp1_frac * 100:.0f}%</b>\n"
-                f"• TP2: <b>{tp2_pct * 100:.2f}%</b> x <b>{tp2_frac * 100:.0f}%</b>\n"
-                "\nElige el tipo de trailing o ajusta parámetros:"
-            )
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [
-                    InlineKeyboardButton(text=("✅ Percent" if ttype == "percent" else "Percent"),
-                                         callback_data="TRAILTYPE:percent"),
-                    InlineKeyboardButton(text=("✅ Chandelier" if ttype == "chandelier" else "Chandelier"),
-                                         callback_data="TRAILTYPE:chandelier"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP1% -0.5", callback_data="TPADJ:tp1_pct:-0.005"),
-                    InlineKeyboardButton(text="TP1% +0.5", callback_data="TPADJ:tp1_pct:0.005"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP2% -0.5", callback_data="TPADJ:tp2_pct:-0.005"),
-                    InlineKeyboardButton(text="TP2% +0.5", callback_data="TPADJ:tp2_pct:0.005"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP1 frac -5%", callback_data="TPADJ:tp1_frac:-0.05"),
-                    InlineKeyboardButton(text="TP1 frac +5%", callback_data="TPADJ:tp1_frac:0.05"),
-                ],
-                [
-                    InlineKeyboardButton(text="TP2 frac -5%", callback_data="TPADJ:tp2_frac:-0.05"),
-                    InlineKeyboardButton(text="TP2 frac +5%", callback_data="TPADJ:tp2_frac:0.05"),
-                ],
-                [
-                    InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
-                    InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
-                ],
-                [
-                    InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
-                    InlineKeyboardButton(text="Chand k +0.5", callback_data="TPADJ:chand_k:0.5"),
-                ],
-                [
-                    InlineKeyboardButton(text="Chand p -1", callback_data="TPADJ:chand_p:-1"),
-                    InlineKeyboardButton(text="Chand p +1", callback_data="TPADJ:chand_p:1"),
-                ],
-                [
-                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")
-                ],
-            ])
+            txt, kb, _ = await self._get_trailing_settings_content()
             try:
                 if call.message:
                     await call.message.edit_text(txt, reply_markup=kb)
@@ -1569,45 +1376,14 @@ class TelegramNotifier:
             if self.set_order_pct:
                 with contextlib.suppress(Exception):
                     pct = await self.set_order_pct(pct)
-            # Refrescar vista de configuración
-            wb = {"total": 0.0, "available": 0.0}
-            if self.get_wallet_overview:
-                with contextlib.suppress(Exception):
-                    wb = await self.get_wallet_overview()
-            s = {"order_pct": pct, "market": "spot", "futures_leverage": 10, "execute_orders": False,
-                 "futures_margin_mode": "isolated"}
-            if self.get_current_settings:
-                with contextlib.suppress(Exception):
-                    s = await self.get_current_settings()
-            pct = float(s.get("order_pct", pct))
-            mkt = str(s.get("market", "spot"))
-            lev = int(s.get("futures_leverage", 10))
-            exec_on = bool(s.get("execute_orders", False))
-            mmode = str(s.get("futures_margin_mode", "isolated"))
-            pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
-            lines = [
-                "⚙️ Ajustes",
-                f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
-                f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
-                f"• Por operación: <b>{pct_label}</b>",
-                f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
-                f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
-                f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
-            ]
-            if mkt == "linear":
-                lines.append(f"• Apalancamiento: <b>{lev}x</b>")
-                lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
-            if pct > 0.10:
-                lines.append("")
-                lines.append(
-                    "⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
-            text = "\n".join(lines)
+            text, kb, settings, _ = await self._get_settings_overview()
+            pct_effective = float(settings.get("order_pct", pct))
             try:
                 if call.message:
-                    await call.message.edit_text(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
+                    await call.message.edit_text(text, reply_markup=kb)
             except Exception:
                 pass
-            await call.answer(f"Porcentaje por operación: {int(pct * 100)}%")
+            await call.answer(f"Porcentaje por operación: {int(pct_effective * 100)}%")
 
         @self.dp.callback_query(F.data == "EXEC:TOGGLE")
         async def handle_exec_toggle(call: CallbackQuery):
@@ -1625,42 +1401,11 @@ class TelegramNotifier:
                     ok = await self.set_execute_orders(new_exec)
                 except Exception:
                     ok = cur_exec
-            # Refrescar vista de configuración
-            wb = {"total": 0.0, "available": 0.0}
-            if self.get_wallet_overview:
-                with contextlib.suppress(Exception):
-                    wb = await self.get_wallet_overview()
-            s = {"order_pct": 0.01, "market": "spot", "futures_leverage": 10, "execute_orders": ok,
-                 "futures_margin_mode": "isolated"}
-            if self.get_current_settings:
-                with contextlib.suppress(Exception):
-                    s = await self.get_current_settings()
-            pct = float(s.get("order_pct", 0.01))
-            mkt = str(s.get("market", "spot"))
-            lev = int(s.get("futures_leverage", 10))
-            exec_on = bool(s.get("execute_orders", ok))
-            mmode = str(s.get("futures_margin_mode", "isolated"))
-            pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
-            lines = [
-                "⚙️ Ajustes",
-                f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
-                f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
-                f"• Por operación: <b>{pct_label}</b>",
-                f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
-                f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
-                f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
-            ]
-            if mkt == "linear":
-                lines.append(f"• Apalancamiento: <b>{lev}x</b>")
-                lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
-            if pct > 0.10:
-                lines.append("")
-                lines.append(
-                    "⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
-            text = "\n".join(lines)
+            text, kb, settings, _ = await self._get_settings_overview()
+            exec_on = bool(settings.get("execute_orders", ok))
             try:
                 if call.message:
-                    await call.message.edit_text(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
+                    await call.message.edit_text(text, reply_markup=kb)
             except Exception:
                 pass
             # Mensaje contextual: si se intentó activar pero no se pudo (sin claves), mostrar alerta
@@ -1687,42 +1432,11 @@ class TelegramNotifier:
             if self.set_margin_mode:
                 with contextlib.suppress(Exception):
                     ok_mode = await self.set_margin_mode(new_mode)
-            # Refrescar vista de configuración
-            wb = {"total": 0.0, "available": 0.0}
-            if self.get_wallet_overview:
-                with contextlib.suppress(Exception):
-                    wb = await self.get_wallet_overview()
-            s = {"order_pct": 0.01, "market": mkt, "futures_leverage": 10, "execute_orders": False,
-                 "futures_margin_mode": ok_mode}
-            if self.get_current_settings:
-                with contextlib.suppress(Exception):
-                    s = await self.get_current_settings()
-            pct = float(s.get("order_pct", 0.01))
-            mkt = str(s.get("market", mkt))
-            lev = int(s.get("futures_leverage", 10))
-            exec_on = bool(s.get("execute_orders", False))
-            mmode = str(s.get("futures_margin_mode", ok_mode))
-            pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
-            lines = [
-                "⚙️ Ajustes",
-                f"• Saldo total: <b>{wb.get('total', 0.0):.4f} USDT</b>",
-                f"• Disponible: <b>{wb.get('available', 0.0):.4f} USDT</b>",
-                f"• Por operación: <b>{pct_label}</b>",
-                f"• Monto por operación: <b>{float(wb.get('total', 0.0)) * float(pct):.4f} USDT</b>",
-                f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
-                f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
-            ]
-            if mkt == "linear":
-                lines.append(f"• Apalancamiento: <b>{lev}x</b>")
-                lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
-            if pct > 0.10:
-                lines.append("")
-                lines.append(
-                    "⚠️ <i>Advertencia:</i> Usar más del 10% de tu capital por operación incrementa significativamente el riesgo. Ajusta con precaución.")
-            text = "\n".join(lines)
+            text, kb, settings, _ = await self._get_settings_overview()
+            mmode = str(settings.get("futures_margin_mode", ok_mode))
             try:
                 if call.message:
-                    await call.message.edit_text(text, reply_markup=_build_config_pct_kb(pct, exec_on, mkt, mmode))
+                    await call.message.edit_text(text, reply_markup=kb)
             except Exception:
                 pass
             await call.answer(f"Margen: {mmode.upper()}")
@@ -1730,14 +1444,6 @@ class TelegramNotifier:
         # ==============================
         # Preferencia: Condiciones de mercado ON/OFF
         # ==============================
-        def _build_mc_toggle_kb(cid: int) -> InlineKeyboardMarkup:
-            enabled = bool(self.user_market_updates_enabled.get(cid, False))
-            label = "🔕 Desactivar" if enabled else "🔔 Activar"
-            return InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=label, callback_data="MC:TOGGLE")],
-                [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")],
-            ])
-
         @self.dp.message(F.text == "📈 Condiciones")
         async def handle_mc_pref(msg: Message):
             chat_id = msg.chat.id
@@ -1746,7 +1452,7 @@ class TelegramNotifier:
             await msg.answer(
                 f"Notificaciones de condiciones de mercado: {status}\n"
                 f"Se envían en cada cierre de vela de tus planes activos.",
-                reply_markup=_build_mc_toggle_kb(chat_id),
+                reply_markup=self._build_mc_toggle_kb(chat_id),
             )
 
         @self.dp.callback_query(F.data == "MC:TOGGLE")
@@ -1761,7 +1467,7 @@ class TelegramNotifier:
                     await call.message.edit_text(
                         f"Notificaciones de condiciones de mercado: {status}\n"
                         f"Se envían en cada cierre de vela de tus planes activos.",
-                        reply_markup=_build_mc_toggle_kb(chat_id),
+                        reply_markup=self._build_mc_toggle_kb(chat_id),
                     )
             except Exception:
                 pass
@@ -2220,7 +1926,7 @@ class TelegramNotifier:
         @self.dp.message(F.text == "🕘 Hist")
         async def handle_history(msg: Message):
             chat_id = msg.chat.id
-            text, kb = _render_history_page(chat_id, page=1, per_page=5)
+            text, kb = self._render_history_page(chat_id, page=1, per_page=5)
             await msg.answer(text, reply_markup=kb)
 
         @self.dp.callback_query(F.data.startswith("hist:"))
@@ -2231,7 +1937,7 @@ class TelegramNotifier:
             except Exception:
                 page = 1
             chat_id = call.message.chat.id if call.message else call.from_user.id
-            text, kb = _render_history_page(chat_id, page=page, per_page=5)
+            text, kb = self._render_history_page(chat_id, page=page, per_page=5)
             try:
                 if call.message:
                     await call.message.edit_text(text, reply_markup=kb)
@@ -2775,7 +2481,7 @@ class TelegramNotifier:
                 with contextlib.suppress(Exception):
                     s = await self.get_current_settings()
                     mkt = str((s or {}).get("market", "spot"))
-            text, kb = _render_subs_view(chat_id, mkt)
+            text, kb = self._render_subs_view(chat_id, mkt)
             await msg.answer(text, reply_markup=kb)
 
         # Navegación hacia atrás y cancelación de suscripciones
@@ -2796,7 +2502,7 @@ class TelegramNotifier:
                 self._pending_symbol.pop(chat_id, None)
             try:
                 if call.message:
-                    await call.message.edit_text("Elige el símbolo:", reply_markup=_build_symbols_kb(chat_id))
+                    await call.message.edit_text("Elige el símbolo:", reply_markup=self._build_symbols_kb(chat_id))
             except Exception:
                 pass
             await call.answer()
@@ -2819,7 +2525,7 @@ class TelegramNotifier:
                 if call.message:
                     await call.message.edit_text(
                         f"Selecciona el modo de operación (actual: {cur_mode}).",
-                        reply_markup=_build_mode_kb(cur_mode, mkt),
+                        reply_markup=self._build_mode_kb(cur_mode, mkt),
                     )
             except Exception:
                 pass
@@ -2881,7 +2587,7 @@ class TelegramNotifier:
                 with contextlib.suppress(Exception):
                     s = await self.get_current_settings()
                     mkt = str((s or {}).get("market", "spot"))
-            text, kb = _render_subs_view(chat_id, mkt)
+            text, kb = self._render_subs_view(chat_id, mkt)
             try:
                 if call.message:
                     await call.message.edit_text(text, reply_markup=kb)
@@ -2951,7 +2657,7 @@ class TelegramNotifier:
                 with contextlib.suppress(Exception):
                     s = await self.get_current_settings()
                     mkt = str((s or {}).get("market", "spot"))
-            text, kb = _render_subs_view(chat_id, mkt)
+            text, kb = self._render_subs_view(chat_id, mkt)
             try:
                 if call.message:
                     await call.message.edit_text(text, reply_markup=kb)
@@ -2987,7 +2693,7 @@ class TelegramNotifier:
                 username = f"@{u.username}" if u and getattr(u, 'username', None) else None
                 fullname = (
                     f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}").strip() if u else None
-                who = username or fullname or (str(user_id) if user_id is not None else _label_from_message(msg))
+                who = username or fullname or (str(user_id) if user_id is not None else self._label_from_message(msg))
                 chat_id = getattr(chat, 'id', None) if chat else None
                 chat_type = getattr(chat, 'type', None) if chat else None
                 text = getattr(msg, 'text', None)
@@ -3582,7 +3288,7 @@ class TelegramNotifier:
                 await call.answer("No encontrada.")
 
         # tareas en segundo plano: logger, sender y polling
-        self._subs_log_task = asyncio.create_task(_subscriptions_logger_loop())
+        self._subs_log_task = asyncio.create_task(self._subscriptions_logger_loop())
         # iniciar sender loop
         if self._sender_task is None or self._sender_task.done():
             self._sender_task = asyncio.create_task(self._sender_loop())
