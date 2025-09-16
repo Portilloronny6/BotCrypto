@@ -22,14 +22,15 @@ from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKe
     CallbackQuery, FSInputFile, InputMediaPhoto
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError
 from dataclasses import dataclass, field
-from typing import Optional, Set, Callable, List, Any, Dict, Tuple, Awaitable
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 import aiohttp
 
+from bot.constants import DEFAULT_SYMBOLS, DEFAULT_SYMBOLS_SET
 from bot.utils.generate_trade_cards import generate_trade_card_with_icons
 from bot.utils.generate_candle_chart import generate_candle_chart
 from bot.rest.bybit_rest import fetch_ohlcv
-from bot.config import symbol_to_display, INTERVAL_MAP
-from bot.utils.helpers import _fmt_num, ts_to_str, fmt_duration, adx_trend_arrow, round_to_tick
+from bot.config import INTERVAL_MAP, symbol_to_display
+from bot.utils.helpers import _fmt_num, adx_trend_arrow, fmt_duration, round_to_tick, ts_to_str
 
 
 @dataclass
@@ -90,11 +91,7 @@ class TelegramNotifier:
     # Preferencia por usuario para recibir condiciones de mercado (default=True)
     user_market_updates_enabled: Dict[int, bool] = field(default_factory=dict)
     # Símbolos y TF disponibles en el flujo de configuración (se sobreescriben desde App)
-    allowed_symbols: List[str] = field(
-        default_factory=lambda: [
-            "BTCUSDT", "ETHUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT",
-            "DOGEUSDT", "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT"
-        ])
+    allowed_symbols: List[str] = field(default_factory=lambda: list(DEFAULT_SYMBOLS))
     tf_choices: List[Tuple[str, str]] = field(
         default_factory=lambda: [("1m", "1m"), ("5m", "5m"), ("15m", "15m"), ("1h", "1h"), ("4h", "4h"), ("1d", "1d"),
                                  ("1w", "1w"),
@@ -2727,13 +2724,7 @@ class TelegramNotifier:
         # ==============================
         # UI de Alertas (mínimo viable)
         # ==============================
-        syms_alerts = [
-            s for s in self.allowed_symbols if
-            s in {
-                "BTCUSDT", "ETHUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT",
-                "DOGEUSDT", "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT"
-            }
-        ]
+        syms_alerts = [s for s in self.allowed_symbols if s in DEFAULT_SYMBOLS_SET]
         _pending_alert: Dict[int, Dict[str, str]] = {}
 
         def _build_alerts_symbols_kb() -> InlineKeyboardMarkup:

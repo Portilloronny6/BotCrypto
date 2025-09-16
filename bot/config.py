@@ -7,7 +7,10 @@
 import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
+
 from dotenv import load_dotenv
+
+from bot.constants import DEFAULT_SYMBOLS
 
 load_dotenv()
 
@@ -103,10 +106,7 @@ class Config:
 
     # Plantillas base
     tfs_template: Tuple[str, ...] = ("1m", "15m", "1h", "4h", "1d", "1w", "1M")
-    symbols: Tuple[str, ...] = (
-        "BTCUSDT", "ETHUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT",
-        "DOGEUSDT", "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT",
-    )
+    symbols: Tuple[str, ...] = DEFAULT_SYMBOLS
 
     # Se puede inyectar manualmente; si viene vacío, se genera desde `symbols` + `tfs_template`.
     symbols_by_tf: Dict[str, List[str]] = field(default_factory=dict)
