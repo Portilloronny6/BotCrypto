@@ -365,6 +365,219 @@ class App:
             pass
         return ev
 
+    async def _maybe_execute_event_order(self, symbol: str, ev: dict, market: str, *, context: str) -> None:
+        """Ejecuta (best-effort) TP/SL parciales en el exchange cuando corresponde.
+
+        Args:
+            symbol: Símbolo asociado al evento.
+            ev: Evento generado por PositionManager.
+            market: Mercado inferido (spot/linear).
+            context: "tick" cuando proviene del ticker WS, "trade" cuando viene del stream de trades.
+        """
+        trader = getattr(self, 'trader', None)
+        try:
+            qty_ev = float(ev.get('qty') or 0.0)
+        except Exception:
+            qty_ev = 0.0
+        if not (self.cfg.execute_orders and trader and qty_ev > 0):
+            return
+        ctx = str(context or '').lower()
+        try:
+            if hasattr(self.trader, 'set_category'):
+                with contextlib.suppress(Exception):
+                    self.trader.set_category(market)
+            side_pos = str(ev.get('side') or '').lower()
+            qty_to_exec = float(qty_ev)
+            if market == 'linear':
+                pos = await asyncio.to_thread(self.trader.get_position, symbol)
+                exch_qty = 0.0
+                if isinstance(pos, dict):
+                    with contextlib.suppress(Exception):
+                        exch_qty = float(pos.get('size') or pos.get('qty') or 0.0)
+                if exch_qty > 0:
+                    qty_to_exec = min(qty_to_exec, exch_qty)
+                qty_step = None
+                with contextlib.suppress(Exception):
+                    filt = self.trader.get_symbol_filters(symbol)
+                    lot = (filt or {}).get('lotSizeFilter') or {}
+                    qty_step = lot.get('qtyStep') or lot.get('stepSize') or lot.get('basePrecision') or '0'
+                if qty_step not in (None, '', '0'):
+                    from decimal import Decimal, ROUND_DOWN
+                    try:
+                        qd = Decimal(str(qty_to_exec))
+                        step = Decimal(str(qty_step))
+                        if step > 0:
+                            mul = (qd / step).to_integral_value(rounding=ROUND_DOWN)
+                            qty_to_exec = float(mul * step)
+                    except Exception:
+                        pass
+                if qty_to_exec <= 0:
+                    if ctx == 'tick':
+                        logging.warning(
+                            "TP/TRAIL omitido: qty ajustada=0 para %s (evento=%.12f, pos=%.12f)",
+                            symbol, float(qty_ev), float(exch_qty)
+                        )
+                    else:
+                        logging.warning(
+                            "TP/TRAIL omitido: qty ajustada=0 para %s (evento=%.12f)",
+                            symbol, float(qty_ev)
+                        )
+                    if exch_qty > 0:
+                        try:
+                            order_side = 'SELL' if side_pos == 'long' else 'BUY'
+                            od = await asyncio.to_thread(
+                                self.trader.place_reduce_only_market, symbol, order_side, float(exch_qty)
+                            )
+                            ev.setdefault('order', {})
+                            order_payload = {
+                                'category': 'linear',
+                                'executed': True,
+                                'side': order_side,
+                                'qty': float(exch_qty),
+                                'resp': od,
+                            }
+                            if ctx == 'tick':
+                                order_payload.update({'orderType': 'Market', 'liquidity': 'taker'})
+                            ev['order'] = order_payload
+                            await self._attach_close_fee_to_event(symbol, ev)
+                            if ctx == 'tick':
+                                logging.info("Bybit reduce-only MARKET fallback (all) OK: %s", od)
+                        except Exception:
+                            if ctx == 'tick':
+                                logging.exception("Error en fallback MARKET close-all para %s", symbol)
+                            else:
+                                logging.exception(
+                                    "Error en fallback MARKET close-all (trade path) para %s", symbol
+                                )
+                                ev.setdefault('order', {})
+                                ev['order'] = {
+                                    'category': 'linear',
+                                    'executed': False,
+                                    'side': ('SELL' if side_pos == 'long' else 'BUY'),
+                                    'qty': float(qty_to_exec),
+                                    'reason': 'qty_to_exec==0 after step rounding/cap',
+                                }
+                    else:
+                        ev.setdefault('order', {})
+                        ev['order'] = {
+                            'category': 'linear',
+                            'executed': False,
+                            'side': ('SELL' if side_pos == 'long' else 'BUY'),
+                            'qty': float(qty_to_exec),
+                            'reason': 'qty_to_exec==0 after step rounding/cap',
+                        }
+                else:
+                    order_side = 'SELL' if side_pos == 'long' else 'BUY'
+                    if ctx == 'tick':
+                        logging.info(
+                            "TP/TRAIL: market=linear side_pos=%s qty_ev=%.12f qty_exch=%.12f qty_exec=%.12f symbol=%s",
+                            side_pos, float(qty_ev), float(exch_qty), float(qty_to_exec), symbol
+                        )
+                    od = await asyncio.to_thread(
+                        self.trader.place_reduce_only_market, symbol, order_side, float(qty_to_exec)
+                    )
+                    ev.setdefault('order', {})
+                    order_payload = {
+                        'category': 'linear',
+                        'executed': True,
+                        'side': order_side,
+                        'qty': float(qty_to_exec),
+                        'resp': od,
+                    }
+                    if ctx == 'tick':
+                        order_payload.update({'orderType': 'Market', 'liquidity': 'taker'})
+                    ev['order'] = order_payload
+                    await self._attach_close_fee_to_event(symbol, ev)
+                    if ctx == 'tick':
+                        logging.info("Bybit reduce-only MARKET OK: %s", od)
+            elif market == 'spot' and side_pos == 'long':
+                if ctx == 'tick':
+                    logging.info("TP parcial SPOT SELL qty=%.12f %s", float(qty_to_exec), symbol)
+                od = await asyncio.to_thread(
+                    self.trader.place_spot_market_sell, symbol, float(qty_to_exec)
+                )
+                ev.setdefault('order', {})
+                order_payload = {
+                    'category': 'spot',
+                    'executed': True,
+                    'side': 'SELL',
+                    'qty': float(qty_to_exec),
+                    'resp': od,
+                }
+                if ctx == 'tick':
+                    order_payload.update({'orderType': 'Market', 'liquidity': 'taker'})
+                ev['order'] = order_payload
+                await self._attach_close_fee_to_event(symbol, ev)
+                if ctx == 'tick':
+                    logging.info("SPOT SELL OK: %s", od)
+        except Exception:
+            if ctx == 'tick':
+                logging.exception("Error ejecutando parcial/trailing real para %s", symbol)
+            else:
+                logging.exception("Error ejecutando parcial/trailing real (trade path) para %s", symbol)
+
+    def _apply_offline_qty_defaults(self, ev: dict) -> None:
+        """Completa cantidades estimadas cuando la ejecución real está deshabilitada."""
+        try:
+            if self.cfg.execute_orders:
+                return
+            t_ev = str(ev.get('type') or '').upper()
+            q = float(ev.get('qty') or 0.0)
+            meta = ev.get('meta') or {}
+            if q <= 0.0:
+                if t_ev == 'TP_PARTIAL':
+                    label = str(ev.get('label') or '').upper()
+                    tp1_frac = float(meta.get('tp1_frac') or 0.5)
+                    tp2_frac = float(meta.get('tp2_frac') or 0.25)
+                    if label == 'TP1':
+                        ev['qty'] = float(tp1_frac)
+                        ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac))
+                    elif label == 'TP2':
+                        ev['qty'] = float(tp2_frac)
+                        ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac) - float(tp2_frac))
+                elif t_ev == 'TRAIL_STOP':
+                    ev['qty'] = 1.0
+                    ev['qty_remain'] = 0.0
+        except Exception:
+            pass
+
+    async def _notify_trade_event(self, cid: int, symbol: str, ev: dict) -> None:
+        """Envía la notificación correspondiente al evento TP/SL."""
+        text = self.notifier.fmt_tp_sl(ev) if hasattr(self.notifier, 'fmt_tp_sl') else str(ev)
+        try:
+            meta_ev = ev.get('meta') or {}
+            interval_ev = str(meta_ev.get('interval') or 'ALL')
+            op_id = meta_ev.get('entry_at')
+        except Exception:
+            interval_ev = 'ALL'
+            op_id = None
+        try:
+            if hasattr(self.notifier, 'create_and_send_candle_chart'):
+                if op_id is not None and hasattr(self.notifier, 'send_photo_to_chat_thread'):
+                    thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
+                    await self.notifier.create_and_send_candle_chart(cid, ev, thread_key, caption=text)
+                else:
+                    await self.notifier.create_and_send_candle_chart(cid, ev, None, caption=text)
+            else:
+                if hasattr(self.notifier, 'send_to_chat_thread') and op_id is not None:
+                    thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
+                    await self.notifier.send_to_chat_thread(cid, thread_key, text)
+                elif hasattr(self.notifier, 'send_to_chat'):
+                    await self.notifier.send_to_chat(cid, text)
+                else:
+                    await self.notifier.send_text(text)
+        except Exception:
+            try:
+                if hasattr(self.notifier, 'send_to_chat_thread') and op_id is not None:
+                    thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
+                    await self.notifier.send_to_chat_thread(cid, thread_key, text)
+                elif hasattr(self.notifier, 'send_to_chat'):
+                    await self.notifier.send_to_chat(cid, text)
+                else:
+                    await self.notifier.send_text(text)
+            except Exception:
+                pass
+
     async def _on_tick_price(self, symbol: str, last: float, bid: float, ask: float):
         """Callback desde TickerWorker para evaluar TP/SL con bid/ask.
 
@@ -400,134 +613,7 @@ class App:
                     ).lower()
                 except Exception:
                     market = 'spot'
-                trader = getattr(self, 'trader', None)
-                executed = False
-                # Ejecutar solo si tenemos qty>0 y ejecución real habilitada
-                try:
-                    qty_ev = float(ev.get('qty') or 0.0)
-                except Exception:
-                    qty_ev = 0.0
-                if self.cfg.execute_orders and trader and qty_ev > 0:
-                    try:
-                        # Alinear categoría del trader (defensivo)
-                        if hasattr(self.trader, 'set_category'):
-                            with contextlib.suppress(Exception):
-                                self.trader.set_category(market)
-                        side_pos = str(ev.get('side') or '').lower()  # 'long'|'short'
-                        # Cantidad inicial solicitada
-                        qty_to_exec = float(qty_ev)
-                        if market == 'linear':
-                            # Sincronizar con posición real y capear cantidad
-                            pos = await asyncio.to_thread(self.trader.get_position, symbol)
-                            exch_qty = 0.0
-                            if isinstance(pos, dict):
-                                with contextlib.suppress(Exception):
-                                    exch_qty = float(pos.get('size') or pos.get('qty') or 0.0)
-                            # Limitar a lo que realmente hay en el exchange
-                            if exch_qty > 0:
-                                qty_to_exec = min(qty_to_exec, exch_qty)
-                            # Ajuste preventivo a stepSize: si queda 0, omitir
-                            # Usamos filtros del símbolo para obtener qtyStep
-                            qty_step = None
-                            with contextlib.suppress(Exception):
-                                filt = self.trader.get_symbol_filters(symbol)
-                                lot = (filt or {}).get('lotSizeFilter') or {}
-                                qty_step = lot.get('qtyStep') or lot.get('stepSize') or lot.get('basePrecision') or '0'
-                            # Floor manual si hay step conocido
-                            if qty_step not in (None, '', '0'):
-                                try:
-                                    # Reusar lógica de trader: floor aproximado con decimales
-                                    # Evitar acceso a métodos privados; cálculo simple
-                                    from decimal import Decimal, ROUND_DOWN
-                                    qd = Decimal(str(qty_to_exec))
-                                    step = Decimal(str(qty_step))
-                                    if step > 0:
-                                        mul = (qd / step).to_integral_value(rounding=ROUND_DOWN)
-                                        qty_to_exec = float(mul * step)
-                                except Exception:
-                                    pass
-                            if qty_to_exec <= 0:
-                                logging.warning(
-                                    "TP/TRAIL omitido: qty ajustada=0 para %s (evento=%.12f, pos=%.12f)",
-                                    symbol, float(qty_ev), float(exch_qty)
-                                )
-                                # Fallback solicitado: cerrar TODO a mercado (taker) en reduce-only si hay posición real
-                                if exch_qty > 0:
-                                    try:
-                                        order_side = 'SELL' if side_pos == 'long' else 'BUY'
-                                        od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol,
-                                                                     order_side, float(exch_qty))
-                                        executed = True
-                                        ev.setdefault('order', {})
-                                        ev['order'] = {
-                                            'category': 'linear',
-                                            'executed': True,
-                                            'side': order_side,
-                                            'qty': float(exch_qty),
-                                            'orderType': 'Market',
-                                            'liquidity': 'taker',
-                                            'resp': od,
-                                        }
-                                        # Adjuntar fee de cierre desde WS privado/HTTP si es posible
-                                        await self._attach_close_fee_to_event(symbol, ev)
-                                        logging.info("Bybit reduce-only MARKET fallback (all) OK: %s", od)
-                                    except Exception:
-                                        logging.exception("Error en fallback MARKET close-all para %s", symbol)
-                                else:
-                                    # No hay posición real; marcar explícitamente que no se ejecutó
-                                    ev.setdefault('order', {})
-                                    ev['order'] = {
-                                        'category': 'linear',
-                                        'executed': False,
-                                        'side': ('SELL' if side_pos == 'long' else 'BUY'),
-                                        'qty': float(qty_to_exec),
-                                        'reason': 'qty_to_exec==0 after step rounding/cap',
-                                    }
-                            else:
-                                # reduce-only: SELL para long, BUY para short
-                                order_side = 'SELL' if side_pos == 'long' else 'BUY'
-                                logging.info(
-                                    "TP/TRAIL: market=linear side_pos=%s qty_ev=%.12f qty_exch=%.12f qty_exec=%.12f symbol=%s",
-                                    side_pos, float(qty_ev), float(exch_qty), float(qty_to_exec), symbol
-                                )
-                                od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side,
-                                                             float(qty_to_exec))
-                                executed = True
-                                ev.setdefault('order', {})
-                                ev['order'] = {
-                                    'category': 'linear',
-                                    'executed': True,
-                                    'side': order_side,
-                                    'qty': float(qty_to_exec),
-                                    'orderType': 'Market',
-                                    'liquidity': 'taker',
-                                    'resp': od,
-                                }
-                                # Adjuntar fee de cierre si el API lo brinda
-                                await self._attach_close_fee_to_event(symbol, ev)
-                                logging.info("Bybit reduce-only MARKET OK: %s", od)
-                        elif market == 'spot':
-                            # Sólo aplica a largos (tenencia de base). Para short en spot, no hacer nada.
-                            if side_pos == 'long':
-                                logging.info("TP parcial SPOT SELL qty=%.12f %s", float(qty_to_exec), symbol)
-                                od = await asyncio.to_thread(self.trader.place_spot_market_sell, symbol,
-                                                             float(qty_to_exec))
-                                executed = True
-                                ev.setdefault('order', {})
-                                ev['order'] = {
-                                    'category': 'spot',
-                                    'executed': True,
-                                    'side': 'SELL',
-                                    'qty': float(qty_to_exec),
-                                    'orderType': 'Market',
-                                    'liquidity': 'taker',
-                                    'resp': od,
-                                }
-                                # Adjuntar fee si está disponible
-                                await self._attach_close_fee_to_event(symbol, ev)
-                                logging.info("SPOT SELL OK: %s", od)
-                    except Exception:
-                        logging.exception("Error ejecutando parcial/trailing real para %s", symbol)
+                await self._maybe_execute_event_order(symbol, ev, market, context="tick")
                 # Si TRAIL_STOP implica cierre completo, cerrar lógicamente la posición
                 try:
                     if ev.get('type') == 'TRAIL_STOP':
@@ -616,66 +702,8 @@ class App:
                         continue  # ya notificado cierre; no imprimir TP msg
                 except Exception:
                     logging.exception("Error cerrando lógicamente por TRAIL_STOP para %s", symbol)
-                # Notificación del TP parcial o trailing update (con gráfico y caption)
-                # Fallback offline: si ejecución real no está activa y qty no conocida, asumir 1 unidad
-                try:
-                    if not self.cfg.execute_orders:
-                        t_ev = str(ev.get('type') or '').upper()
-                        q = float(ev.get('qty') or 0.0)
-                        m = ev.get('meta') or {}
-                        if q <= 0.0:
-                            if t_ev == 'TP_PARTIAL':
-                                label = str(ev.get('label') or '').upper()
-                                tp1_frac = float(m.get('tp1_frac') or 0.5)
-                                tp2_frac = float(m.get('tp2_frac') or 0.25)
-                                if label == 'TP1':
-                                    ev['qty'] = float(tp1_frac)
-                                    ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac))
-                                elif label == 'TP2':
-                                    ev['qty'] = float(tp2_frac)
-                                    ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac) - float(tp2_frac))
-                            elif t_ev == 'TRAIL_STOP':
-                                ev['qty'] = 1.0
-                                ev['qty_remain'] = 0.0
-                except Exception:
-                    pass
-                text = (self.notifier.fmt_tp_sl(ev) if hasattr(self.notifier, 'fmt_tp_sl') else str(ev))
-                # Hilo por operación (usar entry_at si está disponible)
-                try:
-                    meta_ev = ev.get('meta') or {}
-                    interval_ev = str(meta_ev.get('interval') or 'ALL')
-                    op_id = meta_ev.get('entry_at')
-                except Exception:
-                    interval_ev = 'ALL'
-                    op_id = None
-                try:
-                    if hasattr(self.notifier, 'create_and_send_candle_chart'):
-                        if op_id is not None and hasattr(self.notifier, 'send_photo_to_chat_thread'):
-                            thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
-                            await self.notifier.create_and_send_candle_chart(cid, ev, thread_key, caption=text)
-                        else:
-                            await self.notifier.create_and_send_candle_chart(cid, ev, None, caption=text)
-                    else:
-                        # Fallback a texto si no hay soporte de imagen
-                        if hasattr(self.notifier, 'send_to_chat_thread') and op_id is not None:
-                            thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
-                            await self.notifier.send_to_chat_thread(cid, thread_key, text)
-                        elif hasattr(self.notifier, 'send_to_chat'):
-                            await self.notifier.send_to_chat(cid, text)
-                        else:
-                            await self.notifier.send_text(text)
-                except Exception:
-                    # En error al crear/enviar imagen, enviar texto como respaldo
-                    try:
-                        if hasattr(self.notifier, 'send_to_chat_thread') and op_id is not None:
-                            thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
-                            await self.notifier.send_to_chat_thread(cid, thread_key, text)
-                        elif hasattr(self.notifier, 'send_to_chat'):
-                            await self.notifier.send_to_chat(cid, text)
-                        else:
-                            await self.notifier.send_text(text)
-                    except Exception:
-                        pass
+                self._apply_offline_qty_defaults(ev)
+                await self._notify_trade_event(cid, symbol, ev)
         # Alimentar motor de alertas con precios en vivo
         if getattr(self, 'alerts', None):
             try:
@@ -709,92 +737,7 @@ class App:
                     ).lower()
                 except Exception:
                     market = 'spot'
-                trader = getattr(self, 'trader', None)
-                try:
-                    qty_ev = float(ev.get('qty') or 0.0)
-                except Exception:
-                    qty_ev = 0.0
-                if self.cfg.execute_orders and trader and qty_ev > 0:
-                    try:
-                        if hasattr(self.trader, 'set_category'):
-                            with contextlib.suppress(Exception):
-                                self.trader.set_category(market)
-                        side_pos = str(ev.get('side') or '').lower()
-                        qty_to_exec = float(qty_ev)
-                        if market == 'linear':
-                            pos = await asyncio.to_thread(self.trader.get_position, symbol)
-                            exch_qty = 0.0
-                            if isinstance(pos, dict):
-                                with contextlib.suppress(Exception):
-                                    exch_qty = float(pos.get('size') or pos.get('qty') or 0.0)
-                            if exch_qty > 0:
-                                qty_to_exec = min(qty_to_exec, exch_qty)
-                            # Ajuste a stepSize
-                            qty_step = None
-                            with contextlib.suppress(Exception):
-                                filt = self.trader.get_symbol_filters(symbol)
-                                lot = (filt or {}).get('lotSizeFilter') or {}
-                                qty_step = lot.get('qtyStep') or lot.get('stepSize') or lot.get('basePrecision') or '0'
-                            if qty_step not in (None, '', '0'):
-                                from decimal import Decimal, ROUND_DOWN
-                                try:
-                                    qd = Decimal(str(qty_to_exec));
-                                    step = Decimal(str(qty_step))
-                                    if step > 0:
-                                        mul = (qd / step).to_integral_value(rounding=ROUND_DOWN)
-                                        qty_to_exec = float(mul * step)
-                                except Exception:
-                                    pass
-                            if qty_to_exec <= 0:
-                                logging.warning(
-                                    "TP/TRAIL omitido: qty ajustada=0 para %s (evento=%.12f)",
-                                    symbol, float(qty_ev)
-                                )
-                                if exch_qty > 0:
-                                    try:
-                                        order_side = 'SELL' if side_pos == 'long' else 'BUY'
-                                        od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol,
-                                                                     order_side, float(exch_qty))
-                                        ev.setdefault('order', {})
-                                        ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side,
-                                                       'qty': float(exch_qty), 'resp': od}
-                                        await self._attach_close_fee_to_event(symbol, ev)
-                                    except Exception:
-                                        logging.exception("Error en fallback MARKET close-all (trade path) para %s",
-                                                          symbol)
-                                        ev.setdefault('order', {})
-                                        ev['order'] = {
-                                            'category': 'linear',
-                                            'executed': False,
-                                            'side': ('SELL' if side_pos == 'long' else 'BUY'),
-                                            'qty': float(qty_to_exec),
-                                            'reason': 'qty_to_exec==0 after step rounding/cap',
-                                        }
-                                else:
-                                    ev.setdefault('order', {})
-                                    ev['order'] = {
-                                        'category': 'linear',
-                                        'executed': False,
-                                        'side': ('SELL' if side_pos == 'long' else 'BUY'),
-                                        'qty': float(qty_to_exec),
-                                        'reason': 'qty_to_exec==0 after step rounding/cap',
-                                    }
-                            else:
-                                order_side = 'SELL' if side_pos == 'long' else 'BUY'
-                                od = await asyncio.to_thread(self.trader.place_reduce_only_market, symbol, order_side,
-                                                             float(qty_to_exec))
-                                ev.setdefault('order', {})
-                                ev['order'] = {'category': 'linear', 'executed': True, 'side': order_side,
-                                               'qty': float(qty_to_exec), 'resp': od}
-                                await self._attach_close_fee_to_event(symbol, ev)
-                        elif market == 'spot' and side_pos == 'long':
-                            od = await asyncio.to_thread(self.trader.place_spot_market_sell, symbol, float(qty_to_exec))
-                            ev.setdefault('order', {})
-                            ev['order'] = {'category': 'spot', 'executed': True, 'side': 'SELL',
-                                           'qty': float(qty_to_exec), 'resp': od}
-                            await self._attach_close_fee_to_event(symbol, ev)
-                    except Exception:
-                        logging.exception("Error ejecutando parcial/trailing real (trade path) para %s", symbol)
+                await self._maybe_execute_event_order(symbol, ev, market, context="trade")
                 # Si es TRAIL_STOP, cerrar lógicamente la posición y notificar cierre una sola vez
                 try:
                     if ev.get('type') == 'TRAIL_STOP':
@@ -870,65 +813,8 @@ class App:
                         continue
                 except Exception:
                     logging.exception("Error cerrando lógicamente por TRAIL_STOP (trade path) para %s", symbol)
-                # Fallback offline: si ejecución real no está activa y qty no conocida, asumir 1 unidad
-                try:
-                    if not self.cfg.execute_orders:
-                        t_ev = str(ev.get('type') or '').upper()
-                        q = float(ev.get('qty') or 0.0)
-                        m = ev.get('meta') or {}
-                        if q <= 0.0:
-                            if t_ev == 'TP_PARTIAL':
-                                label = str(ev.get('label') or '').upper()
-                                tp1_frac = float(m.get('tp1_frac') or 0.5)
-                                tp2_frac = float(m.get('tp2_frac') or 0.25)
-                                if label == 'TP1':
-                                    ev['qty'] = float(tp1_frac)
-                                    ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac))
-                                elif label == 'TP2':
-                                    ev['qty'] = float(tp2_frac)
-                                    ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac) - float(tp2_frac))
-                            elif t_ev == 'TRAIL_STOP':
-                                ev['qty'] = 1.0
-                                ev['qty_remain'] = 0.0
-                except Exception:
-                    pass
-                text = (self.notifier.fmt_tp_sl(ev) if hasattr(self.notifier, 'fmt_tp_sl') else str(ev))
-                # Hilo por operación (usar entry_at si está disponible)
-                try:
-                    meta_ev = ev.get('meta') or {}
-                    interval_ev = str(meta_ev.get('interval') or 'ALL')
-                    op_id = meta_ev.get('entry_at')
-                except Exception:
-                    interval_ev = 'ALL'
-                    op_id = None
-                try:
-                    if hasattr(self.notifier, 'create_and_send_candle_chart'):
-                        if op_id is not None and hasattr(self.notifier, 'send_photo_to_chat_thread'):
-                            thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
-                            await self.notifier.create_and_send_candle_chart(cid, ev, thread_key, caption=text)
-                        else:
-                            await self.notifier.create_and_send_candle_chart(cid, ev, None, caption=text)
-                    else:
-                        # Fallback a texto si no hay soporte de imagen
-                        if hasattr(self.notifier, 'send_to_chat_thread') and op_id is not None:
-                            thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
-                            await self.notifier.send_to_chat_thread(cid, thread_key, text)
-                        elif hasattr(self.notifier, 'send_to_chat'):
-                            await self.notifier.send_to_chat(cid, text)
-                        else:
-                            await self.notifier.send_text(text)
-                except Exception:
-                    # En error al crear/enviar imagen, enviar texto como respaldo
-                    try:
-                        if hasattr(self.notifier, 'send_to_chat_thread') and op_id is not None:
-                            thread_key = f"TRADE:{symbol.upper()}:{interval_ev}:{op_id}"
-                            await self.notifier.send_to_chat_thread(cid, thread_key, text)
-                        elif hasattr(self.notifier, 'send_to_chat'):
-                            await self.notifier.send_to_chat(cid, text)
-                        else:
-                            await self.notifier.send_text(text)
-                    except Exception:
-                        pass
+                self._apply_offline_qty_defaults(ev)
+                await self._notify_trade_event(cid, symbol, ev)
 
     # ===== Telegram callbacks (configuración avanzada) =====
     async def tg_get_wallet_overview(self) -> Dict[str, Any]:
