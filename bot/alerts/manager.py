@@ -2,7 +2,9 @@ import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Callable, Awaitable
+from typing import Awaitable, Callable, Dict, List, Optional
+
+from bot.constants import DEFAULT_SYMBOLS_SET
 
 OnRetain = Callable[[str], Awaitable[None]]  # pedir WS ticker para símbolo
 OnRelease = Callable[[str], Awaitable[None]]  # liberar WS ticker para símbolo
@@ -40,11 +42,8 @@ class AlertManager:
     ):
         # Limitar a los símbolos soportados explícitamente
         base_allowed = set(s.upper() for s in (allowed_symbols or []))
-        supported = {
-            "BTCUSDT", "ETHUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "SOLUSDT",
-            "DOGEUSDT", "TRXUSDT", "ADAUSDT", "HYPEUSDT", "AVAXUSDT", "BCHUSDT", "LTCUSDT", "HBARUSDT"
-        }
-        self.allowed = base_allowed & supported if base_allowed else supported
+        supported = DEFAULT_SYMBOLS_SET
+        self.allowed = frozenset(sym for sym in base_allowed if sym in supported) if base_allowed else supported
 
         self._send_to_chat = send_to_chat
         self._send_to_chat_thread = send_to_chat_thread
