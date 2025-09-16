@@ -1147,7 +1147,7 @@ class TelegramNotifier:
                 try:
                     if call.message:
                         await call.message.edit_text(
-                            f"Mercado: FUTUROS. Elige apalancamiento:", reply_markup=self._build_leverage_kb(lev))
+                            "Mercado: FUTUROS. Elige apalancamiento:", reply_markup=self._build_leverage_kb(lev))
                 except Exception:
                     pass
                 return await call.answer("Mercado: Futuros")
@@ -5058,7 +5058,7 @@ class TelegramNotifier:
             if lev is not None:
                 lines.append(f"• Leverage: x{lev}")
             if margin is not None:
-                lines.append(f"• Margen: {str(margin).upper()}")
+                lines.append(f"• Margen: {"AISLADO" if str(margin).upper() == 'ISOLATED' else "CRUZADO"}")
             # Tipo de ejecución maker/taker si está disponible
             try:
                 liq = od.get('liquidity')
@@ -5542,13 +5542,9 @@ class TelegramNotifier:
                 lines.append(
                     f"• 🏹 Trailing: chandelier k={chand_k:.2f} → ATR no disponible en la entrada (stop dinámico al avanzar)")
         # Market label
-        try:
-            mkt = str(meta.get('category') or '').upper()
-            if mkt:
-                mdisp = 'FUTUROS' if mkt == 'LINEAR' else mkt
-                lines.append(f"• 🌐 Mercado: {mdisp}")
-        except Exception:
-            pass
+        mkt = str(meta.get('category') or 'LINEAR').upper()
+        mdisp = 'FUTUROS' if mkt == 'LINEAR' else mkt
+        lines.append(f"• 🌐 Mercado: {mdisp}")
         return "\n".join(lines)
 
     @staticmethod
