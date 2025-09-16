@@ -231,6 +231,29 @@ def generate_candle_chart(
     ax1.set_title(f"{symbol}  {interval}  ({title_market})", color=Color["title"], fontsize=11, pad=8)
     ax1.tick_params(colors=Color["ticks"], labelsize=8)
 
+    # Valores actuales de EMA10/EMA55 para mostrar en la gráfica/leyenda
+    e10_last = None
+    e55_last = None
+    try:
+        e10_last = next((float(x) for x in reversed(ema10_s) if not math.isnan(float(x))), None)
+    except Exception:
+        e10_last = None
+    try:
+        e55_last = next((float(x) for x in reversed(ema55_s) if not math.isnan(float(x))), None)
+    except Exception:
+        e55_last = None
+
+    # Etiquetas de leyenda con valores actuales
+    e10_label = "EMA10"
+    e55_label = "EMA55"
+    try:
+        if e10_last is not None and not math.isnan(float(e10_last)):
+            e10_label = f"EMA10 {_fmt_num(float(e10_last))}"
+        if e55_last is not None and not math.isnan(float(e55_last)):
+            e55_label = f"EMA55 {_fmt_num(float(e55_last))}"
+    except Exception:
+        pass
+
     # Panel 2: ADX (izq) + LazyBear (der) con ejes gemelos
     ax2 = plt.subplot(gs[1], sharex=ax1)
     ax2.set_facecolor(Color["bg"])
@@ -265,6 +288,32 @@ def generate_candle_chart(
     # Asegurar leve espacio a la derecha para que etiquetas no queden al borde
     pad2 = max(0.5, min(10.0, n * 0.05))
     ax2.set_xlim(-0.5, max(n - 0.5 + pad2, 0))
+
+    # Mostrar valores actuales de ADX y LazyBear en el panel inferior
+    adx_last = None
+    lb_last = None
+    try:
+        # Preferir el último ADX distinto de 0.0 si existe
+        adx_last = next((float(x) for x in reversed(adx_s) if not math.isnan(float(x)) and float(x) != 0.0),
+                        float(adx_s[-1]) if len(adx_s) > 0 else None)
+    except Exception:
+        adx_last = None
+    try:
+        lb_last = next((float(x) for x in reversed(lb_s) if x is not None), None)
+    except Exception:
+        lb_last = None
+    try:
+        if adx_last is not None and lb_last is not None and not math.isnan(float(adx_last)) and not math.isnan(float(lb_last)):
+            ax2.text(
+                0.995, 0.98,
+                f"ADX: {adx_last:.2f}   LB: {lb_last:.4f}",
+                transform=ax2.transAxes,
+                ha="right", va="top",
+                fontsize=8, color="#ffffff",
+                bbox=dict(boxstyle="round,pad=0.2", fc="#15202b", ec="#2b3a48", alpha=0.85),
+            )
+    except Exception:
+        pass
 
     # 4) Líneas horizontales TP1/TP2/Trailing en panel 1 (si están disponibles)
     n = len(c)
@@ -327,7 +376,7 @@ def generate_candle_chart(
 
     # Construir leyenda con EMA y (opcional) Entrada/Salida
     handles = [ema10_line, ema55_line]
-    labels = ["EMA10", "EMA55"]
+    labels = [e10_label, e55_label]
     if trail_line_handle is not None and trail_legend_label:
         handles.append(Line2D([0], [0], color="#FF7043", linestyle=(0, (2, 2))))
         labels.append(trail_legend_label)

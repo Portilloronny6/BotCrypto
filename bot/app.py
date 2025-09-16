@@ -2295,27 +2295,55 @@ class App:
                     # Capturar EMA55 (ema_slow) en la entrada para TSL inicial basado en EMA55
                     try:
                         ema55_val = None
-                        if sig.get('ema_slow') is not None:
+                        # Preferir valores crudos si están disponibles
+                        if sig.get('ema_slow_raw') is not None:
+                            ema55_val = float(sig.get('ema_slow_raw'))
+                        elif sig.get('ema_slow') is not None:
                             ema55_val = float(sig.get('ema_slow'))
                         else:
                             cond_last = getattr(strat, 'last_condition', None)
-                            if isinstance(cond_last, dict) and cond_last.get('ema_slow') is not None:
-                                ema55_val = float(cond_last.get('ema_slow'))
+                            if isinstance(cond_last, dict):
+                                if cond_last.get('ema_slow_raw') is not None:
+                                    ema55_val = float(cond_last.get('ema_slow_raw'))
+                                elif cond_last.get('ema_slow') is not None:
+                                    ema55_val = float(cond_last.get('ema_slow'))
                     except Exception:
                         ema55_val = None
                     if ema55_val is not None and ema55_val > 0:
                         meta_open["ema55_entry"] = float(ema55_val)
-                        # TSL inicial: 1.5% respecto a EMA55 según lado
+                        # TSL inicial: 1.5% respecto a EMA55 según lado + clamp de seguridad vs entrada
                         try:
                             side_tmp = 'long' if stype == 'BUY' else 'short'
                             if side_tmp == 'long':
-                                meta_open["trail_stop"] = float(ema55_val) * (1.0 - 0.015)
+                                ts = float(ema55_val) * (1.0 - 0.015)
+                                # clamp: nunca por encima de la entrada (deja margen 0.05%)
+                                ts = min(ts, float(price) * (1.0 - 0.0005))
                             else:
-                                meta_open["trail_stop"] = float(ema55_val) * (1.0 + 0.015)
+                                ts = float(ema55_val) * (1.0 + 0.015)
+                                # clamp: nunca por debajo de la entrada (margen 0.05%)
+                                ts = max(ts, float(price) * (1.0 + 0.0005))
+                            meta_open["trail_stop"] = float(ts)
                             meta_open["trail_updated_at"] = int(time.time())
                             meta_open["trail_init_source"] = "ema55_1.5pct"
                         except Exception:
                             pass
+                    # Guardar info de instrumento (tick_size, price_scale) para presentación
+                    try:
+                        info = await fetch_instrument_info(market, sym)
+                        if isinstance(info, dict):
+                            pf = (info.get('priceFilter') or {}) if isinstance(info.get('priceFilter'), dict) else {}
+                            tick_s = pf.get('tickSize') or pf.get('tick_size')
+                            if tick_s is not None:
+                                try:
+                                    tsf = float(tick_s)
+                                    meta_open['tick_size'] = tsf
+                                    # calcular decimales de tick
+                                    from bot.utils.helpers import count_decimals_from_str
+                                    meta_open['price_scale'] = count_decimals_from_str(tick_s)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
                     # Trailing/TP params from config
                     try:
                         meta_open["tp1_pct"] = float(getattr(self.cfg, 'tp1_pct', 0.02))

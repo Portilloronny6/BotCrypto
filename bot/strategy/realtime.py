@@ -296,7 +296,7 @@ class StrategyRT:
         self.close_long = price_below_emas and (ema_10 < ema_55)
         self.close_short = price_above_emas and (ema_10 > ema_55)
 
-        # 9) Condiciones de entrada (misma lógica que antes)
+        # 9) Condiciones de entrada
         cond_long = (
                 price_above_emas and (ema_10 > ema_55) and (
                 (darkred and adx_neg_slope) or
@@ -337,10 +337,14 @@ class StrategyRT:
             "interval": self.interval,
             "type": signal_type,
             "price": c,
-            "ema_fast": round(ema_10, 2),
-            "ema_slow": round(ema_55, 2),
+            # valores crudos para cálculos
+            "ema_fast_raw": float(ema_10),
+            "ema_slow_raw": float(ema_55),
+            # valores redondeados solo para presentación
+            "ema_fast": round(ema_10, 4),
+            "ema_slow": round(ema_55, 4),
             "atr": round(atr_v, 2) if atr_v is not None else None,
-            "adx": round(float(adx_v), 2),
+            "adx": round(float(adx_v), 4),
             "adx_trend": adx_trend_char(adx_pos_slope, adx_neg_slope),
             "lazybear": round(lb_v, 4),
             "regime_direction": (self.regime or {}).get("direction", "UNKNOWN"),
@@ -431,6 +435,11 @@ class StrategyRT:
         return {
             "symbol": self.symbol,
             "interval": self.interval,
+            # valores crudos para cálculos/debug
+            "price_raw": float(price),
+            "ema_fast_raw": float(ema_10),
+            "ema_slow_raw": float(ema_55),
+            # valores redondeados para presentación
             "price": round(price, 4),
             "ema_fast": round(ema_10, 4),
             "ema_slow": round(ema_55, 4),

@@ -29,7 +29,7 @@ from bot.utils.generate_trade_cards import generate_trade_card_with_icons
 from bot.utils.generate_candle_chart import generate_candle_chart
 from bot.rest.bybit_rest import fetch_ohlcv
 from bot.config import symbol_to_display, INTERVAL_MAP
-from bot.utils.helpers import _fmt_num, ts_to_str, fmt_duration, adx_trend_arrow
+from bot.utils.helpers import _fmt_num, ts_to_str, fmt_duration, adx_trend_arrow, round_to_tick
 
 
 @dataclass
@@ -5642,9 +5642,22 @@ class TelegramNotifier:
         meta = ev.get('meta') or {}
         interval = meta.get('interval') if isinstance(meta, dict) else None
         iv_s = f" TF={interval}" if interval else ""
+        # tick-aware price formatting
+        tick = None
+        try:
+            tsv = (meta or {}).get('tick_size')
+            tick = float(tsv) if tsv is not None else None
+        except Exception:
+            tick = None
+        try:
+            pval = float(ev.get('price'))
+            pdisp = round_to_tick(pval, tick, 'nearest') if tick else pval
+            ptxt = _fmt_num(pdisp)
+        except Exception:
+            ptxt = str(ev.get('price'))
         lines = [
             f"✅ <b>OPEN</b> — <b>{ev.get('symbol')}</b> ({ev.get('side')}){iv_s}",
-            f"• Entrada: <b>{ev.get('price')}</b>",
+            f"• Entrada: <b>{ptxt}</b>",
         ]
         # Auditoría de indicadores en apertura (si están disponibles)
         try:
@@ -5706,6 +5719,13 @@ class TelegramNotifier:
                 entry = None
         interval = meta.get('interval') if isinstance(meta, dict) else None
         iv_s = f" TF={interval}" if interval else ""
+        # Tick size para redondeo en presentación
+        tick = None
+        try:
+            tsv = (meta or {}).get('tick_size')
+            tick = float(tsv) if tsv is not None else None
+        except Exception:
+            tick = None
         # Params
         tp1_pct = float(meta.get('tp1_pct', 0.02))
         tp2_pct = float(meta.get('tp2_pct', 0.05))
@@ -5780,24 +5800,38 @@ class TelegramNotifier:
         # 4) Fallback: usar el teórico si no hay real
         trail_price_disp = real_trail if real_trail is not None else trail_price
 
+        # Preparar valores redondeados al tick para presentación
+        def fmtp(v):
+            if v is None:
+                return '—'
+            try:
+                vd = round_to_tick(float(v), tick, 'nearest') if tick else float(v)
+                return _fmt_num(vd)
+            except Exception:
+                return _fmt_num(v)
+        entry_txt = fmtp(entry) if entry is not None else '—'
+        tp1_txt = fmtp(tp1_price) if tp1_price is not None else '—'
+        tp2_txt = fmtp(tp2_price) if tp2_price is not None else '—'
+        trail_txt = fmtp(trail_price_disp) if trail_price_disp is not None else '—'
+
         # Build lines (nuevo formato)
         sgn = '-' if side == 'short' else '+'
         lines = [
             "\n🧩 Setup inicial",
         ]
         if entry is not None:
-            lines.append(f"• Entrada: {_fmt_num(entry)}")
+            lines.append(f"• Entrada: {entry_txt}")
         lines.append(
-            f"• 🎯 TP1: al {sgn}{disp_tp1_pct * 100:.2f}% el {tp1_frac * 100:.0f}% → {_fmt_num(tp1_price) if tp1_price else '—'}")
+            f"• 🎯 TP1: al {sgn}{disp_tp1_pct * 100:.2f}% el {tp1_frac * 100:.0f}% → {tp1_txt}")
         lines.append(
-            f"• 🎯 TP2: al {sgn}{disp_tp2_pct * 100:.2f}% el {tp2_frac * 100:.0f}% → {_fmt_num(tp2_price) if tp2_price else '—'}")
+            f"• 🎯 TP2: al {sgn}{disp_tp2_pct * 100:.2f}% el {tp2_frac * 100:.0f}% → {tp2_txt}")
         if trailing_type == 'percent':
             lines.append(
-                f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial {_fmt_num(trail_price_disp) if trail_price_disp else '—'}")
+                f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial {trail_txt}")
         else:
             if atr_entry is not None:
                 lines.append(
-                    f"• 🏹 Trailing: chandelier k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} → Stop inicial {_fmt_num(trail_price_disp) if trail_price_disp else '—'}")
+                    f"• 🏹 Trailing: chandelier k={chand_k:.2f}, ATR={_fmt_num(atr_entry)} → Stop inicial {trail_txt}")
             else:
                 lines.append(
                     f"• 🏹 Trailing: chandelier k={chand_k:.2f} → ATR no disponible en la entrada (stop dinámico al avanzar)")

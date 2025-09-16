@@ -200,10 +200,18 @@ class PositionManager:
                     if (not had_tp1) and tp1_done:
                         trail_stop = float(entry) * (1.0 + 0.002)
                         be_lvl = float(trail_stop)
+                # Clamp de seguridad pre-TP1: nunca permitir trail por encima de la entrada (margen 0.05%)
+                try:
+                    if (not had_tp1) and (not tp1_done) and (trail_stop is not None):
+                        trail_stop = min(float(trail_stop), float(entry) * (1.0 - 0.0005))
+                except Exception:
+                    pass
                 # Evaluar STOP/UPDATE
                 if trail_stop is not None:
+                    # Usar BID para evaluar stop en LONG cuando esté disponible (evita prints del last)
+                    cmp_price = float(bid) if (bid is not None) else float(last)
                     # STOP
-                    if last <= trail_stop:
+                    if cmp_price <= trail_stop:
                         ev = {
                             "symbol": p.symbol,
                             "type": "TRAIL_STOP",
@@ -265,8 +273,16 @@ class PositionManager:
                     if (not had_tp1) and tp1_done:
                         trail_stop = float(entry) * (1.0 - 0.002)
                         be_lvl = float(trail_stop)
+                # Clamp de seguridad pre-TP1: nunca permitir trail por debajo de la entrada (margen 0.05%)
+                try:
+                    if (not had_tp1) and (not tp1_done) and (trail_stop is not None):
+                        trail_stop = max(float(trail_stop), float(entry) * (1.0 + 0.0005))
+                except Exception:
+                    pass
                 if trail_stop is not None:
-                    if last >= trail_stop:
+                    # Usar ASK para evaluar stop en SHORT cuando esté disponible
+                    cmp_price = float(ask) if (ask is not None) else float(last)
+                    if cmp_price >= trail_stop:
                         ev = {
                             "symbol": p.symbol,
                             "type": "TRAIL_STOP",

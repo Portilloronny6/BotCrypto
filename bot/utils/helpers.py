@@ -13,6 +13,58 @@ def _fmt_num(x):
         return str(x)
 
 
+# Tick-aware rounding helpers
+from decimal import Decimal, ROUND_DOWN, ROUND_UP, InvalidOperation
+
+def round_to_tick(value: float | str | Decimal, tick_size: float | str | Decimal, mode: str = "nearest") -> float:
+    """Redondea un precio al tick_size indicado.
+
+    Args:
+        value: Precio a redondear.
+        tick_size: Paso de precio (tick) del símbolo.
+        mode: 'nearest' (por defecto), 'down' o 'up'.
+    Returns:
+        float redondeado al tick.
+    Nota:
+        Usa Decimal para evitar errores binarios; convierte a float al final.
+    """
+    try:
+        v = Decimal(str(value))
+        step = Decimal(str(tick_size))
+        if step <= 0:
+            return float(v)
+        q = (v / step)
+        if mode == 'down':
+            q = q.to_integral_value(rounding=ROUND_DOWN)
+        elif mode == 'up':
+            q = q.to_integral_value(rounding=ROUND_UP)
+        else:  # nearest
+            q = q.to_integral_value()  # bankers rounding; suficiente para presentación
+        return float(q * step)
+    except (InvalidOperation, Exception):
+        try:
+            return float(value)
+        except Exception:
+            return value  # type: ignore
+
+
+def count_decimals_from_str(x: str | float | Decimal) -> int:
+    """Cuenta decimales de un número representado como string (útil para tick_size).
+    Si se pasa float, lo convierte a str() primero.
+    """
+    try:
+        s = str(x)
+        if 'e' in s or 'E' in s:
+            # normalizar notación científica
+            d = Decimal(s).normalize()
+            s = format(d, 'f')
+        if '.' in s:
+            return len(s.split('.')[1].rstrip('0'))
+        return 0
+    except Exception:
+        return 0
+
+
 def adx_trend_char(adx_pos_slope: bool, adx_neg_slope: bool) -> str:
     """Mapea las pendientes del ADX a un carácter de tendencia.
 
