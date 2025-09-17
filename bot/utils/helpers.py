@@ -1,3 +1,6 @@
+from decimal import Decimal, ROUND_DOWN, ROUND_UP, InvalidOperation
+
+
 def _fmt_num(x):
     try:
         xf = float(x)
@@ -12,9 +15,6 @@ def _fmt_num(x):
     except Exception:
         return str(x)
 
-
-# Tick-aware rounding helpers
-from decimal import Decimal, ROUND_DOWN, ROUND_UP, InvalidOperation
 
 def round_to_tick(value: float | str | Decimal, tick_size: float | str | Decimal, mode: str = "nearest") -> float:
     """Redondea un precio al tick_size indicado.
@@ -219,8 +219,8 @@ PROFILE_TEST = {
 
 # Catálogo de perfiles
 DEPENDENCY_PROFILES = {
-    'light': PROFILE_LIGHT,
-    'intraday': PROFILE_INTRADAY,
-    'swing': PROFILE_SWING,
-    'test': PROFILE_TEST,
+    'Light': PROFILE_LIGHT,
+    'Intraday': PROFILE_INTRADAY,
+    'Swing': PROFILE_SWING,
+    'Pruebas (no usar)': PROFILE_TEST,
 }

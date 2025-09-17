@@ -3227,7 +3227,7 @@ class App:
                     tf_items = []
                     for tf in sorted(tf_map.keys()):
                         tf_items.append(f"{tf}({_fmt_status(tf_map.get(tf) or {})})")
-                    lines.append(f"- {sym}: " + ", ".join(tf_items))
+                    lines.append(f"- {sym}:\n" + "\n".join(tf_items))
             # TICKER
             t = out.get("ticker") or {}
             if t:

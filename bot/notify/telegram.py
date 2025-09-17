@@ -4884,7 +4884,7 @@ class TelegramNotifier:
                 base_kwargs["parse_mode"] = None
         except Exception:
             pass
-
+          
         max_len = 4096
         if len(text_str) > max_len:
             doc_kwargs: Dict[str, Any] = {"parse_mode": None}
