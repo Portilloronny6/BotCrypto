@@ -19,7 +19,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, \
-    CallbackQuery, FSInputFile, InputMediaPhoto
+    CallbackQuery, FSInputFile, InputMediaPhoto, BufferedInputFile
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
@@ -4859,49 +4859,56 @@ class TelegramNotifier:
             reply_id = None
 
         # Preparar kwargs con autodetección de riesgos de parseo (como en _enqueue)
-        send_kwargs = {"disable_web_page_preview": True}
+        base_kwargs = {"disable_web_page_preview": True}
         if reply_id is not None:
-            send_kwargs["reply_to_message_id"] = reply_id
+            base_kwargs["reply_to_message_id"] = reply_id
+
+        try:
+            text_str = str(text or "")
+        except Exception:
+            text_str = ""
 
         # Si el texto contiene comparadores o patrones problemáticos para HTML, forzar texto plano
         try:
-            t = str(text or "")
             risky = False
-            if ("<" in t) or (">" in t):
-                if (" < " in t) or (" > " in t) or ("<=" in t) or (">=" in t) or t.strip().endswith(
-                        "<") or t.strip().startswith(">"):
+            if ("<" in text_str) or (">" in text_str):
+                if (" < " in text_str) or (" > " in text_str) or ("<=" in text_str) or (">=" in text_str) or text_str.strip().endswith(
+                        "<") or text_str.strip().startswith(">"):
                     risky = True
                 else:
                     # Ej.: "<64 hace un mes" provocado por el análisis IA
                     import re as _re  # usar alias local para evitar sombras
-                    if _re.search(r"<\d", t):
+                    if _re.search(r"<\d", text_str):
                         risky = True
             if risky:
-                send_kwargs["parse_mode"] = None
+                base_kwargs["parse_mode"] = None
         except Exception:
             pass
 
-        # Enviar con fallback si hay errores de entidades HTML
-        try:
-            msg = await self.bot.send_message(chat_id, text, **send_kwargs)
-        except TelegramBadRequest as e:
-            err = str(e)
-            if "parse entities" in err.lower() or "can't parse entities" in err.lower():
-                try:
-                    send_kwargs["parse_mode"] = None
-                    msg = await self.bot.send_message(chat_id, text, **send_kwargs)
-                except Exception:
-                    logging.exception(f"No se pudo enviar mensaje FNG a chat {chat_id} (fallback sin formato)")
-                    return
-            else:
-                logging.exception(f"No se pudo enviar/pinear mensaje FNG a chat {chat_id}")
+        max_len = 4096
+        if len(text_str) > max_len:
+            doc_kwargs: Dict[str, Any] = {"parse_mode": None}
+            if reply_id is not None:
+                doc_kwargs["reply_to_message_id"] = reply_id
+            base_name = thread_key or "mensaje"
+            safe_base = re.sub(r"[^A-Za-z0-9_.-]", "_", base_name)
+            if not safe_base:
+                safe_base = "mensaje"
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            filename = f"{safe_base}_{timestamp}.txt"
+            try:
+                payload = text_str.encode("utf-8")
+            except Exception:
+                payload = text_str.encode("utf-8", errors="replace")
+            document = BufferedInputFile(payload, filename=filename)
+            caption = "El mensaje excedía el límite de 4096 caracteres y se adjunta como archivo de texto."
+            try:
+                msg = await self.bot.send_document(chat_id, document=document, caption=caption, **doc_kwargs)
+            except Exception:
+                logging.exception("No se pudo enviar documento con mensaje largo a chat %s", chat_id)
                 return
-        except Exception:
-            logging.exception(f"No se pudo enviar/pinear mensaje FNG a chat {chat_id}")
-            return
-
-        # Guardar último message_id para el hilo y pinear si corresponde
-        if msg is not None:
+            if msg is None:
+                return
             mid = getattr(msg, "message_id", None)
             if isinstance(mid, int):
                 try:
@@ -4911,6 +4918,41 @@ class TelegramNotifier:
                 if pin:
                     with contextlib.suppress(Exception):
                         await self.bot.pin_chat_message(chat_id, mid, disable_notification=True)
+            return
+
+        try:
+            msg = await self.bot.send_message(chat_id, text_str, **base_kwargs)
+        except TelegramBadRequest as e:
+            err = str(e)
+            if "parse entities" in err.lower() or "can't parse entities" in err.lower():
+                try:
+                    base_kwargs["parse_mode"] = None
+                    msg = await self.bot.send_message(chat_id, text_str, **base_kwargs)
+                except Exception:
+                    logging.exception(
+                        "No se pudo enviar mensaje a chat %s (fallback sin formato)",
+                        chat_id,
+                    )
+                    return
+            else:
+                logging.exception("No se pudo enviar mensaje a chat %s", chat_id)
+                return
+        except Exception:
+            logging.exception("No se pudo enviar mensaje a chat %s", chat_id)
+            return
+
+        if msg is None:
+            return
+
+        mid = getattr(msg, "message_id", None)
+        if isinstance(mid, int):
+            try:
+                self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+            except Exception:
+                pass
+            if pin:
+                with contextlib.suppress(Exception):
+                    await self.bot.pin_chat_message(chat_id, mid, disable_notification=True)
 
     def _next_0500_utc(self, now: Optional[datetime] = None) -> datetime:
         now = now or datetime.now(timezone.utc)
