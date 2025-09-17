@@ -5,18 +5,30 @@ Notas de diseño:
 - Historiales circulares (deque) limitados a 200 velas para análisis de régimen.
 - Exposición de instantáneas (last_condition) para auditoría y telemetría.
 - Sin cambios funcionales respecto a la lógica original; solo mejoras de estructura
-y documentación para mayor mantenibilidad.
+  y documentación para mayor mantenibilidad.
 """
 
 from collections import deque
-from typing import Optional
+from dataclasses import dataclass
 from statistics import mean
+from typing import Dict, Optional, Tuple
 
 from bot.indicators.adx import ADXState
 from bot.indicators.atr import ATRState
 from bot.indicators.ema import EMAState
 from bot.indicators.lazybear import LazyBearState
 from bot.utils.helpers import adx_trend_char, price_section
+
+
+@dataclass
+class IndicatorSnapshot:
+    """Instantánea de valores calculados por los indicadores incrementales."""
+
+    ema_fast: Optional[float]
+    ema_slow: Optional[float]
+    atr: Optional[float]
+    adx: Optional[float]
+    lazybear: Optional[float]
 
 
 class StrategyRT:
@@ -213,6 +225,160 @@ class StrategyRT:
         self.last_cond_short = False
         self.last_condition = None
 
+    def _update_indicators(self, high: float, low: float, close: float) -> IndicatorSnapshot:
+        """Actualiza los indicadores incrementales y retorna sus valores."""
+        ema_fast = self.ema_fast.update(close)
+        ema_slow = self.ema_slow.update(close)
+        atr_value = self.atr.update(high, low, self.prev_close)
+        adx_value = self.adx.update(high, low, close)
+        lb_value = self.lb.update(high, low, close)
+        self.prev_close = close
+        return IndicatorSnapshot(
+            ema_fast=ema_fast,
+            ema_slow=ema_slow,
+            atr=atr_value,
+            adx=adx_value,
+            lazybear=lb_value,
+        )
+
+    def _update_price_histories(self, price: float, high: float, low: float,
+                                ema_fast: Optional[float], ema_slow: Optional[float]) -> None:
+        self.hist_close.append(price)
+        self.hist_high.append(high)
+        self.hist_low.append(low)
+        self.ema10_hist.append(ema_fast)
+        self.ema55_hist.append(ema_slow)
+
+    def _store_atr_history(self, atr_value: Optional[float]) -> None:
+        if atr_value is not None:
+            self.atr_hist.append(atr_value)
+
+    def _store_adx_histories(self, adx_value: Optional[float], allow_none_short: bool = False) -> None:
+        if adx_value is None:
+            if allow_none_short:
+                self.adx_hist.append(adx_value)
+            return
+        self.adx_hist.append(adx_value)
+        self.adx_hist_long.append(float(adx_value))
+
+    def _maybe_update_regime(self) -> None:
+        if len(self.hist_close) >= 100:
+            self.regime = self._analyze_regime()
+
+    def _has_valid_signal_inputs(self, snapshot: IndicatorSnapshot) -> bool:
+        return all(
+            value is not None
+            for value in (snapshot.ema_fast, snapshot.ema_slow, snapshot.adx, snapshot.lazybear)
+        ) and len(self.adx_hist) >= 3
+
+    def _compute_adx_slopes(self) -> Tuple[bool, bool]:
+        a1, a2, a3 = self.adx_hist[-1], self.adx_hist[-2], self.adx_hist[-3]
+        adx_pos_slope = a1 > a2 > a3
+        adx_neg_slope = a1 < a2 < a3
+        return adx_pos_slope, adx_neg_slope
+
+    def _lazybear_flags(self, lb_value: float) -> Dict[str, bool]:
+        darkgreen = green = red = darkred = False
+        if self._lb_prev is not None:
+            if lb_value > 0 and (self._lb_prev > lb_value):
+                darkgreen = True
+            elif lb_value > 0:
+                green = True
+            if lb_value < 0 and (self._lb_prev > lb_value):
+                red = True
+            elif lb_value < 0:
+                darkred = True
+        self._lb_prev = lb_value
+        return {
+            "green": bool(green),
+            "darkgreen": bool(darkgreen),
+            "red": bool(red),
+            "darkred": bool(darkred),
+        }
+
+    def _price_position(self, price: float, ema_fast: float, ema_slow: float) -> Tuple[bool, bool]:
+        price_above = (price > ema_fast) and (price > ema_slow)
+        price_below = (price < ema_fast) and (price < ema_slow)
+        return price_above, price_below
+
+    def _base_close_flags(self, price_above: bool, price_below: bool,
+                          ema_fast: float, ema_slow: float) -> Tuple[bool, bool]:
+        close_long = price_below and (ema_fast < ema_slow)
+        close_short = price_above and (ema_fast > ema_slow)
+        return bool(close_long), bool(close_short)
+
+    def _entry_conditions(
+        self,
+        price_above: bool,
+        price_below: bool,
+        ema_fast: float,
+        ema_slow: float,
+        lb_flags: Dict[str, bool],
+        adx_pos_slope: bool,
+        adx_neg_slope: bool,
+    ) -> Tuple[bool, bool]:
+        cond_long = (
+            price_above
+            and (ema_fast > ema_slow)
+            and (
+                (lb_flags.get("darkred") and adx_neg_slope)
+                or (lb_flags.get("green") and (adx_pos_slope or adx_neg_slope))
+            )
+        )
+        cond_short = (
+            price_below
+            and (ema_fast < ema_slow)
+            and (
+                (lb_flags.get("darkgreen") and adx_neg_slope)
+                or (lb_flags.get("red") and (adx_pos_slope or adx_neg_slope))
+            )
+        )
+        return bool(cond_long), bool(cond_short)
+
+    def _apply_opposite_signal_closes(self, cond_long: bool, cond_short: bool) -> None:
+        self.close_long = bool(self.close_long or cond_short)
+        self.close_short = bool(self.close_short or cond_long)
+
+    def _regime_allows_signal(self, cond_long: bool, cond_short: bool) -> bool:
+        if not self.regime:
+            return True
+        direction = self.regime.get("direction")
+        confidence = float(self.regime.get("confidence", 0.0))
+        if cond_long and direction == "DOWN" and confidence >= 0.3:
+            return False
+        if cond_short and direction == "UP" and confidence >= 0.3:
+            return False
+        return True
+
+    def _compose_signal(
+        self,
+        *,
+        price: float,
+        closed_at: int,
+        snapshot: IndicatorSnapshot,
+        adx_pos_slope: bool,
+        adx_neg_slope: bool,
+        cond_long: bool,
+    ) -> dict:
+        signal_type = "BUY" if cond_long else "SELL"
+        return {
+            "symbol": self.symbol,
+            "interval": self.interval,
+            "type": signal_type,
+            "price": price,
+            "ema_fast_raw": float(snapshot.ema_fast),
+            "ema_slow_raw": float(snapshot.ema_slow),
+            "ema_fast": round(snapshot.ema_fast, 4),
+            "ema_slow": round(snapshot.ema_slow, 4),
+            "atr": round(snapshot.atr, 2) if snapshot.atr is not None else None,
+            "adx": round(float(snapshot.adx), 4),
+            "adx_trend": adx_trend_char(adx_pos_slope, adx_neg_slope),
+            "lazybear": round(snapshot.lazybear, 4),
+            "regime_direction": (self.regime or {}).get("direction", "UNKNOWN"),
+            "regime_confidence": (self.regime or {}).get("confidence", 0.0),
+            "closed_at": closed_at,
+        }
+
     def on_candle_close(self, ohlc: dict) -> Optional[dict]:
         """Procesa el cierre de una vela y retorna señal BUY/SELL si corresponde.
 
@@ -222,166 +388,81 @@ class StrategyRT:
         """
         h, l, c, t = ohlc["high"], ohlc["low"], ohlc["close"], ohlc["closed_at"]
 
-        # 1) Actualizar indicadores incrementales
-        ema_10 = self.ema_fast.update(c)
-        ema_55 = self.ema_slow.update(c)
-        atr_v = self.atr.update(h, l, self.prev_close)
-        adx_v = self.adx.update(h, l, c)
-        lb_v = self.lb.update(h, l, c)
-        self.prev_close = c
+        snapshot = self._update_indicators(h, l, c)
+        self._update_price_histories(c, h, l, snapshot.ema_fast, snapshot.ema_slow)
+        self._store_atr_history(snapshot.atr)
+        self._store_adx_histories(snapshot.adx)
+        self._maybe_update_regime()
 
-        # 2) Alimentar historiales de 200 velas (numéricos donde aplique)
-        self.hist_close.append(c)
-        self.hist_high.append(h)
-        self.hist_low.append(l)
-        self.ema10_hist.append(ema_10)
-        self.ema55_hist.append(ema_55)
-        if atr_v is not None:
-            self.atr_hist.append(atr_v)
-        if adx_v is not None:
-            self.adx_hist.append(adx_v)  # mantener `adx_hist` solo con valores válidos
-            self.adx_hist_long.append(float(adx_v))
-
-        # Recalcular régimen cuando exista suficiente data
-        if len(self.hist_close) >= 100:
-            self.regime = self._analyze_regime()
-
-        # 3) Si aún no hay datos suficientes/válidos, salir temprano
-        if (ema_10 is None) or (ema_55 is None) or (adx_v is None) or (lb_v is None) or (len(self.adx_hist) < 3):
-            self._lb_prev = lb_v
+        if not self._has_valid_signal_inputs(snapshot):
+            self._lb_prev = snapshot.lazybear
             self._reset_signal_flags()
             return None
 
-        # 4) Pendiente ADX basada en los últimos 3 valores válidos
-        a1, a2, a3 = self.adx_hist[-1], self.adx_hist[-2], self.adx_hist[-3]
-        adx_pos_slope = a1 > a2 > a3
-        adx_neg_slope = a1 < a2 < a3
-
-        # 5) Colores LazyBear (idéntica lógica)
-        darkgreen = green = red = darkred = False
-        if self._lb_prev is not None:
-            if lb_v > 0 and (self._lb_prev > lb_v):
-                darkgreen = True
-            elif lb_v > 0:
-                green = True
-            if lb_v < 0 and (self._lb_prev > lb_v):
-                red = True
-            elif lb_v < 0:
-                darkred = True
-        self._lb_prev = lb_v
-
-        # 6) Snapshot de condición de mercado (matriz)
+        adx_pos_slope, adx_neg_slope = self._compute_adx_slopes()
+        lb_flags = self._lazybear_flags(snapshot.lazybear)
         self.last_condition = self._build_market_condition(
             price=c,
-            ema_10=ema_10,
-            ema_55=ema_55,
-            adx=float(adx_v),
-            lb=lb_v,
+            ema_10=snapshot.ema_fast,
+            ema_55=snapshot.ema_slow,
+            adx=float(snapshot.adx),
+            lb=snapshot.lazybear,
             adx_pos_slope=adx_pos_slope,
             adx_neg_slope=adx_neg_slope,
-            lb_flags={
-                "green": green,
-                "darkgreen": darkgreen,
-                "red": red,
-                "darkred": darkred,
-            },
+            lb_flags=lb_flags,
             closed_at=t,
         )
 
-        # 7) Precio vs EMAs
-        price_above_emas = (c > ema_10) and (c > ema_55)
-        price_below_emas = (c < ema_10) and (c < ema_55)
-
-        # 8) Flags base de cierre (posición precio + relación EMAs)
-        self.close_long = price_below_emas and (ema_10 < ema_55)
-        self.close_short = price_above_emas and (ema_10 > ema_55)
-
-        # 9) Condiciones de entrada
-        cond_long = (
-                price_above_emas and (ema_10 > ema_55) and (
-                (darkred and adx_neg_slope) or
-                (green and (adx_pos_slope or adx_neg_slope))
-        )
+        price_above, price_below = self._price_position(c, snapshot.ema_fast, snapshot.ema_slow)
+        self.close_long, self.close_short = self._base_close_flags(
+            price_above, price_below, snapshot.ema_fast, snapshot.ema_slow
         )
 
-        cond_short = (
-                price_below_emas and (ema_10 < ema_55) and (
-                (darkgreen and adx_neg_slope) or
-                (red and (adx_pos_slope or adx_neg_slope))
-        )
+        cond_long, cond_short = self._entry_conditions(
+            price_above,
+            price_below,
+            snapshot.ema_fast,
+            snapshot.ema_slow,
+            lb_flags,
+            adx_pos_slope,
+            adx_neg_slope,
         )
 
-        # Guardar últimas condiciones de señal
         self.last_cond_long = bool(cond_long)
         self.last_cond_short = bool(cond_short)
 
-        # 10) Señal opuesta también cierra
-        self.close_long = bool(self.close_long or cond_short)
-        self.close_short = bool(self.close_short or cond_long)
+        self._apply_opposite_signal_closes(cond_long, cond_short)
 
         if not (cond_long or cond_short):
             return None
 
-        # 11) Filtro por régimen para no ir contra tendencia dominante
-        if self.regime:
-            dir_reg = self.regime.get("direction")
-            conf_reg = float(self.regime.get("confidence", 0.0))
-            if cond_long and dir_reg == "DOWN" and conf_reg >= 0.3:
-                return None
-            if cond_short and dir_reg == "UP" and conf_reg >= 0.3:
-                return None
+        if not self._regime_allows_signal(cond_long, cond_short):
+            return None
 
-        signal_type = "BUY" if cond_long else "SELL"
-        return {
-            "symbol": self.symbol,
-            "interval": self.interval,
-            "type": signal_type,
-            "price": c,
-            # valores crudos para cálculos
-            "ema_fast_raw": float(ema_10),
-            "ema_slow_raw": float(ema_55),
-            # valores redondeados solo para presentación
-            "ema_fast": round(ema_10, 4),
-            "ema_slow": round(ema_55, 4),
-            "atr": round(atr_v, 2) if atr_v is not None else None,
-            "adx": round(float(adx_v), 4),
-            "adx_trend": adx_trend_char(adx_pos_slope, adx_neg_slope),
-            "lazybear": round(lb_v, 4),
-            "regime_direction": (self.regime or {}).get("direction", "UNKNOWN"),
-            "regime_confidence": (self.regime or {}).get("confidence", 0.0),
-            "closed_at": t,
-        }
+        return self._compose_signal(
+            price=c,
+            closed_at=t,
+            snapshot=snapshot,
+            adx_pos_slope=adx_pos_slope,
+            adx_neg_slope=adx_neg_slope,
+            cond_long=cond_long,
+        )
 
-    def _build_market_condition(self, price: float, ema_10: float, ema_55: float, adx: float, lb: float,
-                                adx_pos_slope: bool, adx_neg_slope: bool, lb_flags: dict, closed_at: int) -> dict:
-        """Construye un dict con la condición de mercado según la matriz provista.
-
-        Retorna un diccionario con claves:
-        - symbol, interval, price, ema_fast, ema_slow, adx, lazybear, closed_at
-        - section: "ARRIBA" | "DEBAJO" | "ENTRE"
-        - lb_color: "Verde claro" | "Verde oscuro" | "Rojo claro" | "Rojo oscuro" | "Neutro"
-        - adx_trend: "+" | "-" | "≈"
-        - description: texto de la condición
-        """
-        # Sección según posición del precio vs EMAs
-        section = price_section(price, ema_10, ema_55)
-
-        # Color LazyBear
-        lb_color = "Neutro"
+    def _lazybear_color(self, lb_flags: Dict[str, bool]) -> str:
         if lb_flags.get("green"):
-            lb_color = "Verde claro"
-        elif lb_flags.get("darkgreen"):
-            lb_color = "Verde oscuro"
-        elif lb_flags.get("red"):
-            lb_color = "Rojo claro"
-        elif lb_flags.get("darkred"):
-            lb_color = "Rojo oscuro"
+            return "Verde claro"
+        if lb_flags.get("darkgreen"):
+            return "Verde oscuro"
+        if lb_flags.get("red"):
+            return "Rojo claro"
+        if lb_flags.get("darkred"):
+            return "Rojo oscuro"
+        return "Neutro"
 
-        # Tendencia ADX
-        adx_trend = adx_trend_char(adx_pos_slope, adx_neg_slope)
+    def _describe_market_condition(
+        self, section: str, lb_color: str, adx_trend: str, lb_flags: Dict[str, bool]
+    ) -> str:
         adx_key = "+" if adx_trend == "+" else "-"  # para mapeo (≈ trata como -)
-
-        # Mapeos de descripción
         desc = ""
         if section == "ARRIBA":
             if lb_color == "Verde claro" and adx_key == "+":
@@ -418,7 +499,6 @@ class StrategyRT:
             elif lb_color == "Verde oscuro" and adx_key == "-":
                 desc = "Rebote débil"
         else:  # ENTRE EMAs
-            # Agrupar verde/rojo sin matiz
             is_greenish = lb_flags.get("green") or lb_flags.get("darkgreen")
             is_reddish = lb_flags.get("red") or lb_flags.get("darkred")
             if is_greenish and adx_key == "+":
@@ -431,7 +511,15 @@ class StrategyRT:
                 desc = "Rango con sesgo bajista → rebotes frecuentes"
             else:
                 desc = "Rango"
+        return desc
 
+    def _build_market_condition(self, price: float, ema_10: float, ema_55: float, adx: float, lb: float,
+                                adx_pos_slope: bool, adx_neg_slope: bool, lb_flags: dict, closed_at: int) -> dict:
+        """Construye un dict con la condición de mercado según la matriz provista."""
+        section = price_section(price, ema_10, ema_55)
+        lb_color = self._lazybear_color(lb_flags)
+        adx_trend = adx_trend_char(adx_pos_slope, adx_neg_slope)
+        description = self._describe_market_condition(section, lb_color, adx_trend, lb_flags)
         return {
             "symbol": self.symbol,
             "interval": self.interval,
@@ -449,7 +537,7 @@ class StrategyRT:
             "section": section,
             "lb_color": lb_color,
             "adx_trend": adx_trend,
-            "description": desc,
+            "description": description,
             "regime_direction": (self.regime or {}).get("direction", "UNKNOWN"),
             "regime_confidence": (self.regime or {}).get("confidence", 0.0),
             "regime_metrics": (self.regime or {}).get("metrics", {}),
@@ -460,27 +548,10 @@ class StrategyRT:
         h = float(ohlc["high"])
         l = float(ohlc["low"])
         c = float(ohlc["close"])
-        # EMA/ATR/ADX/LazyBear incrementales
-        ema_10 = self.ema_fast.update(c)
-        ema_55 = self.ema_slow.update(c)
-        atr_v = self.atr.update(h, l, self.prev_close)
-        adx_v = self.adx.update(h, l, c)
-        self.adx_hist.append(adx_v)
-        lb_v = self.lb.update(h, l, c)
-        self._lb_prev = lb_v
-        self.prev_close = c
 
-        # Alimentar historiales de 200 velas
-        self.hist_close.append(c)
-        self.hist_high.append(h)
-        self.hist_low.append(l)
-        self.ema10_hist.append(ema_10)
-        self.ema55_hist.append(ema_55)
-        if atr_v is not None:
-            self.atr_hist.append(atr_v)
-        if adx_v is not None:
-            self.adx_hist_long.append(float(adx_v))
-
-        # Recalcular régimen si hay suficiente data
-        if len(self.hist_close) >= 100:
-            self.regime = self._analyze_regime()
+        snapshot = self._update_indicators(h, l, c)
+        self._update_price_histories(c, h, l, snapshot.ema_fast, snapshot.ema_slow)
+        self._store_atr_history(snapshot.atr)
+        self._store_adx_histories(snapshot.adx, allow_none_short=True)
+        self._lb_prev = snapshot.lazybear
+        self._maybe_update_regime()
