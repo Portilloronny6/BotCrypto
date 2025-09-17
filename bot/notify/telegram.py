@@ -165,7 +165,8 @@ class TelegramNotifier:
                     continue
                 self._recent_subscribed.clear()
                 self._recent_unsubscribed.clear()
-                mins = int(self.log_interval_seconds // 60) if self.log_interval_seconds >= 60 else self.log_interval_seconds
+                mins = int(
+                    self.log_interval_seconds // 60) if self.log_interval_seconds >= 60 else self.log_interval_seconds
                 header = f"[Telegram] Altas/bajas en últimos {mins} {'min' if mins != 1 else 'min'}:"
                 lines = [header]
                 if subs:
@@ -302,7 +303,8 @@ class TelegramNotifier:
             row2.append(
                 InlineKeyboardButton(text=label, callback_data=f"MARKET:{'linear' if opt == 'FUTUROS' else 'spot'}")
             )
-        return InlineKeyboardMarkup(inline_keyboard=[row1, row2, [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+        return InlineKeyboardMarkup(
+            inline_keyboard=[row1, row2, [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
 
     def _build_leverage_kb(self, current_lev: int) -> InlineKeyboardMarkup:
         options = [5, 10, 20]
@@ -321,7 +323,7 @@ class TelegramNotifier:
         )
 
     def _build_config_pct_kb(self, current_pct: float, exec_enabled: bool, market: str,
-                              margin_mode: Optional[str]) -> InlineKeyboardMarkup:
+                             margin_mode: Optional[str]) -> InlineKeyboardMarkup:
         choices = [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.50, 1.00]
         rows: List[List[InlineKeyboardButton]] = []
         row: List[InlineKeyboardButton] = []
@@ -367,7 +369,8 @@ class TelegramNotifier:
         subs = self.subscriptions.get(chat_id, set())
         if not subs:
             text = "No tienes planes activas. Usa 🎯 operar para agregarlas."
-            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
             return text, kb
         items = sorted(list(subs), key=lambda x: (x[0], x[1]))
         if market:
@@ -433,7 +436,8 @@ class TelegramNotifier:
         total = len(items)
         if total == 0:
             text = "🕘 <b>Historial</b>\n\nNo hay operaciones cerradas aún."
-            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
             return text, kb
         items = list(reversed(items))
         total_pages = (total + per_page - 1) // per_page
@@ -1637,6 +1641,64 @@ class TelegramNotifier:
                     snapshot = self.get_indicators() or None
                 except Exception:
                     snapshot = None
+
+            # Si la ejecución real NO está activa, refrescar el precio Mark vía REST por símbolo
+            # para que el apartado "Trades" muestre un precio dinámico (útil para backtesting),
+            # aun cuando no haya WS/ticker activo.
+            try:
+                if not exec_enabled and callable(getattr(self, "_get_last_price", None)) and positions:
+                    # Construir mapping de TFs por símbolo presentes en las posiciones
+                    tfs_by_sym: Dict[str, Set[str]] = {}
+                    for _p in positions:
+                        try:
+                            if not (getattr(_p, 'open', True) if hasattr(_p, 'open') else (_p.get('open', True) if isinstance(_p, dict) else True)):
+                                continue
+                            _sym = (getattr(_p, 'symbol', None) or (_p.get('symbol') if isinstance(_p, dict) else None))
+                            if not _sym:
+                                continue
+                            _sym = str(_sym).upper()
+                            if hasattr(_p, 'meta'):
+                                _meta = getattr(_p, 'meta') or {}
+                            elif isinstance(_p, dict):
+                                _meta = _p.get('meta') or {}
+                            else:
+                                _meta = {}
+                            _tf = str(_meta.get('interval') or '').strip() or None
+                            if _tf:
+                                tfs_by_sym.setdefault(_sym, set()).add(_tf)
+                            else:
+                                # marcar ausencia de TF específica
+                                tfs_by_sym.setdefault(_sym, set())
+                        except Exception:
+                            continue
+                    # Asegurar snapshot dict
+                    if snapshot is None:
+                        snapshot = {}
+                    for _sym, _tfs in tfs_by_sym.items():
+                        try:
+                            _price = await self._get_last_price(_sym)
+                        except Exception:
+                            _price = None
+                        if _price is None:
+                            continue
+                        bucket = snapshot.setdefault(_sym, {})
+                        # Si hay TFs conocidas para el símbolo, escribir en esas claves; si no, usar clave 'LAST'
+                        if _tfs:
+                            for _tf in _tfs:
+                                slot = bucket.setdefault(_tf, {})
+                                try:
+                                    slot['price'] = float(_price)
+                                except Exception:
+                                    slot['price'] = _price
+                        else:
+                            slot = bucket.setdefault('LAST', {})
+                            try:
+                                slot['price'] = float(_price)
+                            except Exception:
+                                slot['price'] = _price
+            except Exception:
+                # Fallo silencioso: si no podemos refrescar precios, seguimos con snapshot original
+                pass
 
             def _build_positions_kb(pos_list: List[Any]) -> Optional[InlineKeyboardMarkup]:
                 try:
@@ -3466,7 +3528,8 @@ class TelegramNotifier:
                     retry_kwargs_doc.pop("parse_mode", None)
                     caption = "El mensaje excedía el límite de 4096 caracteres y se adjunta como archivo de texto."
                     try:
-                        msg_doc = await self.bot.send_document(chat_id, document=document, caption=caption, **retry_kwargs_doc)
+                        msg_doc = await self.bot.send_document(chat_id, document=document, caption=caption,
+                                                               **retry_kwargs_doc)
                         self._per_chat_last_send[chat_id] = time.monotonic()
                         if thread_key and msg_doc is not None:
                             with contextlib.suppress(Exception):
@@ -4934,8 +4997,9 @@ class TelegramNotifier:
         try:
             risky = False
             if ("<" in text_str) or (">" in text_str):
-                if (" < " in text_str) or (" > " in text_str) or ("<=" in text_str) or (">=" in text_str) or text_str.strip().endswith(
-                        "<") or text_str.strip().startswith(">"):
+                if (" < " in text_str) or (" > " in text_str) or ("<=" in text_str) or (
+                        ">=" in text_str) or text_str.strip().endswith(
+                    "<") or text_str.strip().startswith(">"):
                     risky = True
                 else:
                     # Ej.: "<64 hace un mes" provocado por el análisis IA
@@ -4946,7 +5010,7 @@ class TelegramNotifier:
                 base_kwargs["parse_mode"] = None
         except Exception:
             pass
-          
+
         max_len = 4096
         if len(text_str) > max_len:
             doc_kwargs: Dict[str, Any] = {"parse_mode": None}
@@ -5659,6 +5723,7 @@ class TelegramNotifier:
                 return _fmt_num(vd)
             except Exception:
                 return _fmt_num(v)
+
         entry_txt = fmtp(entry) if entry is not None else '—'
         tp1_txt = fmtp(tp1_price) if tp1_price is not None else '—'
         tp2_txt = fmtp(tp2_price) if tp2_price is not None else '—'
@@ -5804,8 +5869,8 @@ class TelegramNotifier:
             upnl = None
             try:
                 if entry is not None and cur is not None and qty is not None:
-                    e = float(entry);
-                    c = float(cur);
+                    e = float(entry)
+                    c = float(cur)
                     q = float(qty)
                     if str(side_raw).lower().startswith('short'):
                         upnl = (e - c) * q
@@ -6009,7 +6074,7 @@ class TelegramNotifier:
         return "\n".join(lines)
 
     @staticmethod
-    def fmt_close(ev: dict) -> str:
+    def fmt_close(self, ev: dict) -> str:
         """Formatea el cierre de una posición (HTML).
 
         Añade, si está disponible, un bloque de "Ejecución" similar al de apertura,
