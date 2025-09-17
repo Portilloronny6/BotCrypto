@@ -2245,7 +2245,8 @@ class TelegramNotifier:
             except Exception as e:
                 await msg.answer(f"Error obteniendo estado WS: {e}")
                 return
-            await msg.answer(text)
+            # Usar envío seguro que convierte a .txt si excede 4096 caracteres
+            await self._safe_send(msg.chat.id, text)
 
         # Alias corto
         @self.dp.message(F.text == "/ws")
@@ -2253,9 +2254,11 @@ class TelegramNotifier:
             if not self.get_ws_statuses_text:
                 return
             try:
-                await msg.answer(self.get_ws_statuses_text())
+                text = self.get_ws_statuses_text()
             except Exception:
                 await msg.answer("Error obteniendo estado WS.")
+                return
+            await self._safe_send(msg.chat.id, text)
 
         # Comando manual para publicar Fear & Greed ahora
         @self.dp.message(Command("fng_now"))
