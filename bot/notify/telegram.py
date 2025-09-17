@@ -3369,7 +3369,30 @@ class TelegramNotifier:
                         last_id = None
                     if last_id is not None and "reply_to_message_id" not in send_kwargs:
                         send_kwargs["reply_to_message_id"] = last_id
-                msg = await self._safe_send_once(chat_id, text, send_kwargs)
+                # Fallback: si el mensaje excede el límite de Telegram, enviarlo como .txt
+                try:
+                    text_str = str(text or "")
+                except Exception:
+                    text_str = ""
+                if len(text_str) > 4096:
+                    # Preparar documento en memoria
+                    base_name = thread_key or "mensaje"
+                    safe_base = re.sub(r"[^A-Za-z0-9_.-]", "_", base_name)
+                    if not safe_base:
+                        safe_base = "mensaje"
+                    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                    filename = f"{safe_base}_{timestamp}.txt"
+                    try:
+                        payload = text_str.encode("utf-8")
+                    except Exception:
+                        payload = text_str.encode("utf-8", errors="replace")
+                    document = BufferedInputFile(payload, filename=filename)
+                    # Construir kwargs para documento (sin parse_mode)
+                    doc_kwargs = {k: v for k, v in send_kwargs.items() if k != "parse_mode"}
+                    caption = "El mensaje excedía el límite de 4096 caracteres y se adjunta como archivo de texto."
+                    msg = await self.bot.send_document(chat_id, document=document, caption=caption, **doc_kwargs)
+                else:
+                    msg = await self._safe_send_once(chat_id, text, send_kwargs)
                 self._per_chat_last_send[chat_id] = time.monotonic()
                 # Guardar nuevo último message_id para el hilo
                 if thread_key and msg is not None:
@@ -3415,6 +3438,45 @@ class TelegramNotifier:
                 logging.warning(
                     f"[Telegram] BadRequest enviando a {chat_id} (parse_mode={pmode or 'HTML(default)'}): {err}. Preview='{preview}'")
                 low = err.lower()
+                # Si el mensaje es demasiado largo, enviarlo como archivo de texto
+                if ("message is too long" in low) or ("too long" in low):
+                    try:
+                        text_str = str(text or "")
+                    except Exception:
+                        text_str = ""
+                    base_name = thread_key or "mensaje"
+                    safe_base = re.sub(r"[^A-Za-z0-9_.-]", "_", base_name)
+                    if not safe_base:
+                        safe_base = "mensaje"
+                    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                    filename = f"{safe_base}_{timestamp}.txt"
+                    try:
+                        payload = text_str.encode("utf-8")
+                    except Exception:
+                        payload = text_str.encode("utf-8", errors="replace")
+                    document = BufferedInputFile(payload, filename=filename)
+                    retry_kwargs_doc = dict(kwargs or {})
+                    # aplicar reply_to si corresponde
+                    if thread_key:
+                        with contextlib.suppress(Exception):
+                            last_id = self._last_msg_by_chat_thread.get(chat_id, {}).get(thread_key)
+                            if last_id is not None and "reply_to_message_id" not in retry_kwargs_doc:
+                                retry_kwargs_doc["reply_to_message_id"] = last_id
+                    # asegurar que parse_mode no se pase para documentos
+                    retry_kwargs_doc.pop("parse_mode", None)
+                    caption = "El mensaje excedía el límite de 4096 caracteres y se adjunta como archivo de texto."
+                    try:
+                        msg_doc = await self.bot.send_document(chat_id, document=document, caption=caption, **retry_kwargs_doc)
+                        self._per_chat_last_send[chat_id] = time.monotonic()
+                        if thread_key and msg_doc is not None:
+                            with contextlib.suppress(Exception):
+                                mid_doc = getattr(msg_doc, "message_id", None)
+                                if isinstance(mid_doc, int):
+                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid_doc
+                        return
+                    except Exception as e_doc:
+                        logging.warning(f"[Telegram] Fallback a documento falló para {chat_id}: {e_doc}")
+                        return
                 if "can't parse entities" in low or "can\'t parse entities" in low or "parse entities" in low:
                     # Reintentar una vez sin parse_mode (texto plano)
                     try:
