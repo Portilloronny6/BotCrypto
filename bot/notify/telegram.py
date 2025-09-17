@@ -4859,58 +4859,117 @@ class TelegramNotifier:
             reply_id = None
 
         # Preparar kwargs con autodetección de riesgos de parseo (como en _enqueue)
-        send_kwargs = {"disable_web_page_preview": True}
+        base_kwargs = {"disable_web_page_preview": True}
         if reply_id is not None:
-            send_kwargs["reply_to_message_id"] = reply_id
+            base_kwargs["reply_to_message_id"] = reply_id
+
+        try:
+            text_str = str(text or "")
+        except Exception:
+            text_str = ""
 
         # Si el texto contiene comparadores o patrones problemáticos para HTML, forzar texto plano
         try:
-            t = str(text or "")
             risky = False
-            if ("<" in t) or (">" in t):
-                if (" < " in t) or (" > " in t) or ("<=" in t) or (">=" in t) or t.strip().endswith(
-                        "<") or t.strip().startswith(">"):
+            if ("<" in text_str) or (">" in text_str):
+                if (" < " in text_str) or (" > " in text_str) or ("<=" in text_str) or (">=" in text_str) or text_str.strip().endswith(
+                        "<") or text_str.strip().startswith(">"):
                     risky = True
                 else:
                     # Ej.: "<64 hace un mes" provocado por el análisis IA
                     import re as _re  # usar alias local para evitar sombras
-                    if _re.search(r"<\d", t):
+                    if _re.search(r"<\d", text_str):
                         risky = True
             if risky:
-                send_kwargs["parse_mode"] = None
+                base_kwargs["parse_mode"] = None
         except Exception:
             pass
 
-        # Enviar con fallback si hay errores de entidades HTML
-        try:
-            msg = await self.bot.send_message(chat_id, text, **send_kwargs)
-        except TelegramBadRequest as e:
-            err = str(e)
-            if "parse entities" in err.lower() or "can't parse entities" in err.lower():
-                try:
-                    send_kwargs["parse_mode"] = None
-                    msg = await self.bot.send_message(chat_id, text, **send_kwargs)
-                except Exception:
-                    logging.exception(f"No se pudo enviar mensaje FNG a chat {chat_id} (fallback sin formato)")
-                    return
-            else:
-                logging.exception(f"No se pudo enviar/pinear mensaje FNG a chat {chat_id}")
-                return
-        except Exception:
-            logging.exception(f"No se pudo enviar/pinear mensaje FNG a chat {chat_id}")
-            return
+        def _split_chunks(s: str, limit: int = 4096) -> List[str]:
+            if len(s) <= limit:
+                return [s]
+            chunks: List[str] = []
+            start = 0
+            total = len(s)
+            while start < total:
+                end = min(total, start + limit)
+                chunk = s[start:end]
+                if end < total:
+                    split_at = chunk.rfind("\n")
+                    if split_at < 0:
+                        split_at = chunk.rfind(" ")
+                    if split_at > 0:
+                        end = start + split_at + 1
+                        chunk = s[start:end]
+                chunks.append(chunk)
+                start = end
+            return chunks
 
-        # Guardar último message_id para el hilo y pinear si corresponde
-        if msg is not None:
+        chunks = _split_chunks(text_str, 4096)
+        total_chunks = len(chunks)
+
+        last_mid: Optional[int] = None
+        pin_mid: Optional[int] = None
+
+        for idx, chunk in enumerate(chunks):
+            chunk_kwargs = dict(base_kwargs)
+            if idx > 0:
+                if last_mid is not None:
+                    chunk_kwargs["reply_to_message_id"] = last_mid
+                else:
+                    chunk_kwargs.pop("reply_to_message_id", None)
+            try:
+                msg = await self.bot.send_message(chat_id, chunk, **chunk_kwargs)
+            except TelegramBadRequest as e:
+                err = str(e)
+                if "parse entities" in err.lower() or "can't parse entities" in err.lower():
+                    try:
+                        base_kwargs["parse_mode"] = None
+                        chunk_kwargs["parse_mode"] = None
+                        msg = await self.bot.send_message(chat_id, chunk, **chunk_kwargs)
+                    except Exception:
+                        logging.exception(
+                            "No se pudo enviar fragmento FNG a chat %s (fallback sin formato, parte %s/%s)",
+                            chat_id,
+                            idx + 1,
+                            total_chunks,
+                        )
+                        return
+                else:
+                    logging.exception(
+                        "No se pudo enviar fragmento FNG a chat %s (parte %s/%s)",
+                        chat_id,
+                        idx + 1,
+                        total_chunks,
+                    )
+                    return
+            except Exception:
+                logging.exception(
+                    "No se pudo enviar fragmento FNG a chat %s (parte %s/%s)",
+                    chat_id,
+                    idx + 1,
+                    total_chunks,
+                )
+                return
+
+            if msg is None:
+                return
+
             mid = getattr(msg, "message_id", None)
             if isinstance(mid, int):
-                try:
-                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
-                except Exception:
-                    pass
-                if pin:
-                    with contextlib.suppress(Exception):
-                        await self.bot.pin_chat_message(chat_id, mid, disable_notification=True)
+                last_mid = mid
+                if pin_mid is None:
+                    pin_mid = mid
+
+        # Guardar último message_id para el hilo y pinear si corresponde
+        if last_mid is not None:
+            try:
+                self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = last_mid
+            except Exception:
+                pass
+            if pin and pin_mid is not None:
+                with contextlib.suppress(Exception):
+                    await self.bot.pin_chat_message(chat_id, pin_mid, disable_notification=True)
 
     def _next_0500_utc(self, now: Optional[datetime] = None) -> datetime:
         now = now or datetime.now(timezone.utc)
