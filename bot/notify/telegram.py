@@ -389,6 +389,45 @@ class TelegramNotifier:
         btn_rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=btn_rows)
 
+    @staticmethod
+    def _safe_float(value: Any) -> Optional[float]:
+        """Convierte a float best-effort, devolviendo None si no es posible."""
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _compute_accumulated_pnl(self, ev: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
+        """Obtiene el PnL acumulado (bruto y neto) considerando parciales."""
+
+        meta = ev.get('meta') or {}
+        pnl_base = self._safe_float(ev.get('pnl'))
+        partial_bruto = self._safe_float((meta or {}).get('partial_pnl_bruto')) or 0.0
+        gross_total: Optional[float]
+        if pnl_base is not None:
+            gross_total = float(pnl_base + partial_bruto)
+        elif partial_bruto:
+            gross_total = float(partial_bruto)
+        else:
+            gross_total = None
+
+        pnl_net = self._safe_float(ev.get('pnl_net'))
+        if pnl_net is None and gross_total is not None:
+            fees_total = self._safe_float(ev.get('fees'))
+            if fees_total is None:
+                fees_total = self._safe_float((meta or {}).get('fees_total'))
+            if fees_total is None:
+                fees_total = 0.0
+            partial_fees_total = self._safe_float((meta or {}).get('partial_fees_total')) or 0.0
+            funding = self._safe_float(ev.get('funding'))
+            if funding is None:
+                funding = self._safe_float((meta or {}).get('funding_usdt')) or 0.0
+            pnl_net = float(gross_total - (fees_total + partial_fees_total) + funding)
+
+        return gross_total, pnl_net
+
     def _render_history_page(self, chat_id: int, page: int, per_page: int = 5) -> Tuple[str, InlineKeyboardMarkup]:
         items = list(self.trade_history.get(chat_id, []) or [])
         total = len(items)
@@ -449,6 +488,14 @@ class TelegramNotifier:
                     parts.append(f"Duración: {dur_s}")
                 lines.append("\n".join(parts))
             lines.append(f"Entrada: {entry}  →  Salida: <b>{exitp}</b>")
+            pnl_total, pnl_net_total = self._compute_accumulated_pnl(ev)
+            pnl_disp_val = pnl_total if pnl_total is not None else self._safe_float(pnl)
+            if pnl_disp_val is not None:
+                pnl_disp = _fmt_num(pnl_disp_val)
+            elif pnl is not None:
+                pnl_disp = str(pnl)
+            else:
+                pnl_disp = "?"
             try:
                 tp1_pct = float((meta or {}).get('tp1_pct') or (meta or {}).get('TP1_PCT') or 0.02)
                 tp2_pct = float((meta or {}).get('tp2_pct') or (meta or {}).get('TP2_PCT') or 0.05)
@@ -491,10 +538,12 @@ class TelegramNotifier:
             except Exception:
                 pass
             if pnl_pct is not None:
-                sign = "+" if float(pnl) > 0 else ("" if float(pnl) == 0 else "")
-                lines.append(f"PnL: <b>{pnl} USDT</b>  ({pnl_pct:.2f}%)\nResultado: <b>{outcome}</b>")
+                lines.append(f"PnL: <b>{pnl_disp} USDT</b>  ({pnl_pct:.2f}%)")
             else:
-                lines.append(f"PnL: <b>{pnl} USDT</b>\nResultado: <b>{outcome}</b>")
+                lines.append(f"PnL: <b>{pnl_disp} USDT</b>")
+            if pnl_net_total is not None:
+                lines.append(f"PnL neto: <b>{_fmt_num(pnl_net_total)} USDT</b>")
+            lines.append(f"Resultado: <b>{outcome}</b>")
             lines.append("")
 
         btns: List[List[InlineKeyboardButton]] = []
@@ -5933,8 +5982,16 @@ class TelegramNotifier:
         entry_v = ev.get('entry')
         exit_v = ev.get('exit')
         pnl_v = ev.get('pnl')
+        gross_pnl, pnl_net_calc = self._compute_accumulated_pnl(ev)
+        pnl_disp_val = gross_pnl if gross_pnl is not None else self._safe_float(pnl_v)
+        if pnl_disp_val is not None:
+            pnl_disp = _fmt_num(pnl_disp_val)
+        elif pnl_v is not None:
+            pnl_disp = str(pnl_v)
+        else:
+            pnl_disp = "?"
         lines.append(f"\n💰 Entrada: {entry_v} → Salida: {exit_v}")
-        lines.append(f"📊 PnL (bruto): {pnl_v}")
+        lines.append(f"📊 PnL (bruto): {pnl_disp}")
         # Resultado humano con icono
         try:
             out_up = str(outcome).upper()
@@ -5974,6 +6031,8 @@ class TelegramNotifier:
                 funding = float(fv)
         except Exception:
             funding = None
+        if pnl_net_calc is not None:
+            pnl_net = pnl_net_calc
         if (funding is not None) and (funding > 0):
             # Mostrar sólo si es > 0 como se solicitó
             lines.append(f"\n🏦 Funding: +{funding:.6f} USDT (pagado)")
