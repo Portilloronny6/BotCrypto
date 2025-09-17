@@ -1,3 +1,6 @@
+from decimal import Decimal, ROUND_DOWN, ROUND_UP, InvalidOperation
+
+
 def _fmt_num(x):
     try:
         xf = float(x)
@@ -12,9 +15,6 @@ def _fmt_num(x):
     except Exception:
         return str(x)
 
-
-# Tick-aware rounding helpers
-from decimal import Decimal, ROUND_DOWN, ROUND_UP, InvalidOperation
 
 def round_to_tick(value: float | str | Decimal, tick_size: float | str | Decimal, mode: str = "nearest") -> float:
     """Redondea un precio al tick_size indicado.
