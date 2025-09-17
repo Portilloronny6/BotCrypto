@@ -3452,8 +3452,8 @@ class TelegramNotifier:
                     except Exception:
                         payload = text_str.encode("utf-8", errors="replace")
                     document = BufferedInputFile(payload, filename=filename)
-                    # Construir kwargs para documento (sin parse_mode)
-                    doc_kwargs = {k: v for k, v in send_kwargs.items() if k != "parse_mode"}
+                    # Construir kwargs válidos para documento (sin parse_mode ni opciones de link preview)
+                    doc_kwargs = {k: v for k, v in send_kwargs.items() if k not in ("parse_mode", "disable_web_page_preview", "link_preview_options")}
                     caption = "El mensaje excedía el límite de 4096 caracteres y se adjunta como archivo de texto."
                     msg = await self.bot.send_document(chat_id, document=document, caption=caption, **doc_kwargs)
                 else:
@@ -3527,8 +3527,10 @@ class TelegramNotifier:
                             last_id = self._last_msg_by_chat_thread.get(chat_id, {}).get(thread_key)
                             if last_id is not None and "reply_to_message_id" not in retry_kwargs_doc:
                                 retry_kwargs_doc["reply_to_message_id"] = last_id
-                    # asegurar que parse_mode no se pase para documentos
+                    # asegurar que parse_mode y link preview no se pasen para documentos
                     retry_kwargs_doc.pop("parse_mode", None)
+                    retry_kwargs_doc.pop("disable_web_page_preview", None)
+                    retry_kwargs_doc.pop("link_preview_options", None)
                     caption = "El mensaje excedía el límite de 4096 caracteres y se adjunta como archivo de texto."
                     try:
                         msg_doc = await self.bot.send_document(chat_id, document=document, caption=caption,
@@ -6076,7 +6078,6 @@ class TelegramNotifier:
 
         return "\n".join(lines)
 
-    @staticmethod
     def fmt_close(self, ev: dict) -> str:
         """Formatea el cierre de una posición (HTML).
 
