@@ -2355,10 +2355,6 @@ class App:
                                 for k in ("adx", "adx_trend", "lazybear", "ema_fast", "ema_slow", "lb_color", "price"):
                                     if cond.get(k) is not None:
                                         close_ev[k] = cond.get(k)
-                                # Añadir información de régimen para auditoría de cierre
-                                for k in ("regime_direction", "regime_confidence"):
-                                    if cond.get(k) is not None:
-                                        close_ev[k] = cond.get(k)
                                 meta = close_ev.get("meta") or {}
                                 if isinstance(meta, dict) and meta.get("interval") is None:
                                     meta["interval"] = cond.get("interval") or tf
@@ -2871,17 +2867,9 @@ class App:
             # Si no hay condición aún (warmup), bloquear
             if not cond:
                 return False
-            # Alineación estricta usando régimen: BUY exige UP, SELL exige DOWN, con confianza mínima
-            dir_reg = (cond or {}).get('regime_direction') or (getattr(strat, 'regime', {}) or {}).get('direction')
-            conf = float(
-                (cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
-            thr = 0.3  # umbral de confianza mínima (ajustable)
-            if str(sig_dir).upper() == 'BUY':
-                if dir_reg != 'UP' or conf < thr:
-                    return False
-            elif str(sig_dir).upper() == 'SELL':
-                if dir_reg != 'DOWN' or conf < thr:
-                    return False
+            # Alineación por régimen deshabilitada
+            # (antes: exigía coincidencia de dirección y confianza mínima)
+            pass
         return True
 
     def _mtf_gate_check(self, sym: str, tf: str, sig_dir: str):
@@ -2909,18 +2897,8 @@ class App:
             if not cond:
                 reasons.append(f"Esperando datos en {htf} (warmup)")
                 continue
-            dir_reg = (cond or {}).get('regime_direction') or (getattr(strat, 'regime', {}) or {}).get('direction')
-            conf = float(
-                (cond or {}).get('regime_confidence') or (getattr(strat, 'regime', {}) or {}).get('confidence') or 0.0)
-            thr = 0.3
-            if str(sig_dir).upper() == 'BUY':
-                if dir_reg != 'UP' or conf < thr:
-                    reasons.append(
-                        f"Alineación con {htf}: se requiere UP (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
-            elif str(sig_dir).upper() == 'SELL':
-                if dir_reg != 'DOWN' or conf < thr:
-                    reasons.append(
-                        f"Alineación con {htf}: se requiere DOWN (conf≥{thr:.2f}); actual {dir_reg} (conf={conf:.2f})")
+            # Alineación por régimen deshabilitada: no agregar razones relacionadas con régimen
+            pass
         ok = len(reasons) == 0
         return ok, reasons
 

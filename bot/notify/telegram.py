@@ -5200,13 +5200,6 @@ class TelegramNotifier:
 
         lb_color = sig.get('lb_color')
         lb_line = f"LB = {sig.get('lazybear')}" + (f" ({lb_color})" if lb_color else "")
-        # Régimen (dirección y confianza) si disponible
-        reg_dir = sig.get('regime_direction', 'UNKNOWN')
-        try:
-            rc_val = sig.get('regime_confidence')
-            reg_conf = f"{float(rc_val):.3f}" if rc_val is not None else "?"
-        except Exception:
-            reg_conf = "?"
         signal = sig.get('type', 'SIGNAL')
 
         # Cabecera BUY/SELL (nuevo formato)
@@ -5235,7 +5228,6 @@ class TelegramNotifier:
             f"ADX = {sig.get('adx')}{adx_paren}\n{lb_line}\n"
             f"EMAf = {sig.get('ema_fast')}\n"
             f"EMAs = {sig.get('ema_slow')}\n"
-            f"Régimen = {reg_dir}\n(conf={reg_conf})"
         )
 
         parts = [head]
@@ -6261,14 +6253,6 @@ class TelegramNotifier:
                     ef = str(emaf)
                     es = str(emas)
                 lines.append(f"• EMAf/EMAs: {ef}/{es}")
-            # Régimen (dirección y confianza) si disponible
-            try:
-                rdir = ev.get('regime_direction', 'UNKNOWN')
-                rconf_val = ev.get('regime_confidence')
-                rconf = f"{float(rconf_val):.3f}" if rconf_val is not None else "?"
-                lines.append(f"• Régimen: {rdir} (conf={rconf})")
-            except Exception:
-                pass
         except Exception:
             pass
 

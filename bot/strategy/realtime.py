@@ -340,14 +340,7 @@ class StrategyRT:
         self.close_short = bool(self.close_short or cond_long)
 
     def _regime_allows_signal(self, cond_long: bool, cond_short: bool) -> bool:
-        if not self.regime:
-            return True
-        direction = self.regime.get("direction")
-        confidence = float(self.regime.get("confidence", 0.0))
-        if cond_long and direction == "DOWN" and confidence >= 0.3:
-            return False
-        if cond_short and direction == "UP" and confidence >= 0.3:
-            return False
+        # Bloqueo por régimen deshabilitado: siempre permitir señales
         return True
 
     def _compose_signal(
@@ -374,8 +367,6 @@ class StrategyRT:
             "adx": round(float(snapshot.adx), 4),
             "adx_trend": adx_trend_char(adx_pos_slope, adx_neg_slope),
             "lazybear": round(snapshot.lazybear, 4),
-            "regime_direction": (self.regime or {}).get("direction", "UNKNOWN"),
-            "regime_confidence": (self.regime or {}).get("confidence", 0.0),
             "closed_at": closed_at,
         }
 
@@ -538,9 +529,6 @@ class StrategyRT:
             "lb_color": lb_color,
             "adx_trend": adx_trend,
             "description": description,
-            "regime_direction": (self.regime or {}).get("direction", "UNKNOWN"),
-            "regime_confidence": (self.regime or {}).get("confidence", 0.0),
-            "regime_metrics": (self.regime or {}).get("metrics", {}),
         }
 
     def update_only(self, ohlc: dict) -> None:
