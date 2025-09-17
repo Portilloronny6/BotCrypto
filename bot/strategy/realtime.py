@@ -20,7 +20,7 @@ from bot.indicators.lazybear import LazyBearState
 from bot.utils.helpers import adx_trend_char, price_section
 
 
-@dataclass
+@dataclass(frozen=True)
 class IndicatorSnapshot:
     """Instantánea de valores calculados por los indicadores incrementales."""
 
