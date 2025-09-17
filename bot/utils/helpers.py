@@ -219,8 +219,8 @@ PROFILE_TEST = {
 
 # Catálogo de perfiles
 DEPENDENCY_PROFILES = {
-    'light': PROFILE_LIGHT,
-    'intraday': PROFILE_INTRADAY,
-    'swing': PROFILE_SWING,
-    'test': PROFILE_TEST,
+    'Light': PROFILE_LIGHT,
+    'Intraday': PROFILE_INTRADAY,
+    'Swing': PROFILE_SWING,
+    'Pruebas (no usar)': PROFILE_TEST,
 }
