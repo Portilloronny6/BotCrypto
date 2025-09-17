@@ -19,7 +19,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, \
-    CallbackQuery, FSInputFile, InputMediaPhoto
+    CallbackQuery, FSInputFile, InputMediaPhoto, BufferedInputFile
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
@@ -4884,92 +4884,75 @@ class TelegramNotifier:
                 base_kwargs["parse_mode"] = None
         except Exception:
             pass
-
-        def _split_chunks(s: str, limit: int = 4096) -> List[str]:
-            if len(s) <= limit:
-                return [s]
-            chunks: List[str] = []
-            start = 0
-            total = len(s)
-            while start < total:
-                end = min(total, start + limit)
-                chunk = s[start:end]
-                if end < total:
-                    split_at = chunk.rfind("\n")
-                    if split_at < 0:
-                        split_at = chunk.rfind(" ")
-                    if split_at > 0:
-                        end = start + split_at + 1
-                        chunk = s[start:end]
-                chunks.append(chunk)
-                start = end
-            return chunks
-
-        chunks = _split_chunks(text_str, 4096)
-        total_chunks = len(chunks)
-
-        last_mid: Optional[int] = None
-        pin_mid: Optional[int] = None
-
-        for idx, chunk in enumerate(chunks):
-            chunk_kwargs = dict(base_kwargs)
-            if idx > 0:
-                if last_mid is not None:
-                    chunk_kwargs["reply_to_message_id"] = last_mid
-                else:
-                    chunk_kwargs.pop("reply_to_message_id", None)
+          
+        max_len = 4096
+        if len(text_str) > max_len:
+            doc_kwargs: Dict[str, Any] = {"parse_mode": None}
+            if reply_id is not None:
+                doc_kwargs["reply_to_message_id"] = reply_id
+            base_name = thread_key or "mensaje"
+            safe_base = re.sub(r"[^A-Za-z0-9_.-]", "_", base_name)
+            if not safe_base:
+                safe_base = "mensaje"
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            filename = f"{safe_base}_{timestamp}.txt"
             try:
-                msg = await self.bot.send_message(chat_id, chunk, **chunk_kwargs)
-            except TelegramBadRequest as e:
-                err = str(e)
-                if "parse entities" in err.lower() or "can't parse entities" in err.lower():
-                    try:
-                        base_kwargs["parse_mode"] = None
-                        chunk_kwargs["parse_mode"] = None
-                        msg = await self.bot.send_message(chat_id, chunk, **chunk_kwargs)
-                    except Exception:
-                        logging.exception(
-                            "No se pudo enviar fragmento FNG a chat %s (fallback sin formato, parte %s/%s)",
-                            chat_id,
-                            idx + 1,
-                            total_chunks,
-                        )
-                        return
-                else:
-                    logging.exception(
-                        "No se pudo enviar fragmento FNG a chat %s (parte %s/%s)",
-                        chat_id,
-                        idx + 1,
-                        total_chunks,
-                    )
-                    return
+                payload = text_str.encode("utf-8")
             except Exception:
-                logging.exception(
-                    "No se pudo enviar fragmento FNG a chat %s (parte %s/%s)",
-                    chat_id,
-                    idx + 1,
-                    total_chunks,
-                )
+                payload = text_str.encode("utf-8", errors="replace")
+            document = BufferedInputFile(payload, filename=filename)
+            caption = "El mensaje excedía el límite de 4096 caracteres y se adjunta como archivo de texto."
+            try:
+                msg = await self.bot.send_document(chat_id, document=document, caption=caption, **doc_kwargs)
+            except Exception:
+                logging.exception("No se pudo enviar documento con mensaje largo a chat %s", chat_id)
                 return
-
             if msg is None:
                 return
-
             mid = getattr(msg, "message_id", None)
             if isinstance(mid, int):
-                last_mid = mid
-                if pin_mid is None:
-                    pin_mid = mid
+                try:
+                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                except Exception:
+                    pass
+                if pin:
+                    with contextlib.suppress(Exception):
+                        await self.bot.pin_chat_message(chat_id, mid, disable_notification=True)
+            return
 
-        # Guardar último message_id para el hilo y pinear si corresponde
-        if last_mid is not None:
+        try:
+            msg = await self.bot.send_message(chat_id, text_str, **base_kwargs)
+        except TelegramBadRequest as e:
+            err = str(e)
+            if "parse entities" in err.lower() or "can't parse entities" in err.lower():
+                try:
+                    base_kwargs["parse_mode"] = None
+                    msg = await self.bot.send_message(chat_id, text_str, **base_kwargs)
+                except Exception:
+                    logging.exception(
+                        "No se pudo enviar mensaje a chat %s (fallback sin formato)",
+                        chat_id,
+                    )
+                    return
+            else:
+                logging.exception("No se pudo enviar mensaje a chat %s", chat_id)
+                return
+        except Exception:
+            logging.exception("No se pudo enviar mensaje a chat %s", chat_id)
+            return
+
+        if msg is None:
+            return
+
+        mid = getattr(msg, "message_id", None)
+        if isinstance(mid, int):
             try:
-                self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = last_mid
+                self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
             except Exception:
                 pass
-            if pin and pin_mid is not None:
+            if pin:
                 with contextlib.suppress(Exception):
-                    await self.bot.pin_chat_message(chat_id, pin_mid, disable_notification=True)
+                    await self.bot.pin_chat_message(chat_id, mid, disable_notification=True)
 
     def _next_0500_utc(self, now: Optional[datetime] = None) -> datetime:
         now = now or datetime.now(timezone.utc)
