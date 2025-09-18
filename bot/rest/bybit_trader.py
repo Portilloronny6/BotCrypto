@@ -25,6 +25,7 @@ class BybitTrader:
     """
 
     def __init__(self, api_key: str, api_secret: str, testnet: bool = False, category: str = "linear"):
+        """Crea el cliente HTTP y caches auxiliares para operar en Bybit."""
         self.category = category
         # El cliente HTTP de pybit es síncrono
         self._http = HTTP(api_key=api_key, api_secret=api_secret, testnet=testnet)
@@ -42,12 +43,14 @@ class BybitTrader:
         self._margin_switch_forbidden_logged: bool = False
 
     def set_category(self, category: str):
+        """Actualiza la categoría activa asegurando valores válidos."""
         category = str(category or "spot").lower()
         if category not in ("spot", "linear"):
             raise ValueError("category inválida: use 'spot' o 'linear'")
         self.category = category
 
     def _normalize_tif(self, time_in_force: str | None) -> str:
+        """Normaliza la política time-in-force al formato que espera Bybit."""
         allowed = {
             "GTC": "GTC",
             "IOC": "IOC",
@@ -58,6 +61,7 @@ class BybitTrader:
         return allowed.get(key, "GTC")
 
     def _get_instrument_info(self, symbol: str) -> dict:
+        """Obtiene y cachea la información del instrumento desde Bybit."""
         sym = str(symbol or "").upper()
         key = (str(self.category).lower(), sym)
         if key in self._instrument_cache:
@@ -73,6 +77,7 @@ class BybitTrader:
 
     @staticmethod
     def _floor_to_step(value: float | str | Decimal, step: float | str | Decimal) -> Decimal:
+        """Redondea hacia abajo respetando el tamaño de paso proporcionado."""
         try:
             d = Decimal(str(value))
             s = Decimal(str(step))
@@ -85,6 +90,7 @@ class BybitTrader:
 
     @staticmethod
     def _ceil_to_step(value: float | str | Decimal, step: float | str | Decimal) -> Decimal:
+        """Redondea hacia arriba manteniendo múltiplos válidos del paso."""
         try:
             d = Decimal(str(value))
             s = Decimal(str(step))
@@ -109,6 +115,7 @@ class BybitTrader:
             return Decimal(str(value))
 
     def _adjust_qty_price(self, symbol: str, qty: float, price: float) -> tuple[str, str]:
+        """Ajusta cantidad y precio según los filtros del instrumento."""
         inst = self._get_instrument_info(symbol)
         lot = inst.get("lotSizeFilter", {}) or {}
         pricef = inst.get("priceFilter", {}) or {}
@@ -187,6 +194,7 @@ class BybitTrader:
 
     @staticmethod
     def _count_decimals(value: str | float | Decimal) -> int:
+        """Cuenta los decimales significativos de un valor numérico."""
         try:
             d = Decimal(str(value))
             exp = d.as_tuple().exponent
@@ -696,6 +704,7 @@ class BybitTrader:
 
     # ======== SPOT helpers ========
     def _parse_base_asset(self, symbol: str) -> str:
+        """Extrae la divisa base del par spot indicado."""
         sym = str(symbol or "").upper()
         for q in ("USDT", "USDC", "USD", "BTC", "ETH", "EUR", "TRY"):
             if sym.endswith(q):
@@ -1072,6 +1081,7 @@ class BybitTrader:
             qty_step = "0"
 
         def _ceil_to_step_val(val: float) -> float:
+            """Redondea hacia arriba respetando el tamaño de paso de cantidad."""
             try:
                 s = Decimal(str(qty_step))
                 if s == 0:

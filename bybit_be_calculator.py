@@ -48,18 +48,22 @@ def calc_break_even(entry_price, margin, leverage, entry_type="maker", exit_type
 
 
 def pretty(num, nd=4):
+    """Formatea un número con `nd` decimales."""
     return f"{num:.{nd}f}"
 
 
 def main():
+    """Ejecuta la calculadora interactiva de break-even para Bybit."""
     print("=== Calculadora de Break-Even Bybit (Futuros USDT) ===")
 
     # Entradas con defaults razonables
     def ask_float(prompt, default):
+        """Pide un número flotante con valor por defecto."""
         raw = input(f"{prompt} [{default}]: ").strip()
         return float(raw) if raw else float(default)
 
     def ask_choice(prompt, default, choices=("maker", "taker")):
+        """Solicita una opción válida dentro de `choices`."""
         raw = input(f"{prompt} ({'/'.join(choices)}) [{default}]: ").strip().lower()
         return raw if raw in choices else default
 

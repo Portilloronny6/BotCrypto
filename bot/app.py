@@ -219,6 +219,7 @@ class App:
                     self.trade_workers[sym] = trw
 
     def _get_pm_for(self, chat_id: int) -> PositionManager:
+        """Obtiene (o crea) el gestor de posiciones dedicado al chat indicado."""
         try:
             cid = int(chat_id)
         except Exception:
@@ -226,10 +227,12 @@ class App:
         return self.pm_by_user.setdefault(cid, PositionManager())
 
     def _get_open_positions_for_chat(self, chat_id: int):
+        """Devuelve la lista de posiciones abiertas asociadas al chat."""
         pmu = self._get_pm_for(chat_id)
         return pmu.list_open()
 
     def _get_stats_for_chat(self, chat_id: int):
+        """Recupera las estadísticas consolidada de TP/SL del usuario."""
         pmu = self._get_pm_for(chat_id)
         return pmu.get_stats()
 
@@ -818,6 +821,7 @@ class App:
 
     # ===== Telegram callbacks (configuración avanzada) =====
     async def tg_get_wallet_overview(self) -> Dict[str, Any]:
+        """Obtiene el resumen de billetera para responder a un comando de Telegram."""
         if getattr(self, 'trader', None):
             try:
                 wb = await asyncio.to_thread(self.trader.get_wallet_overview)
@@ -836,6 +840,7 @@ class App:
         results: Dict[str, dict] = {}
 
         async def worker(sym: str):
+            """Aplica el cambio de apalancamiento para un símbolo dentro del lote."""
             try:
                 async with sem:
                     res = await asyncio.to_thread(self.trader.set_leverage, sym, int(leverage))
@@ -858,6 +863,7 @@ class App:
         return results
 
     async def tg_set_market_and_leverage(self, market: str, leverage: int | None) -> Tuple[str, int]:
+        """Actualiza mercado y apalancamiento global a petición desde Telegram."""
         m = str(market or self.cfg.market).lower()
         if m not in {"spot", "linear"}:
             m = "spot"
@@ -1039,6 +1045,7 @@ class App:
         return m
 
     async def tg_set_order_pct(self, pct: float) -> float:
+        """Ajusta el porcentaje de capital a utilizar por operación vía Telegram."""
         try:
             v = float(pct)
         except Exception:
@@ -1095,6 +1102,7 @@ class App:
             return bool(getattr(self.cfg, 'execute_orders', False))
 
     async def tg_get_current_settings(self) -> Dict[str, Any]:
+        """Arma un snapshot de configuración para responder a Telegram."""
         # Valores base desde config
         market = str(self.cfg.market).lower()
         order_pct = float(getattr(self.cfg, 'order_pct', 0.01))
@@ -1166,6 +1174,7 @@ class App:
         # 2) Fallback global si no hay nada detectado en símbolos seguidos
         if not out:
             def _get_all_positions():
+                """Consulta posiciones abiertas en Bybit aplicando múltiples estrategias de fallback."""
                 http = getattr(self.trader, '_http', None)
                 if http is None:
                     return []
@@ -1326,6 +1335,7 @@ class App:
 
         # 4) Formatear resultado con layout alineado
         def _pad_rows(rows: list[tuple[str, str]]) -> list[str]:
+            """Alinea pares clave/valor para mostrarlos como tabla en texto."""
             lw = max((len(k) for k, _ in rows), default=0)
             vw = max((len(v) for _, v in rows), default=0)
             return [f"{k.ljust(lw)} : {v.rjust(vw)}" for k, v in rows]
@@ -1773,6 +1783,7 @@ class App:
             logging.exception("_maybe_execute_signal error")
 
     def _parse_kline_item(self, item, sym: str, tf: str):
+        """Convierte un elemento crudo de kline en tupla OHLC listada."""
         if isinstance(item, (list, tuple)) and len(item) == 7:
             try:
                 _, _, o, h, l, c, t = item
@@ -1789,15 +1800,18 @@ class App:
         return None
 
     def _resolve_subscribers(self, sym: str, tf: str):
+        """Obtiene los chats suscritos al símbolo y timeframe indicados."""
         subs_map = getattr(self.notifier, 'subscriptions', {})
-        if isinstance(subs_map, dict):
-            try:
-                return [cid for cid, s in subs_map.items() if (sym, tf) in s]
-            except Exception:
-                return []
-        return []
+        if not isinstance(subs_map, dict):
+            return []
+        sym_tf = (sym, tf)
+        try:
+            return [cid for cid, subs in subs_map.items() if sym_tf in (subs or set())]
+        except Exception:
+            return []
 
     def _build_order_msg(self, od: dict) -> dict:
+        """Genera un payload compacto para describir una operación ejecutada."""
         if not isinstance(od, dict):
             return {}
         msg = {
@@ -1899,6 +1913,7 @@ class App:
 
             # Nombre del métod en pybit v5 puede ser get_execution_list o get_executions
             def _call():
+                """Intenta invocar el endpoint correspondiente según versión de pybit."""
                 try:
                     if hasattr(http, 'get_execution_list'):
                         return http.get_execution_list(category=cat, symbol=str(symbol).upper(), orderId=order_id)
@@ -2074,6 +2089,7 @@ class App:
             pass
 
     def _need_position_check(self, sig: dict | None, mode: str, market: str, strat) -> bool:
+        """Determina si es necesario validar posiciones abiertas tras la señal."""
         if market != "linear" or mode != "BOTH":
             return False
         if sig is not None:
@@ -2085,6 +2101,7 @@ class App:
 
     async def _execute_signal(self, sym: str, tf: str, sig: dict, price: float, t: int,
                               mode: str, market: str, pos_info: dict | None):
+        """Gestiona la ejecución/remate de la señal según modo y mercado actual."""
         stype = str(sig.get('type', '')).upper()
         # Modo one-way: usar la señal opuesta como CLOSE inmediato
         if mode in ('BUY', 'SELL') and stype != mode:
@@ -2132,6 +2149,7 @@ class App:
 
     async def _handle_no_signal_close(self, sym: str, tf: str, price: float, t: int,
                                       mode: str, market: str, strat, pos_info: dict | None):
+        """Cierra posiciones cuando sólo existen flags de cierre sin señal explícita."""
         if mode != 'BOTH' or market != 'linear':
             return
         cur_side = None
@@ -2147,6 +2165,7 @@ class App:
                                                  "price": float(price), "closed_at": int(t)})
 
     async def _notify_signal_to_users(self, sym: str, tf: str, sig: dict, target_ids: list, strat):
+        """Envía la señal generada a los chats suscritos respetando sus modos."""
         # Enriquecer con lb_color si existe
         try:
             cond_last = getattr(strat, 'last_condition', None)
@@ -2330,6 +2349,7 @@ class App:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _notify_close_to_users(self, sym: str, tf: str, c: float, t: int, strat):
+        """Difunde a los usuarios el cierre de posiciones abierto por la estrategia."""
         if not getattr(self, 'pm_by_user', None):
             return
         trader = getattr(self, 'trader', None)
@@ -2473,6 +2493,7 @@ class App:
             pass
 
     async def _broadcast_condition_if_needed(self, sym: str, tf: str, strat, has_targets: bool):
+        """Difunde la última condición de mercado cuando hay chats interesados."""
         cond = getattr(strat, 'last_condition', None)
         if not cond:
             return
@@ -2695,6 +2716,7 @@ class App:
                 q.task_done()
 
     def _set_reentry_guard(self, sym: str, tf: str, dir_key: str):
+        """Activa la protección de reentrada para símbolo, timeframe y dirección."""
         try:
             self._reentry_block = getattr(self, '_reentry_block', {})
             self._reentry_block[(sym.upper(), str(tf), str(dir_key).upper())] = {
@@ -2704,6 +2726,7 @@ class App:
             pass
 
     def _is_reentry_blocked(self, sym: str, tf: str, dir_key: str) -> bool:
+        """Indica si la guardia de reentrada sigue bloqueando el símbolo."""
         try:
             blk = getattr(self, '_reentry_block', {})
             return (sym.upper(), str(tf), str(dir_key).upper()) in blk
@@ -2712,6 +2735,7 @@ class App:
 
     # ===== Symbol-level entry locks to enforce 1 position per symbol/side =====
     def _set_symbol_entry_lock(self, sym: str, dir_key: str):
+        """Marca un bloqueo por símbolo/dirección para evitar entradas duplicadas."""
         try:
             d = getattr(self, '_symbol_entry_lock', {})
             d[(sym.upper(), str(dir_key).upper())] = {'since': int(time.time())}
@@ -2720,6 +2744,7 @@ class App:
             pass
 
     def _release_symbol_entry_lock(self, sym: str, dir_key: str):
+        """Elimina el bloqueo de entrada asociado al símbolo y dirección."""
         try:
             d = getattr(self, '_symbol_entry_lock', {})
             d.pop((sym.upper(), str(dir_key).upper()), None)
@@ -2728,6 +2753,7 @@ class App:
             pass
 
     def _is_symbol_entry_locked(self, sym: str, dir_key: str) -> bool:
+        """Verifica si el símbolo permanece bloqueado para nuevas entradas."""
         try:
             d = getattr(self, '_symbol_entry_lock', {})
             return (sym.upper(), str(dir_key).upper()) in d
@@ -2760,6 +2786,7 @@ class App:
             return False
 
     def _maybe_clear_reentry_guard(self, sym: str, tf: str, strat, price: float, cond_long: bool, cond_short: bool):
+        """Retira bloqueos de reentrada cuando el precio re-testea zonas claves."""
         try:
             # Permitir reentrada cuando el precio re-testea EMA55 (zona de valor) y hay señal de continuación
             cond = getattr(strat, 'last_condition', {}) or {}
@@ -2791,6 +2818,7 @@ class App:
         return []
 
     def set_symbol_dependency_profile(self, sym: str, name: str) -> bool:
+        """Asigna el perfil de dependencias MTF que debe usar el símbolo."""
         try:
             s = (sym or "").upper()
             n = str(name or "").strip()
@@ -2806,12 +2834,14 @@ class App:
             return False
 
     def get_symbol_dependency_profile(self, sym: str) -> str | None:
+        """Devuelve el nombre del perfil de dependencias asociado al símbolo."""
         try:
             return self.profile_by_symbol.get((sym or "").upper())
         except Exception:
             return None
 
     def get_dependencies_for_symbol(self, sym: str) -> Dict[str, List[str]]:
+        """Obtiene el mapa de dependencias MTF efectivo para el símbolo."""
         try:
             s = (sym or "").upper()
             name = self.profile_by_symbol.get(s)
@@ -2843,12 +2873,14 @@ class App:
             return False
 
     def get_entry_root(self, sym: str) -> str | None:
+        """Recupera el timeframe raíz configurado para las entradas del símbolo."""
         try:
             return self.entry_root_by_symbol.get((sym or "").upper())
         except Exception:
             return None
 
     def _mtf_gate_ok(self, sym: str, tf: str, sig_dir: str) -> bool:
+        """Valida que todas las dependencias MTF apoyen la dirección de la señal."""
         # Reglas de dependencias
         need = self._deps(sym, str(tf))
         if not need:
@@ -2903,6 +2935,7 @@ class App:
         return ok, reasons
 
     def _mtf_active_set(self, sym: str, dir_key: str) -> set[str]:
+        """Recopila las temporalidades cuyos indicadores respaldan la dirección solicitada."""
         active: set[str] = set()
         try:
             for (s, tf2), strat in self.strategies.items():
@@ -3168,6 +3201,7 @@ class App:
         """Devuelve un texto compacto con el estado de los WS para auditoría."""
 
         def _fmt_status(d: Dict[str, Any]) -> str:
+            """Presenta indicadores clave de conexión/latencia en formato legible."""
             if not isinstance(d, dict):
                 return "{}"
             parts = []
@@ -3382,6 +3416,7 @@ class App:
         return m
 
     async def tg_set_trailing_type(self, t_type: str) -> str:
+        """Actualiza el tipo de trailing configurado desde Telegram."""
         try:
             t = str(t_type or '').strip().lower()
         except Exception:
@@ -3398,6 +3433,7 @@ class App:
 
     # === Setters para parámetros de trailing/TPs editables por Telegram ===
     async def tg_set_trail_pct(self, pct: float) -> float:
+        """Ajusta el porcentaje usado en el trailing stop solicitado vía Telegram."""
         try:
             v = float(pct)
         except Exception:
@@ -3412,6 +3448,7 @@ class App:
         return v
 
     async def tg_set_chandelier_k(self, k: float) -> float:
+        """Modifica el multiplicador K del indicador Chandelier por comando de Telegram."""
         try:
             v = float(k)
         except Exception:
@@ -3425,6 +3462,7 @@ class App:
         return v
 
     async def tg_set_chandelier_period(self, p: int) -> int:
+        """Cambios de periodo del Chandelier gestionados desde Telegram."""
         try:
             v = int(p)
         except Exception:
@@ -3438,6 +3476,7 @@ class App:
         return v
 
     async def tg_set_tp1_pct(self, pct: float) -> float:
+        """Define el porcentaje objetivo del TP1 vía Telegram."""
         try:
             v = float(pct)
         except Exception:
@@ -3452,6 +3491,7 @@ class App:
         return v
 
     async def tg_set_tp2_pct(self, pct: float) -> float:
+        """Define el porcentaje objetivo del TP2 con comando Telegram."""
         try:
             v = float(pct)
         except Exception:
@@ -3465,6 +3505,7 @@ class App:
         return v
 
     async def tg_set_tp1_frac(self, frac: float) -> float:
+        """Establece la fracción a cerrar en TP1 según solicitud de Telegram."""
         try:
             v = float(frac)
         except Exception:
@@ -3478,6 +3519,7 @@ class App:
         return v
 
     async def tg_set_tp2_frac(self, frac: float) -> float:
+        """Establece la fracción correspondiente al TP2 desde Telegram."""
         try:
             v = float(frac)
         except Exception:
@@ -3547,15 +3589,19 @@ class App:
             # Inyección de callbacks para motor de alertas
             if getattr(self, 'alerts', None):
                 async def _alerts_add_pct(chat_id: int, sym: str, pct: float):
+                    """Crea una alerta porcentual desde la interfaz de Telegram."""
                     return await self.alerts.add_percent(chat_id, sym, pct, direction='both', repeat=True)
 
                 async def _alerts_add_abs(chat_id: int, sym: str, price: float):
+                    """Registra una alerta a precio fijo solicitada por el usuario."""
                     return await self.alerts.add_absolute(chat_id, sym, price, direction='both')
 
                 async def _alerts_list(chat_id: int):
+                    """Lista todas las alertas del chat para mostrarlas en Telegram."""
                     return self.alerts.list_rules(chat_id)
 
                 async def _alerts_delete(chat_id: int, rule_id: str):
+                    """Elimina una alerta identificada por su ID desde Telegram."""
                     return await self.alerts.remove(chat_id, rule_id)
 
                 setattr(self.notifier, "_alerts_add_pct", _alerts_add_pct)
@@ -3572,12 +3618,15 @@ class App:
                 )
 
                 async def _liq_list(chat_id: int):
+                    """Lista los símbolos de liquidaciones a los que está suscrito el chat."""
                     return self.liquidations.list_for_chat(chat_id)
 
                 async def _liq_subscribe(chat_id: int, sym: str):
+                    """Suscribe al chat a liquidaciones del símbolo proporcionado."""
                     return await self.liquidations.subscribe(chat_id, sym)
 
                 async def _liq_unsubscribe(chat_id: int, sym: str):
+                    """Cancela la suscripción del chat a liquidaciones del símbolo."""
                     return await self.liquidations.unsubscribe(chat_id, sym)
 
                 setattr(self.notifier, "_liq_list", _liq_list)
@@ -3744,6 +3793,7 @@ class App:
             ev.set()
 
     async def _warmup_one(self, category: str, sym: str, interval_code: str, tf: str):
+        """Calienta indicadores de un símbolo/TF cargando histórico reciente."""
         strat = self.strategies[(sym, tf)]
         try:
             candles = await fetch_ohlcv(category, sym, interval_code, limit=self.cfg.warmup_limit)
@@ -3775,6 +3825,7 @@ class App:
             log.warning(f"Warmup falló para {sym} {tf}: {e}")
 
     async def _warmup_all(self):
+        """Ejecuta el proceso de warmup para todas las combinaciones configuradas."""
         if not self.cfg.warmup_enabled:
             return
         category = self.cfg.market  # 'spot' | 'linear' | 'inverse'

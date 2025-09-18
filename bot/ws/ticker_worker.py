@@ -9,7 +9,10 @@ log = logging.getLogger("ws.ticker")
 
 
 class TickerWorker:
+    """Mantiene el stream de ticker para nutrir precios en vivo."""
+
     def __init__(self, market: str, symbol: str, position_callback, ping_every: int, ping_timeout: int):
+        """Inicializa el worker con callbacks y parámetros de conexión."""
         self.market = market
         self.symbol = symbol.upper()
         self.position_callback = position_callback
@@ -22,6 +25,7 @@ class TickerWorker:
         self._mux = None
 
     async def run(self):
+        """Suscribe el tópico y queda en espera hasta que se solicite detener."""
         self._mux = await get_mux(self.market)
         if not self._subscribed:
             await self._mux.subscribe(self.topic, self._on_msg)
@@ -35,6 +39,7 @@ class TickerWorker:
         await self._stop.wait()
 
     async def stop(self):
+        """Anula la suscripción al ticker y marca el evento de parada."""
         if self._subscribed:
             if self._mux is None:
                 self._mux = await get_mux(self.market)
@@ -47,6 +52,7 @@ class TickerWorker:
         self._stop.set()
 
     async def _on_msg(self, msg: Dict[str, Any]):
+        """Transforma ticks entrantes y delega en el callback de posiciones."""
         # Mensaje dict desde pybit
         if not isinstance(msg, dict):
             return
@@ -58,6 +64,7 @@ class TickerWorker:
         items = data if isinstance(data, list) else [data]
 
         def _f(x):
+            """Convierte valores numéricos potencialmente nulos a float."""
             try:
                 return float(x) if x is not None else None
             except Exception:
@@ -80,6 +87,7 @@ class TickerWorker:
             await self.position_callback(self.symbol, last, bid, ask)
 
     def get_status(self) -> Dict[str, Any]:
+        """Expone el estado del stream de ticker según el mux compartido."""
         # Delegar al mux por tópico sin bloquear el loop actual
         stale = max(self.ping_every * 2, 20)
         mux = getattr(self, "_mux", None)

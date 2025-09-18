@@ -18,6 +18,7 @@ class PybitWSMux:
     """
 
     def __init__(self, category: str):
+        """Inicializa la conexión compartida y estructuras de referencia."""
         self.category = str(category)
         if WebSocket is None:
             self._ws = None
@@ -38,6 +39,7 @@ class PybitWSMux:
         self._message_count: Dict[str, int] = {}
 
     async def subscribe(self, topic: str, callback: Callable[[dict], asyncio.Future]):
+        """Suscribe un tópico y registra el callback asíncrono provisto."""
         async with self._lock:
             # Guardar el loop asociado a las suscripciones para despachar desde el hilo de pybit
             try:
@@ -58,6 +60,7 @@ class PybitWSMux:
                     log.warning("Fallo al suscribir %s/%s: %s", self.category, topic, e)
 
     async def unsubscribe(self, topic: str, callback: Optional[Callable] = None):
+        """Reduce la referencia sobre el tópico y se desuscribe cuando no quedan callbacks."""
         async with self._lock:
             if callback is not None and topic in self._callbacks:
                 try:
@@ -84,6 +87,7 @@ class PybitWSMux:
                 self._refcount[topic] = n
 
     def _subscribe_topic(self, topic: str) -> None:
+        """Intenta suscribirse usando los métodos específicos o genéricos de pybit."""
         ws = self._ws
         if ws is None:
             return
@@ -143,6 +147,7 @@ class PybitWSMux:
             raise tried_err
 
     def _unsubscribe_topic(self, topic: str) -> None:
+        """Desuscribe el tópico aplicando las variantes soportadas por pybit."""
         ws = self._ws
         if ws is None:
             return
@@ -164,6 +169,7 @@ class PybitWSMux:
                 continue
 
     def _on_message(self, msg: dict):
+        """Actualiza métricas del tópico y delega el mensaje a los callbacks registrados."""
         # Este callback se ejecuta en hilo interno de pybit. Bridging a asyncio loop.
         try:
             topic = None
@@ -197,6 +203,7 @@ class PybitWSMux:
             pass
 
     def get_topic_status(self, topic: str, stale_limit: float = 40.0) -> Dict[str, object]:
+        """Devuelve indicadores de conexión/latencia para un tópico concreto."""
         now = time.monotonic()
         last = self._last_message_at.get(topic)
         msg_ago = round(now - last, 3) if last is not None else None
@@ -219,6 +226,7 @@ _mux_lock = asyncio.Lock()
 
 
 async def get_mux(category: str) -> PybitWSMux:
+    """Obtiene (o crea) un multiplexor singleton para la categoría indicada."""
     cat = str(category)
     # Acceso rápido sin lock si ya existe
     mux = _muxes.get(cat)

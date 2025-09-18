@@ -2,6 +2,14 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP, InvalidOperation
 
 
 def _fmt_num(x):
+    """Formatea números pequeños con la precisión adecuada para mensajes.
+
+    Args:
+        x: Valor numérico o convertible a número que se desea mostrar.
+
+    Returns:
+        Cadena con el número redondeado a 4, 3 o 2 decimales según su magnitud.
+    """
     try:
         xf = float(x)
         ax = abs(xf)
@@ -122,13 +130,12 @@ def adx_trend_arrow(trend: str) -> str:
         t = str(trend)
     except Exception:
         t = ''
-    if t == '+':
-        return ' ↗'
-    if t == '-':
-        return ' ↘'
-    if t == '≈':
-        return ' ➖'
-    return ''
+    arrow_map = {
+        '+': ' ↗',
+        '-': ' ↘',
+        '≈': ' ➖',
+    }
+    return arrow_map.get(t, '')
 
 
 def ts_to_str(ts: Optional[int]) -> Optional[str]:

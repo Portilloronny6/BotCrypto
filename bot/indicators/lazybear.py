@@ -22,6 +22,7 @@ class LazyBearState:
     """
 
     def __init__(self, length=20, mult=2.0, length_KC=20, mult_KC=1.5):
+        """Inicializa buffers y parámetros para el cálculo iterativo."""
         self.length = length
         self.mult = mult
         self.length_KC = length_KC
@@ -33,6 +34,7 @@ class LazyBearState:
         self.sqz = deque(maxlen=length_KC)
 
     def update(self, high: float, low: float, close: float) -> float:
+        """Incorpora nuevos precios y devuelve la señal suavizada del indicador."""
         # actualiza buffers
         self.h.append(high)
         self.l.append(low)

@@ -8,7 +8,10 @@ log = logging.getLogger("ws.trade")
 
 
 class TradeWorker:
+    """Escucha trades públicos y notifica precios al callback provisto."""
+
     def __init__(self, market: str, symbol: str, trade_callback, ping_every: int, ping_timeout: int):
+        """Configura el worker con stream objetivo y callback consumidor."""
         self.market = market
         self.symbol = symbol.upper()
         self.trade_callback = trade_callback
@@ -20,6 +23,7 @@ class TradeWorker:
         self._mux = None
 
     async def run(self):
+        """Suscribe el stream de trades y espera hasta recibir stop."""
         self._mux = await get_mux(self.market)
         if not self._subscribed:
             await self._mux.subscribe(self.topic, self._on_msg)
@@ -31,6 +35,7 @@ class TradeWorker:
         await self._stop.wait()
 
     async def stop(self):
+        """Desuscribe el tópico y finaliza la espera del loop principal."""
         if self._subscribed:
             if self._mux is None:
                 self._mux = await get_mux(self.market)
@@ -43,6 +48,7 @@ class TradeWorker:
         self._stop.set()
 
     async def _on_msg(self, msg: Dict[str, Any]):
+        """Filtra trades válidos y ejecuta el callback de precio."""
         if not isinstance(msg, dict) or msg.get("topic") != self.topic:
             return
         data = msg.get("data") or []
@@ -60,6 +66,7 @@ class TradeWorker:
             await self.trade_callback(self.symbol, price)
 
     def get_status(self) -> Dict[str, Any]:
+        """Retorna el estado de salud del tópico según el mux compartido."""
         stale = max(self.ping_every * 2, 20)
         mux = getattr(self, "_mux", None)
         if mux is not None:

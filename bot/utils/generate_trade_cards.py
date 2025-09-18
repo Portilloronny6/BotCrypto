@@ -192,6 +192,7 @@ def generate_trade_card_with_icons(
     y = 640
 
     def _fmt_price(p):
+        """Formatea valores numéricos para mostrarlos en la tarjeta de trade."""
         try:
             x = float(p)
             if x < 10:

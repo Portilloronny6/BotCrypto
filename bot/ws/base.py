@@ -27,6 +27,7 @@ class WSWorker:
     """
 
     def __init__(self, url: str, sub_payload: dict, ping_every: int, ping_timeout: int):
+        """Guarda parámetros base e inicializa banderas y métricas."""
         self.url = url
         self.sub_payload = sub_payload
         self.ping_every = ping_every
@@ -43,6 +44,7 @@ class WSWorker:
         self.last_pong_at: Optional[float] = None
 
     async def _heartbeat(self, ws: websockets.WebSocketClientProtocol):
+        """Envía pings periódicos para mantener viva la conexión WS."""
         while not self._stop.is_set() and self._connected.is_set():
             try:
                 await asyncio.sleep(self.ping_every)
@@ -53,9 +55,11 @@ class WSWorker:
                 return
 
     def is_connected(self) -> bool:
+        """Indica si el WebSocket está actualmente marcado como conectado."""
         return self._connected.is_set()
 
     async def wait_connected(self, timeout: Optional[float] = None) -> bool:
+        """Bloquea hasta que la conexión esté disponible o expire el timeout."""
         try:
             await asyncio.wait_for(self._connected.wait(), timeout=timeout)
             return True
@@ -63,8 +67,10 @@ class WSWorker:
             return False
 
     def get_status(self) -> Dict[str, Any]:
+        """Entrega un resumen actualizado del estado del worker."""
         now = time.monotonic()
         def _ago(ts: Optional[float]) -> Optional[float]:
+            """Calcula segundos transcurridos desde una marca temporal."""
             return round(now - ts, 3) if ts is not None else None
 
         # Salud básica: conectado y sin staleness severo de mensajes/pongs
@@ -90,6 +96,7 @@ class WSWorker:
         }
 
     def _maybe_mark_pong(self, raw: Any) -> None:
+        """Detecta respuestas pong en mensajes crudos y actualiza métricas."""
         try:
             if isinstance(raw, (bytes, bytearray)):
                 try:
@@ -112,6 +119,7 @@ class WSWorker:
             pass
 
     async def run(self):
+        """Gestiona el ciclo de conexión, escucha y reconexiones del socket."""
         backoff = 1
         while not self._stop.is_set():
             try:
@@ -179,7 +187,9 @@ class WSWorker:
                 backoff = min(backoff * 2, 30)
 
     async def on_message(self, raw: str):  # override
+        """Hook para que subclases procesen mensajes entrantes."""
         pass
 
     async def stop(self):
+        """Solicita la detención del worker y corta loops auxiliares."""
         self._stop.set()

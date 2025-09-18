@@ -14,6 +14,8 @@ SendToChatThread = Callable[[int, str, str], Awaitable[None]]
 
 @dataclass
 class AlertRule:
+    """Describe una regla de alerta configurable por chat y símbolo."""
+
     id: str
     chat_id: int
     symbol: str
@@ -32,6 +34,8 @@ class AlertRule:
 
 
 class AlertManager:
+    """Gestiona altas, bajas y ejecución de alertas de precio por chat."""
+
     def __init__(
             self,
             allowed_symbols: List[str],
@@ -40,6 +44,15 @@ class AlertManager:
             release_symbol: OnRelease,
             send_to_chat_thread: Optional[SendToChatThread] = None,
     ):
+        """Prepara la instancia validando símbolos y callbacks de envío.
+
+        Args:
+            allowed_symbols: Lista blanca de símbolos disponibles para alertas.
+            send_to_chat: Coroutine que envía mensajes al chat del usuario.
+            retain_symbol: Callback que activa el stream requerido por símbolo.
+            release_symbol: Callback que libera el stream cuando ya no se usa.
+            send_to_chat_thread: Callback opcional para enviar usando hilos por chat.
+        """
         # Limitar a los símbolos soportados explícitamente
         base_allowed = set(s.upper() for s in (allowed_symbols or []))
         supported = DEFAULT_SYMBOLS_SET
@@ -57,18 +70,21 @@ class AlertManager:
         self._symbol_refs: Dict[str, int] = {}
 
     def list_rules(self, chat_id: int) -> List[AlertRule]:
+        """Recupera todas las reglas registradas para un chat concreto."""
         out: List[AlertRule] = []
         for sym, lst in self.rules_by_chat.get(chat_id, {}).items():
             out.extend(lst)
         return out
 
     async def _retain(self, sym: str):
+        """Incrementa el uso del símbolo y solicita su stream si es necesario."""
         sym = sym.upper()
         if self._symbol_refs.get(sym, 0) == 0:
             await self._retain_symbol(sym)
         self._symbol_refs[sym] = self._symbol_refs.get(sym, 0) + 1
 
     async def _release(self, sym: str):
+        """Reduce el contador de referencias y libera el stream cuando llega a cero."""
         sym = sym.upper()
         if self._symbol_refs.get(sym, 0) <= 0:
             return
@@ -79,6 +95,18 @@ class AlertManager:
 
     async def add_percent(self, chat_id: int, symbol: str, pct: float, direction: str = 'both',
                           repeat: bool = True) -> AlertRule:
+        """Crea una alerta por porcentaje de variación de precio.
+
+        Args:
+            chat_id: Identificador del chat propietario de la alerta.
+            symbol: Símbolo sobre el que se monitorea el precio.
+            pct: Porcentaje de cambio que dispara la alerta.
+            direction: Orientación del movimiento válido ('both', 'up', 'down').
+            repeat: Indica si la alerta se reancla tras dispararse.
+
+        Returns:
+            La regla de alerta creada listo para guardar o mostrar.
+        """
         sym = symbol.upper()
         if sym not in self.allowed:
             raise ValueError(f"Símbolo no permitido para alertas: {sym}")
@@ -98,6 +126,18 @@ class AlertManager:
 
     async def add_absolute(self, chat_id: int, symbol: str, price: float, direction: str = 'both',
                            repeat: bool = True) -> AlertRule:
+        """Registra una alerta por cruce de precio absoluto.
+
+        Args:
+            chat_id: Identificador del chat dueño de la alerta.
+            symbol: Mercado monitoreado.
+            price: Precio objetivo a vigilar.
+            direction: Dirección del cruce admitido.
+            repeat: Si se vuelve a utilizar tras activarse.
+
+        Returns:
+            La regla creada, con bandera one-shot ajustada según `repeat`.
+        """
         sym = symbol.upper()
         if sym not in self.allowed:
             raise ValueError(f"Símbolo no permitido para alertas: {sym}")
@@ -116,6 +156,11 @@ class AlertManager:
         return rule
 
     async def remove(self, chat_id: int, rule_id: str) -> bool:
+        """Elimina una alerta específica y gestiona los streams asociados.
+
+        Returns:
+            True si la regla existía y se eliminó.
+        """
         m = self.rules_by_chat.get(chat_id) or {}
         removed = False
         for sym, lst in list(m.items()):
@@ -137,12 +182,14 @@ class AlertManager:
         return removed
 
     async def remove_all_for_chat(self, chat_id: int):
+        """Borra todas las alertas del chat y libera los símbolos sin uso."""
         by_sym = self.rules_by_chat.pop(chat_id, {})
         for sym in list(by_sym.keys()):
             if not any(sym in (v or {}) for v in self.rules_by_chat.values()):
                 await self._release(sym)
 
     async def on_price(self, symbol: str, price: float):
+        """Evalúa reglas activas cuando llega un nuevo precio para un símbolo."""
         sym = symbol.upper()
         now = time.time()
         prev = self._last_price.get(sym)
@@ -161,6 +208,7 @@ class AlertManager:
                         continue
 
     async def _check_percent(self, r: AlertRule, price: float, now: float):
+        """Valida y dispara alertas porcentuales en función del precio actual."""
         if r.anchor_price is None:
             r.anchor_price = price
             r.steps_hit = 0
@@ -185,6 +233,7 @@ class AlertManager:
 
         # Formateo amigable para precios
         def _fmt(v):
+            """Formatea valores numéricos evitando ceros sobrantes."""
             try:
                 fv = float(v)
                 if fv >= 1:
@@ -227,6 +276,7 @@ class AlertManager:
             r.steps_hit = k
 
     async def _check_absolute(self, r: AlertRule, prev: Optional[float], price: float, now: float):
+        """Gestiona alertas por cruce de precio absoluto."""
         if r.one_shot_done and not r.repeat:
             return
         if prev is None:
@@ -249,6 +299,7 @@ class AlertManager:
             r.one_shot_done = True
 
     async def _send(self, chat_id: int, symbol: str, text: str, rule_id: Optional[str] = None):
+        """Envía la notificación al chat usando hilo dedicado si está disponible."""
         sym = (symbol or "").upper()
         sender_thread = getattr(self, "_send_to_chat_thread", None)
         if callable(sender_thread):

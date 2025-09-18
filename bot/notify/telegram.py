@@ -224,10 +224,12 @@ class TelegramNotifier:
         return base
 
     def _build_symbols_kb(self, chat_id: Optional[int] = None) -> InlineKeyboardMarkup:
+        """Helper para construir símbolos teclado."""
         rows: List[List[InlineKeyboardButton]] = []
         row: List[InlineKeyboardButton] = []
 
         def _sym_has_active_tf(sym: str) -> bool:
+            """Helper para símbolo tiene activo timeframe."""
             getter = getattr(self, "get_kline_status_for_symbol", None)
             try:
                 if callable(getter):
@@ -262,6 +264,7 @@ class TelegramNotifier:
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _build_tf_kb(self, sym: Optional[str] = None) -> InlineKeyboardMarkup:
+        """Helper para construir timeframe teclado."""
         active_tfs: Set[str] = set()
         if sym:
             getter = getattr(self, "get_kline_status_for_symbol", None)
@@ -288,6 +291,7 @@ class TelegramNotifier:
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _build_mode_kb(self, current_mode: str, current_market: str) -> InlineKeyboardMarkup:
+        """Helper para construir mode teclado."""
         cur = (current_mode or "BUY").upper()
         mkt_in = (current_market or "SPOT").upper()
         mkt = "FUTUROS" if mkt_in in ("LINEAR", "FUTUROS") else "SPOT"
@@ -307,6 +311,7 @@ class TelegramNotifier:
             inline_keyboard=[row1, row2, [InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]])
 
     def _build_leverage_kb(self, current_lev: int) -> InlineKeyboardMarkup:
+        """Helper para construir apalancamiento teclado."""
         options = [5, 10, 20]
         row: List[InlineKeyboardButton] = []
         for x in options:
@@ -324,6 +329,7 @@ class TelegramNotifier:
 
     def _build_config_pct_kb(self, current_pct: float, exec_enabled: bool, market: str,
                              margin_mode: Optional[str]) -> InlineKeyboardMarkup:
+        """Helper para construir config porcentaje teclado."""
         choices = [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.50, 1.00]
         rows: List[List[InlineKeyboardButton]] = []
         row: List[InlineKeyboardButton] = []
@@ -351,6 +357,7 @@ class TelegramNotifier:
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _fmt_margin_label(self, mode: Optional[str]) -> str:
+        """Helper para formatear margin label."""
         try:
             m = str(mode or "").upper()
             if "PORTFOLIO" in m:
@@ -366,6 +373,7 @@ class TelegramNotifier:
             return "UNKNOWN"
 
     def _render_subs_view(self, chat_id: int, market: Optional[str] = None) -> Tuple[str, InlineKeyboardMarkup]:
+        """Helper para render suscripciones view."""
         subs = self.subscriptions.get(chat_id, set())
         if not subs:
             text = "No tienes planes activas. Usa 🎯 operar para agregarlas."
@@ -432,6 +440,7 @@ class TelegramNotifier:
         return gross_total, pnl_net
 
     def _render_history_page(self, chat_id: int, page: int, per_page: int = 5) -> Tuple[str, InlineKeyboardMarkup]:
+        """Helper para render historial page."""
         items = list(self.trade_history.get(chat_id, []) or [])
         total = len(items)
         if total == 0:
@@ -562,6 +571,7 @@ class TelegramNotifier:
         return "\n".join(lines).strip(), InlineKeyboardMarkup(inline_keyboard=btns)
 
     def _build_mc_toggle_kb(self, cid: int) -> InlineKeyboardMarkup:
+        """Helper para construir mc toggle teclado."""
         enabled = bool(self.user_market_updates_enabled.get(cid, False))
         label = "🔕 Desactivar" if enabled else "🔔 Activar"
         return InlineKeyboardMarkup(inline_keyboard=[
@@ -570,6 +580,7 @@ class TelegramNotifier:
         ])
 
     async def _get_settings_overview(self) -> Tuple[str, InlineKeyboardMarkup, Dict[str, Any], Dict[str, float]]:
+        """Helper para obtener settings resumen."""
         wallet = await self._fetch_wallet_overview()
         settings = await self._fetch_current_settings()
         pct = float(settings.get("order_pct", 0.01))
@@ -600,6 +611,7 @@ class TelegramNotifier:
         return text, kb, settings, wallet
 
     async def _get_trailing_settings_content(self) -> Tuple[str, InlineKeyboardMarkup, Dict[str, Any]]:
+        """Helper para obtener trailing settings content."""
         settings = await self._fetch_current_settings()
         ttype = str(settings.get("trailing_type", "percent")).lower()
         trail_pct = float(settings.get("trail_pct", 0.015))
@@ -734,6 +746,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("sym:"))
         async def handle_sym(call: CallbackQuery):
+            """Realiza la operación handle símbolo."""
             sym = call.data.split(":", 1)[1].upper()
             chat_id = call.message.chat.id if call.message else call.from_user.id
             prev = chat_id in self.chat_ids
@@ -780,6 +793,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("SYMPROFILE:"))
         async def handle_symprofile(call: CallbackQuery):
+            """Realiza la operación handle symprofile."""
             name = call.data.split(":", 1)[1]
             chat_id = call.message.chat.id if call.message else call.from_user.id
             sym = self._pending_symbol.get(chat_id)
@@ -853,6 +867,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "SYMPROFILE_USE_CUR")
         async def handle_symprofile_use_cur(call: CallbackQuery):
+            """Realiza la operación handle symprofile use cur."""
             chat_id = call.message.chat.id if call.message else call.from_user.id
             sym = self._pending_symbol.get(chat_id)
             if not sym:
@@ -906,6 +921,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("SYMENTRY:"))
         async def handle_symentry(call: CallbackQuery):
+            """Realiza la operación handle symentry."""
             tf_root = call.data.split(":", 1)[1]
             chat_id = call.message.chat.id if call.message else call.from_user.id
             sym = self._pending_symbol.get(chat_id)
@@ -950,6 +966,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("tf:"))
         async def handle_tf(call: CallbackQuery):
+            """Realiza la operación handle timeframe."""
             tf_internal = call.data.split(":", 1)[1]
             chat_id = call.message.chat.id if call.message else call.from_user.id
             sym = self._pending_symbol.get(chat_id)
@@ -1034,6 +1051,7 @@ class TelegramNotifier:
         @self.dp.message(F.text == "🎛 Modo")
         async def handle_mode_btn(msg: Message):
             # Mostrar el modo por USUARIO y el mercado actual
+            """Realiza la operación handle mode btn."""
             chat_id = msg.chat.id
             cur = str(self.user_modes.get(chat_id, "BUY")).upper()
             mkt = "spot"
@@ -1050,6 +1068,7 @@ class TelegramNotifier:
 
         @self.dp.message(Command("mode"))
         async def handle_mode_cmd(msg: Message):
+            """Realiza la operación handle mode cmd."""
             chat_id = msg.chat.id
             cur = str(self.user_modes.get(chat_id, "BUY")).upper()
             mkt = "spot"
@@ -1066,6 +1085,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("MODE:"))
         async def handle_mode_select(call: CallbackQuery):
+            """Realiza la operación handle mode select."""
             try:
                 mode = call.data.split(":", 1)[1].upper()
             except Exception:
@@ -1107,6 +1127,7 @@ class TelegramNotifier:
         @self.dp.message(Command("set_profile"))
         async def handle_set_profile(msg: Message):
             # Uso: /set_profile SYMBOL PROFILE
+            """Realiza la operación handle ajustar perfil."""
             try:
                 parts = (msg.text or "").strip().split()
                 if len(parts) != 3:
@@ -1132,6 +1153,7 @@ class TelegramNotifier:
         @self.dp.message(Command("get_profile"))
         async def handle_get_profile(msg: Message):
             # Uso: /get_profile SYMBOL
+            """Realiza la operación handle obtener perfil."""
             try:
                 parts = (msg.text or "").strip().split()
                 if len(parts) != 2:
@@ -1151,6 +1173,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("MARKET:"))
         async def handle_market_select(call: CallbackQuery):
+            """Realiza la operación handle mercado select."""
             try:
                 cat = call.data.split(":", 1)[1]
             except Exception:
@@ -1215,6 +1238,7 @@ class TelegramNotifier:
         @self.dp.callback_query(F.data.startswith("MARKETCONFIRM:"))
         async def handle_market_confirm(call: CallbackQuery):
             # Confirmación para cerrar conexiones/posiciones y volver al menú
+            """Realiza la operación handle mercado confirm."""
             try:
                 cat = call.data.split(":", 1)[1]
             except Exception:
@@ -1292,11 +1316,13 @@ class TelegramNotifier:
         # ==============================
         @self.dp.message(Command("trailing"))
         async def handle_trailing_cmd(msg: Message):
+            """Realiza la operación handle trailing cmd."""
             txt, kb, _ = await self._get_trailing_settings_content()
             await msg.answer(txt, reply_markup=kb)
 
         @self.dp.callback_query(F.data.startswith("TRAILTYPE:"))
         async def handle_trailing_type(call: CallbackQuery):
+            """Realiza la operación handle trailing tipo."""
             try:
                 ttype = call.data.split(":", 1)[1].lower()
             except Exception:
@@ -1321,6 +1347,7 @@ class TelegramNotifier:
         @self.dp.callback_query(F.data.startswith("TPADJ:"))
         async def handle_tpadj(call: CallbackQuery):
             # Formato: TPADJ:param:delta
+            """Realiza la operación handle tpadj."""
             try:
                 _, param, delta_s = call.data.split(":", 2)
             except Exception:
@@ -1383,6 +1410,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("LEV:"))
         async def handle_lev_select(call: CallbackQuery):
+            """Realiza la operación handle lev select."""
             try:
                 lev = int(call.data.split(":", 1)[1])
             except Exception:
@@ -1403,12 +1431,14 @@ class TelegramNotifier:
 
         @self.dp.message(F.text == "⚙️ Ajustes")
         async def handle_settings(msg: Message):
+            """Realiza la operación handle settings."""
             text, kb, _, _ = await self._get_settings_overview()
             await msg.answer(text, reply_markup=kb)
 
         @self.dp.callback_query(F.data == "CFG:TRAIL")
         async def handle_cfg_trail(call: CallbackQuery):
             # Mostrar la misma tarjeta de Trailing/TPs que /trailing pero desde Ajustes
+            """Realiza la operación handle cfg trailing."""
             txt, kb, _ = await self._get_trailing_settings_content()
             try:
                 if call.message:
@@ -1419,6 +1449,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("PCT:"))
         async def handle_pct_select(call: CallbackQuery):
+            """Realiza la operación handle porcentaje select."""
             try:
                 pct = float(call.data.split(":", 1)[1])
             except Exception:
@@ -1438,6 +1469,7 @@ class TelegramNotifier:
         @self.dp.callback_query(F.data == "EXEC:TOGGLE")
         async def handle_exec_toggle(call: CallbackQuery):
             # Leer estado actual y alternar
+            """Realiza la operación handle exec toggle."""
             cur_exec = False
             if self.get_current_settings:
                 with contextlib.suppress(Exception):
@@ -1468,6 +1500,7 @@ class TelegramNotifier:
         @self.dp.callback_query(F.data == "MARGIN:TOGGLE")
         async def handle_margin_toggle(call: CallbackQuery):
             # Leer estado y alternar entre isolated/cross
+            """Realiza la operación handle margin toggle."""
             cur_mode = "isolated"
             mkt = "spot"
             if self.get_current_settings:
@@ -1496,6 +1529,7 @@ class TelegramNotifier:
         # ==============================
         @self.dp.message(F.text == "📈 Condiciones")
         async def handle_mc_pref(msg: Message):
+            """Realiza la operación handle mc pref."""
             chat_id = msg.chat.id
             enabled = bool(self.user_market_updates_enabled.get(chat_id, False))
             status = "ACTIVADAS ✅" if enabled else "DESACTIVADAS ⛔️"
@@ -1507,6 +1541,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "MC:TOGGLE")
         async def handle_mc_toggle(call: CallbackQuery):
+            """Realiza la operación handle mc toggle."""
             chat_id = call.message.chat.id if call.message else call.from_user.id
             cur = bool(self.user_market_updates_enabled.get(chat_id, True))
             new_val = not cur
@@ -1701,6 +1736,7 @@ class TelegramNotifier:
                 pass
 
             def _build_positions_kb(pos_list: List[Any]) -> Optional[InlineKeyboardMarkup]:
+                """Helper para construir posiciones teclado."""
                 try:
                     if not pos_list:
                         return None
@@ -1745,6 +1781,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("pos:close:"))
         async def handle_pos_close(call: CallbackQuery):
+            """Realiza la operación handle pos cerrar."""
             try:
                 _, _, sym, tf = call.data.split(":", 3)
             except Exception:
@@ -1765,6 +1802,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("pos:confirm:"))
         async def handle_pos_confirm(call: CallbackQuery):
+            """Realiza la operación handle pos confirm."""
             if not self.close_user_position:
                 await call.answer("Cierre no disponible", show_alert=True)
                 return
@@ -2033,12 +2071,14 @@ class TelegramNotifier:
 
         @self.dp.message(F.text == "🕘 Hist")
         async def handle_history(msg: Message):
+            """Realiza la operación handle historial."""
             chat_id = msg.chat.id
             text, kb = self._render_history_page(chat_id, page=1, per_page=5)
             await msg.answer(text, reply_markup=kb)
 
         @self.dp.callback_query(F.data.startswith("hist:"))
         async def handle_history_page(call: CallbackQuery):
+            """Realiza la operación handle historial page."""
             try:
                 _, page_str = call.data.split(":", 1)
                 page = int(page_str)
@@ -2055,6 +2095,7 @@ class TelegramNotifier:
 
         @self.dp.message(F.text == "/stats")
         async def handle_stats_command(msg: Message):
+            """Realiza la operación handle estadísticas command."""
             if not self.get_stats:
                 await msg.answer("No hay soporte para estadísticas en este bot.")
                 return
@@ -2068,6 +2109,7 @@ class TelegramNotifier:
         # --- Comando para enviar una tarjeta de trade genérica ---
         @self.dp.message(Command("tradecard"))
         async def handle_tradecard(msg: Message):
+            """Realiza la operación handle tradecard."""
             try:
                 now = int(time.time())
                 ev_demo = {
@@ -2095,11 +2137,13 @@ class TelegramNotifier:
         # Alias más corto
         @self.dp.message(Command("card"))
         async def handle_card_alias(msg: Message):
+            """Realiza la operación handle tarjeta alias."""
             await handle_tradecard(msg)
 
         # Comando para generar gráficos de velas
         @self.dp.message(Command("charts"))
         async def handle_charts(msg: Message):
+            """Realiza la operación handle charts."""
             chat_id = msg.chat.id
 
             # Extraer argumentos (lo que va después del comando)
@@ -2113,6 +2157,7 @@ class TelegramNotifier:
 
             # Helper para normalizar y validar timeframe
             def _norm_tf(tf_raw: str | None) -> str | None:
+                """Helper para norm timeframe."""
                 if not tf_raw:
                     return None
                 tf = str(tf_raw).strip().lower()
@@ -2232,11 +2277,13 @@ class TelegramNotifier:
         # Alias en español
         @self.dp.message(Command("graficas"))
         async def handle_graficas(msg: Message):
+            """Realiza la operación handle graficas."""
             await handle_charts(msg)
 
         # Comando oculto de auditoría: estado de WebSockets
         @self.dp.message(Command("ws_status"))
         async def handle_ws_status_cmd(msg: Message):
+            """Realiza la operación handle ws estado cmd."""
             if not self.get_ws_statuses_text:
                 await msg.answer("Comando no disponible.")
                 return
@@ -2251,6 +2298,7 @@ class TelegramNotifier:
         # Alias corto
         @self.dp.message(F.text == "/ws")
         async def handle_ws_alias(msg: Message):
+            """Realiza la operación handle ws alias."""
             if not self.get_ws_statuses_text:
                 return
             try:
@@ -2263,6 +2311,7 @@ class TelegramNotifier:
         # Comando manual para publicar Fear & Greed ahora
         @self.dp.message(Command("fng_now"))
         async def handle_fng_now(msg: Message):
+            """Realiza la operación handle fear and greed now."""
             try:
                 await self._post_fng_broadcasts(only_chat_id=msg.chat.id)
             except Exception as e:
@@ -2272,6 +2321,7 @@ class TelegramNotifier:
         # Comando on-demand para obtener la condición de mercado actual
         @self.dp.message(Command("cond"))
         async def handle_cond_now(msg: Message):
+            """Realiza la operación handle cond now."""
             try:
                 text = (msg.text or "").strip()
                 # Quitar "/cond" o "/cond@Bot" del inicio
@@ -2546,6 +2596,7 @@ class TelegramNotifier:
         # Comando para listar last_condition de todos los símbolos/TF activos
         @self.dp.message(Command("cond_all"))
         async def handle_cond_all(msg: Message):
+            """Realiza la operación handle cond all."""
             try:
                 getter = getattr(self, 'get_all_last_conditions', None)
                 if not callable(getter):
@@ -2564,6 +2615,7 @@ class TelegramNotifier:
 
                     # Ordenar tfs por prioridad
                     def _tf_key(x: str):
+                        """Helper para timeframe key."""
                         try:
                             return (tf_order.index(x), x)
                         except ValueError:
@@ -2586,6 +2638,7 @@ class TelegramNotifier:
 
         @self.dp.message(F.text == "🧾 Planes")
         async def handle_list_subscriptions(msg: Message):
+            """Realiza la operación handle listar subscriptions."""
             chat_id = msg.chat.id
             mkt = "spot"
             if self.get_current_settings:
@@ -2598,6 +2651,7 @@ class TelegramNotifier:
         # Navegación hacia atrás y cancelación de suscripciones
         @self.dp.callback_query(F.data == "back:main")
         async def handle_back_main(call: CallbackQuery):
+            """Realiza la operación handle back main."""
             try:
                 if call.message:
                     await call.message.edit_text("⬅️ Volviste al menú principal. Usa los botones de abajo.")
@@ -2607,6 +2661,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "back:symbols")
         async def handle_back_symbols(call: CallbackQuery):
+            """Realiza la operación handle back símbolos."""
             chat_id = call.message.chat.id if call.message else call.from_user.id
             # Limpiar símbolo pendiente para re-selección
             with contextlib.suppress(Exception):
@@ -2620,6 +2675,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "back:mode")
         async def handle_back_mode(call: CallbackQuery):
+            """Realiza la operación handle back mode."""
             chat_id = call.message.chat.id if call.message else call.from_user.id
             # Modo actual del usuario (BOTH/BUY/SELL)
             try:
@@ -2644,6 +2700,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("unsub:"))
         async def handle_unsub(call: CallbackQuery):
+            """Realiza la operación handle unsub."""
             parts = call.data.split(":", 2)
             if len(parts) < 3:
                 await call.answer("Formato inválido", show_alert=True)
@@ -2721,6 +2778,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "unsuball")
         async def handle_unsub_all(call: CallbackQuery):
+            """Realiza la operación handle unsub all."""
             chat_id = call.message.chat.id if call.message else call.from_user.id
             removed = list(self.subscriptions.pop(chat_id, set()))
             if self.on_unsubscribe:
@@ -2842,6 +2900,7 @@ class TelegramNotifier:
         _pending_alert: Dict[int, Dict[str, str]] = {}
 
         def _build_alerts_symbols_kb() -> InlineKeyboardMarkup:
+            """Helper para construir alertas símbolos teclado."""
             rows: List[List[InlineKeyboardButton]] = []
             row: List[InlineKeyboardButton] = []
             for i, s in enumerate(syms_alerts, start=1):
@@ -2865,14 +2924,17 @@ class TelegramNotifier:
 
         @self.dp.message(Command("alerts"))
         async def _alerts_menu(msg: Message):
+            """Helper para alertas menu."""
             await msg.answer("Elige el par para la alerta:", reply_markup=_build_alerts_symbols_kb())
 
         @self.dp.message(F.text == "🔔 Alertas")
         async def _alerts_menu_btn(msg: Message):
+            """Helper para alertas menu btn."""
             await _alerts_menu(msg)
 
         @self.dp.callback_query(F.data.startswith("ALP_PICK:"))
         async def _alerts_pick_symbol(call: CallbackQuery):
+            """Helper para alertas pick símbolo."""
             try:
                 sym = call.data.split(":", 1)[1]
             except Exception:
@@ -2898,6 +2960,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "ALP_MENU")
         async def _alerts_menu_back(call: CallbackQuery):
+            """Helper para alertas menu back."""
             try:
                 if call.message:
                     await call.message.edit_text("Elige el par para la alerta:",
@@ -2911,6 +2974,7 @@ class TelegramNotifier:
         # ==============================
         def _build_liq_kb(cid: int) -> InlineKeyboardMarkup:
             # Obtener suscripciones actuales del chat
+            """Helper para construir liq teclado."""
             liq_list = []
             getter = getattr(self, "_liq_list", None)
             try:
@@ -2939,6 +3003,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "LQ_MENU")
         async def _liq_menu(call: CallbackQuery):
+            """Helper para liq menu."""
             cid = call.message.chat.id if call.message else call.from_user.id
             # Construir teclado con indicadores de estado
             getter = getattr(self, "_liq_list", None)
@@ -2978,6 +3043,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("LQ_TOGGLE:"))
         async def _liq_toggle(call: CallbackQuery):
+            """Helper para liq toggle."""
             try:
                 sym = call.data.split(":", 1)[1]
             except Exception:
@@ -3016,6 +3082,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "LQ_LIST")
         async def _liq_list(call: CallbackQuery):
+            """Helper para liq listar."""
             cid = call.message.chat.id if call.message else call.from_user.id
             getter = getattr(self, "_liq_list", None)
             if not getter:
@@ -3036,6 +3103,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "ALP_HELP")
         async def _alerts_help(call: CallbackQuery):
+            """Helper para alertas help."""
             help_text = "\n".join([
                 "<b>Cómo funcionan las alertas</b>",
                 "",
@@ -3076,6 +3144,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "ALP_LIST")
         async def _alerts_list_cb(call: CallbackQuery):
+            """Helper para alertas listar cb."""
             cid = call.message.chat.id if call.message else call.from_user.id
             lister = getattr(self, "_alerts_list", None)
             if not lister:
@@ -3095,6 +3164,7 @@ class TelegramNotifier:
                 get_lp = getattr(self, "_get_last_price", None)
 
                 def _fmt(v):
+                    """Helper para formatear."""
                     try:
                         fv = float(v)
                         if fv >= 1:
@@ -3154,6 +3224,7 @@ class TelegramNotifier:
 
         @self.dp.message(Command("alerts_add_pct"))
         async def _alerts_add_pct_cmd(msg: Message):
+            """Helper para alertas add porcentaje cmd."""
             if not syms_alerts:
                 return await msg.answer("No hay símbolos soportados para alertas.")
             buttons = [InlineKeyboardButton(text=symbol_to_display(s), callback_data=f"ALP_SYM:{s}:pct") for s in
@@ -3163,6 +3234,7 @@ class TelegramNotifier:
 
         @self.dp.message(Command("alerts_add_abs"))
         async def _alerts_add_abs_cmd(msg: Message):
+            """Helper para alertas add abs cmd."""
             if not syms_alerts:
                 return await msg.answer("No hay símbolos soportados para alertas.")
             buttons = [InlineKeyboardButton(text=s, callback_data=f"ALP_SYM:{s}:abs") for s in syms_alerts]
@@ -3171,6 +3243,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("ALP_SYM:"))
         async def _alerts_symbol_pick(call: CallbackQuery):
+            """Helper para alertas símbolo pick."""
             try:
                 _, sym, mode = call.data.split(":", 2)
             except Exception:
@@ -3206,6 +3279,7 @@ class TelegramNotifier:
 
         @self.dp.message(F.text.regexp(r"^-?\d+(?:[.,]\d+)?$"))
         async def _alerts_value_input(msg: Message):
+            """Helper para alertas value input."""
             cid = msg.chat.id
             st = _pending_alert.get(cid)
             if not st:
@@ -3237,6 +3311,7 @@ class TelegramNotifier:
                             anchor = None
 
                         def _fmt(v):
+                            """Helper para formatear."""
                             try:
                                 fv = float(v)
                                 if fv >= 1:
@@ -3307,6 +3382,7 @@ class TelegramNotifier:
 
         @self.dp.message(Command("alerts_list"))
         async def _alerts_list_cmd(msg: Message):
+            """Helper para alertas listar cmd."""
             cid = msg.chat.id
             lister = getattr(self, "_alerts_list", None)
             if not lister:
@@ -3319,6 +3395,7 @@ class TelegramNotifier:
                 get_lp = getattr(self, "_get_last_price", None)
 
                 def _fmt(v):
+                    """Helper para formatear."""
                     try:
                         fv = float(v)
                         if fv >= 1:
@@ -3374,6 +3451,7 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data.startswith("ALP_DEL:"))
         async def _alerts_delete(call: CallbackQuery):
+            """Helper para alertas delete."""
             try:
                 rid = call.data.split(":", 1)[1]
             except Exception:
@@ -3403,9 +3481,11 @@ class TelegramNotifier:
         self._polling_task = asyncio.create_task(self.dp.start_polling(self.bot))
 
     async def _safe_send_once(self, chat_id: int, text: str, kwargs: Dict[str, Any]):
+        """Helper para safe enviar once."""
         return await self.bot.send_message(chat_id, text, **kwargs)
 
     async def _safe_send(self, chat_id: int, text: str, kwargs: Optional[Dict[str, Any]] = None):
+        """Helper para safe enviar."""
         if kwargs is None:
             kwargs = {"disable_web_page_preview": True}
         attempts = 0
@@ -3602,6 +3682,7 @@ class TelegramNotifier:
                 return
 
     async def _sender_loop(self):
+        """Helper para sender loop."""
         while True:
             chat_id, text, kwargs = await self._out_q.get()
             try:
@@ -3611,6 +3692,7 @@ class TelegramNotifier:
 
     async def _enqueue(self, chat_id: int, text: str, kwargs: Optional[Dict[str, Any]] = None):
         # Evitar bloqueo total si la cola está llena; hacer put con espera corta
+        """Helper para enqueue."""
         try:
             kw = dict(kwargs or {})
             # Asegurar comportamiento consistente
@@ -3634,6 +3716,7 @@ class TelegramNotifier:
             await self._out_q.put((chat_id, text, kwargs or {"disable_web_page_preview": True}))
 
     async def _flush_buf(self, chat_id: int):
+        """Helper para flush buf."""
         await asyncio.sleep(self._buf_window)
         lines = self._buf.pop(chat_id, None) or []
         if not lines:
@@ -3674,6 +3757,7 @@ class TelegramNotifier:
         await self._enqueue(chat_id, text)
 
     async def _send_coalesced(self, chat_id: int, text: str):
+        """Helper para enviar coalesced."""
         bucket = self._buf.setdefault(chat_id, [])
         bucket.append(text)
         task = self._buf_task.get(chat_id)
@@ -3683,6 +3767,7 @@ class TelegramNotifier:
 
     def _is_coalescable(self, text: str) -> bool:
         # Coalescer sólo "Condición de mercado"
+        """Helper para is coalescable."""
         try:
             return text.strip().startswith("📊 <b>Condición de mercado</b>")
         except Exception:
@@ -3735,6 +3820,7 @@ class TelegramNotifier:
 
     # ---- Envío de fotos (imágenes) ----
     async def _safe_send_photo(self, chat_id: int, photo_path: str, kwargs: Optional[Dict[str, Any]] = None):
+        """Helper para safe enviar photo."""
         if not self.bot:
             return
         attempts = 0
@@ -3837,6 +3923,7 @@ class TelegramNotifier:
                 return
 
     async def send_photo_to_chat(self, chat_id: int, photo_path: str, caption: Optional[str] = None):
+        """Realiza la operación enviar photo to chat."""
         kw: Dict[str, Any] = {}
         if caption:
             kw["caption"] = caption
@@ -3844,6 +3931,7 @@ class TelegramNotifier:
 
     async def send_photo_to_chat_thread(self, chat_id: int, thread_key: str, photo_path: str,
                                         caption: Optional[str] = None):
+        """Realiza la operación enviar photo to chat hilo."""
         kw: Dict[str, Any] = {"_thread_key": str(thread_key) if thread_key is not None else ""}
         if caption:
             kw["caption"] = caption
@@ -3851,6 +3939,7 @@ class TelegramNotifier:
 
     async def _safe_send_media_group(self, chat_id: int, media: List[InputMediaPhoto],
                                      kwargs: Optional[Dict[str, Any]] = None):
+        """Helper para safe enviar media group."""
         if not self.bot:
             return
         attempts = 0
@@ -3935,6 +4024,7 @@ class TelegramNotifier:
 
     async def create_and_send_trade_card(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None,
                                          caption: Optional[str] = None):
+        """Realiza la operación create and enviar trade tarjeta."""
         try:
             sym = ev.get('symbol') or "?"
             side_raw = str(ev.get('side') or '').lower()
@@ -4061,6 +4151,7 @@ class TelegramNotifier:
 
     async def create_and_send_candle_chart(self, chat_id: int, ev: Dict[str, Any], thread_key: Optional[str] = None,
                                            caption: Optional[str] = None):
+        """Realiza la operación create and enviar candle gráfico."""
         try:
             t_ev = str((ev or {}).get('type') or '').upper()
             if t_ev in ('TP_PARTIAL', 'TRAIL_STOP'):
@@ -4166,6 +4257,7 @@ class TelegramNotifier:
                             s_settings = None
 
                     def _get_pct(key: str, dflt: float) -> float:
+                        """Helper para obtener porcentaje."""
                         try:
                             if key in m and m[key] is not None:
                                 return float(m[key])
@@ -4331,6 +4423,7 @@ class TelegramNotifier:
                                 s_settings = None
 
                         def _get_pct(key: str, dflt: float) -> float:
+                            """Helper para obtener porcentaje."""
                             try:
                                 if key in m and m[key] is not None:
                                     return float(m[key])
@@ -4529,6 +4622,7 @@ class TelegramNotifier:
     # ==============================
     @staticmethod
     def _spanish_rating(r: str) -> str:
+        """Helper para spanish rating."""
         try:
             m = {
                 "extreme fear": "😱 Miedo extremo",
@@ -4543,6 +4637,7 @@ class TelegramNotifier:
 
     @staticmethod
     def _fmt_hms(seconds: int) -> str:
+        """Helper para formatear hms."""
         try:
             sec = max(0, int(seconds))
             h = sec // 3600
@@ -4560,6 +4655,7 @@ class TelegramNotifier:
             return "?"
 
     async def _fetch_json(self, url: str) -> Optional[Dict[str, Any]]:
+        """Helper para fetch json."""
         timeout = aiohttp.ClientTimeout(total=15)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as sess:
@@ -4572,6 +4668,7 @@ class TelegramNotifier:
             return None
 
     async def _fetch_cnn_fng(self, date_utc: datetime) -> Optional[Dict[str, Any]]:
+        """Helper para fetch cnn fear and greed."""
         day = date_utc.strftime('%Y-%m-%d')
         url = f"https://production.dataviz.cnn.io/index/fearandgreed/graphdata/{day}"
         data = await self._fetch_json(url)
@@ -4583,6 +4680,7 @@ class TelegramNotifier:
         return await self._fetch_json(url2)
 
     def _fmt_cnn_fng(self, data: Dict[str, Any]) -> str:
+        """Helper para formatear cnn fear and greed."""
         fa = data.get("fear_and_greed") or {}
         score = fa.get("score")
         rating = self._spanish_rating(fa.get("rating"))
@@ -4593,18 +4691,21 @@ class TelegramNotifier:
         y = fa.get("previous_1_year")
 
         def num(x):
+            """Realiza la operación num."""
             try:
                 return f"{float(x):.1f}"
             except Exception:
                 return str(x)
 
         def num0(x):
+            """Realiza la operación num0."""
             try:
                 return f"{float(x):.0f}"
             except Exception:
                 return str(x)
 
         def comp(name: str, key: str) -> str:
+            """Realiza la operación comp."""
             sec = data.get(key) or {}
             sc = sec.get("score")
             rt = self._spanish_rating(sec.get("rating"))
@@ -4674,10 +4775,12 @@ class TelegramNotifier:
         return "\n".join(lines)
 
     async def _fetch_crypto_fng(self) -> Optional[Dict[str, Any]]:
+        """Helper para fetch crypto fear and greed."""
         url = "https://api.alternative.me/fng/?limit=31"
         return await self._fetch_json(url)
 
     def _fmt_crypto_fng(self, data: Dict[str, Any]) -> str:
+        """Helper para formatear crypto fear and greed."""
         try:
             arr = data.get("data") or []
             d0 = arr[0] if arr else None
@@ -4689,12 +4792,14 @@ class TelegramNotifier:
         eta = d0.get("time_until_update") if isinstance(d0, dict) else None
 
         def num(x):
+            """Realiza la operación num."""
             try:
                 return f"{float(x):.0f}"
             except Exception:
                 return str(x)
 
         def _val_at(i: int):
+            """Helper para val at."""
             try:
                 it = arr[i]
                 return it.get("value") if isinstance(it, dict) else None
@@ -4747,6 +4852,7 @@ class TelegramNotifier:
         return "\n".join(lines)
 
     def _strip_html(self, s: str) -> str:
+        """Helper para strip html."""
         try:
             t = s or ""
             # Normalizar saltos de línea HTML
@@ -4767,6 +4873,7 @@ class TelegramNotifier:
             return s
 
     def _build_fng_prompt(self, trad_block_html: str, crypto_block_html: str) -> str:
+        """Helper para construir fear and greed prompt."""
         trad = self._strip_html(trad_block_html)
         crypto = self._strip_html(crypto_block_html)
         parts = [
@@ -4843,6 +4950,7 @@ class TelegramNotifier:
         return "\n".join(parts)
 
     async def _request_fng_analysis(self, trad_block_html: str, crypto_block_html: str) -> Optional[str]:
+        """Helper para request fear and greed analysis."""
         try:
             api_key = os.environ.get("OPENAI_API_KEY")
             if not api_key:
@@ -4851,6 +4959,7 @@ class TelegramNotifier:
             prompt = self._build_fng_prompt(trad_block_html, crypto_block_html)
 
             def _call_sync(p: str) -> Optional[str]:
+                """Helper para call sync."""
                 try:
                     mod = __import__("openai")  # import dinámico para evitar errores estáticos
                     OpenAI = getattr(mod, "OpenAI", None)
@@ -4928,6 +5037,7 @@ class TelegramNotifier:
             return None, None, None
 
     def _build_single_fng_prompt(self, block_html: str, market_label: str) -> str:
+        """Helper para construir single fear and greed prompt."""
         block = self._strip_html(block_html)
         parts = [
             f"Analiza y resume el índice Fear & Greed del mercado {market_label} en español, para adjuntar al final de un mensaje de Telegram.",
@@ -4945,6 +5055,7 @@ class TelegramNotifier:
         return "\n".join(parts)
 
     async def _request_single_fng_analysis(self, block_html: str, market_label: str) -> Optional[str]:
+        """Helper para request single fear and greed analysis."""
         try:
             api_key = os.environ.get("OPENAI_API_KEY")
             if not api_key:
@@ -4953,6 +5064,7 @@ class TelegramNotifier:
             prompt = self._build_single_fng_prompt(block_html, market_label)
 
             def _call_sync(p: str) -> Optional[str]:
+                """Helper para call sync."""
                 try:
                     mod = __import__("openai")
                     OpenAI = getattr(mod, "OpenAI", None)
@@ -4980,6 +5092,7 @@ class TelegramNotifier:
             return None
 
     async def _send_and_pin_to_thread(self, chat_id: int, thread_key: str, text: str, pin: bool = True):
+        """Helper para enviar and pin to hilo."""
         if not self.bot:
             return
         # reply al último del hilo (si existe)
@@ -5086,6 +5199,7 @@ class TelegramNotifier:
                     await self.bot.pin_chat_message(chat_id, mid, disable_notification=True)
 
     def _next_0500_utc(self, now: Optional[datetime] = None) -> datetime:
+        """Helper para next 0500 utc."""
         now = now or datetime.now(timezone.utc)
         target = now.replace(hour=5, minute=0, second=0, microsecond=0)
         if now >= target:
@@ -5094,6 +5208,7 @@ class TelegramNotifier:
 
     async def _post_fng_broadcasts(self, only_chat_id: Optional[int] = None):
         # fetch data primero para reutilizar resultados
+        """Helper para post fear and greed broadcasts."""
         cnn = await self._fetch_cnn_fng(datetime.now(timezone.utc))
         crypto = await self._fetch_crypto_fng()
         if not cnn and not crypto:
@@ -5127,6 +5242,7 @@ class TelegramNotifier:
                 await self._send_and_pin_to_thread(cid, self._FNG_ANALYSIS_THREAD, general_msg, pin=True)
 
     async def _fng_scheduler_loop(self):
+        """Helper para fear and greed scheduler loop."""
         while True:
             try:
                 now = datetime.now(timezone.utc)
@@ -5326,6 +5442,7 @@ class TelegramNotifier:
         """
 
         def _num(x):
+            """Helper para num."""
             try:
                 xf = float(x)
                 if xf >= 1:
@@ -5383,12 +5500,14 @@ class TelegramNotifier:
             meta = ev.get('meta') or {}
 
             def _to_float(x):
+                """Helper para to float."""
                 try:
                     return float(x)
                 except Exception:
                     return None
 
             def _num(x):
+                """Helper para num."""
                 try:
                     xf = float(x)
                     if abs(xf) >= 1:
@@ -5713,6 +5832,7 @@ class TelegramNotifier:
 
         # Preparar valores redondeados al tick para presentación
         def fmtp(v):
+            """Realiza la operación fmtp."""
             if v is None:
                 return '—'
             try:
@@ -5765,6 +5885,7 @@ class TelegramNotifier:
             return "📊 Posiciones abiertas\n—"
 
         def _get(obj, name, default=None):
+            """Helper para obtener."""
             if hasattr(obj, name):
                 return getattr(obj, name)
             if isinstance(obj, dict):
@@ -5772,6 +5893,7 @@ class TelegramNotifier:
             return default
 
         def _current_price(sym: str, tf: Optional[str]) -> Optional[float]:
+            """Helper para current price."""
             try:
                 if not indicators:
                     return None
@@ -5789,6 +5911,7 @@ class TelegramNotifier:
             return None
 
         def _pct_change(entry: Any, cur: Any, side: Any) -> Optional[float]:
+            """Helper para porcentaje change."""
             try:
                 e = float(entry)
                 c = float(cur)
@@ -5802,12 +5925,14 @@ class TelegramNotifier:
                 return None
 
         def _fmt_price_fut(x: Any) -> str:
+            """Helper para formatear price fut."""
             try:
                 return f"{float(x):.4f}"
             except Exception:
                 return "—"
 
         def _fmt_price_spot(x: Any) -> str:
+            """Helper para formatear price spot."""
             try:
                 v = float(x)
                 return f"{v:,.2f}".replace(",", "_").replace("_", " ")
@@ -5815,6 +5940,7 @@ class TelegramNotifier:
                 return "—"
 
         def _fmt_qty(x: Any) -> str:
+            """Helper para formatear qty."""
             try:
                 # Usar helper para una cantidad legible
                 return _fmt_num(float(x))
@@ -5823,6 +5949,7 @@ class TelegramNotifier:
 
         def _pad_rows(rows: List[tuple[str, str]]) -> List[str]:
             # Alinea 'Label  :  Value' dejándolo bonito en monoespaciado
+            """Helper para pad rows."""
             label_w = max((len(k) for k, _ in rows), default=0)
             # longitud objetivo de valores para alinear a la derecha (opcional)
             val_w = max((len(v) for _, v in rows), default=0)

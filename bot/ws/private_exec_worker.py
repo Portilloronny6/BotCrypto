@@ -16,6 +16,7 @@ class PrivateExecWorker:
     def __init__(self, api_key: str, api_secret: str, *, testnet: bool = False,
                  on_message: Optional[Callable[[Dict[str, Any]], asyncio.Future]] = None,
                  category: Optional[str] = None):
+        """Guarda credenciales y opciones necesarias para conectarse al WS privado."""
         self.api_key = str(api_key or "")
         self.api_secret = str(api_secret or "")
         self.testnet = bool(testnet)
@@ -28,6 +29,7 @@ class PrivateExecWorker:
         self._subscribed_topic: Optional[str] = None
 
     def _norm_category(self, cat: Optional[str]) -> Optional[str]:
+        """Normaliza la categoría recibida a los valores aceptados por Bybit."""
         try:
             c = str(cat).lower().strip()
         except Exception:
@@ -35,6 +37,7 @@ class PrivateExecWorker:
         return c if c in {"spot", "linear", "inverse", "option"} else None
 
     def _topic_for_cat(self) -> str:
+        """Compone el tópico de ejecución en función de la categoría vigente."""
         c = self._norm_category(self.category)
         return f"execution.{c}" if c else "execution"
 
@@ -63,6 +66,7 @@ class PrivateExecWorker:
         return new_topic
 
     async def run(self):
+        """Inicia el WebSocket privado y mantiene la suscripción hasta detener."""
         if WebSocket is None:
             log.warning("pybit not available; PrivateExecWorker disabled")
             return
@@ -86,12 +90,14 @@ class PrivateExecWorker:
         # Best-effort: no explicit close API exposed
 
     async def stop(self):
+        """Solicita el cierre del worker y da de baja la suscripción activa."""
         self._connected = False
         topic = self._subscribed_topic or self._topic_for_cat()
         self._unsubscribe(topic)
         self._stop.set()
 
     def _subscribe(self, topic: str):
+        """Suscribe el tópico de ejecuciones usando la API disponible de pybit."""
         ws = self._ws
         if ws is None:
             return
@@ -117,6 +123,7 @@ class PrivateExecWorker:
             raise
 
     def _unsubscribe(self, topic: str):
+        """Intenta desuscribir el tópico de ejecuciones de manera segura."""
         ws = self._ws
         if ws is None:
             return
@@ -128,6 +135,7 @@ class PrivateExecWorker:
             pass
 
     def _on_message(self, msg: Dict[str, Any]):
+        """Recibe eventos de fills y los despacha al callback asíncrono."""
         # Called from pybit's internal thread
         try:
             if not isinstance(msg, dict):
@@ -151,6 +159,7 @@ class PrivateExecWorker:
             pass
 
     def get_status(self) -> Dict[str, Any]:
+        """Devuelve métricas básicas de conexión y frescura de mensajes."""
         now = __import__("time").time()
         last = self._last_msg_at
         healthy = None if last is None else ((now - last) <= 40.0)

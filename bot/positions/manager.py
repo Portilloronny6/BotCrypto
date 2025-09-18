@@ -4,7 +4,10 @@ from .models import Position
 
 
 class PositionManager:
+    """Registra posiciones activas y consolida estadísticas de resultados."""
+
     def __init__(self):
+        """Inicializa contenedores de posiciones abiertas y métricas agregadas."""
         self.positions: Dict[str, List[Position]] = {}
         # Estadísticas: {symbol: {tf: {side: {pos, neg, even}}}}
         # side ∈ {"long","short"}; tf es la temporalidad (p.ej. "1m")
@@ -12,11 +15,13 @@ class PositionManager:
 
     def add(self, symbol: str, side: str, tp: Optional[float], sl: Optional[float],
             meta: Optional[dict] = None) -> Position:
+        """Crea y almacena una nueva posición abierta con metadatos opcionales."""
         p = Position(symbol=symbol.upper(), side=side, tp=tp, sl=sl, meta=meta)
         self.positions.setdefault(p.symbol, []).append(p)
         return p
 
     def has_open(self, symbol: str, interval: str) -> bool:
+        """Determina si existe una posición abierta para el símbolo y timeframe dados."""
         symbol = symbol.upper()
         for p in self.positions.get(symbol, []):
             if p.open and (p.meta or {}).get("interval") == interval:
@@ -24,6 +29,7 @@ class PositionManager:
         return False
 
     def get_open(self, symbol: str, interval: str) -> Optional[Position]:
+        """Recupera la posición abierta asociada al par y timeframe solicitados."""
         symbol = symbol.upper()
         for p in self.positions.get(symbol, []):
             if p.open and (p.meta or {}).get("interval") == interval:
@@ -43,6 +49,7 @@ class PositionManager:
 
     # Motor de TPs parciales y trailing. Devuelve eventos para actuar (parciales/close)
     def on_price(self, symbol: str, last: float, bid: Optional[float] = None, ask: Optional[float] = None) -> List[dict]:
+        """Actualiza trailing, parciales y genera eventos según el último precio."""
         symbol = symbol.upper()
         events: List[dict] = []
         for p in list(self.positions.get(symbol, [])):
@@ -89,6 +96,7 @@ class PositionManager:
             ret = (last - entry) / entry if entry > 0 else 0.0
             # 1) Disparos de TP parciales
             def _do_partial(frac: float, label: str):
+                """Registra la ejecución de un parcial y su impacto en métricas."""
                 nonlocal qty_remain
                 q = 0.0
                 if qty_init > 0:
@@ -510,6 +518,7 @@ class PositionManager:
         - side ∈ {"long","short"}
         """
         def _safe_bucket(d: Dict[str, Dict[str, Dict[str, int]]]) -> Dict[str, Dict[str, Dict[str, int]]]:
+            """Limpia estructuras anidadas convirtiendo valores a tipos numéricos estándar."""
             out: Dict[str, Dict[str, Dict[str, int]]] = {}
             for tf, sides in (d or {}).items():
                 tf_dict: Dict[str, Dict[str, int]] = {}

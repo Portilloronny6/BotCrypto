@@ -8,8 +8,11 @@ log = logging.getLogger("ws.kline")
 
 
 class KlineWorker:
+    """Suscribe y alimenta una cola con cierres de velas desde Bybit."""
+
     def __init__(self, market: str, symbol: str, bybit_interval: str, queue: asyncio.Queue, ping_every: int,
                  ping_timeout: int):
+        """Configura el worker con mercado, símbolo, intervalo y cola de destino."""
         self.market = market
         self.symbol = symbol.upper()
         self.interval = bybit_interval
@@ -22,6 +25,7 @@ class KlineWorker:
         self._mux = None
 
     async def run(self):
+        """Solicita la suscripción y mantiene la escucha hasta recibir stop."""
         self._mux = await get_mux(self.market)
         if not self._subscribed:
             await self._mux.subscribe(self.topic, self._on_msg)
@@ -33,6 +37,7 @@ class KlineWorker:
         await self._stop.wait()
 
     async def stop(self):
+        """Cancela la suscripción activa y marca el worker como detenido."""
         if self._subscribed:
             if self._mux is None:
                 self._mux = await get_mux(self.market)
@@ -45,6 +50,7 @@ class KlineWorker:
         self._stop.set()
 
     async def _on_msg(self, msg: Dict[str, Any]):
+        """Procesa mensajes de kline confirmados y los publica en la cola."""
         if not isinstance(msg, dict) or msg.get("topic") != self.topic:
             return
         data = msg.get("data") or []
@@ -73,6 +79,7 @@ class KlineWorker:
             await self.queue.put((self.symbol, self.interval, open_price, high_price, low_price, close_price, close_time))
 
     def get_status(self) -> Dict[str, Any]:
+        """Expone el estado del tópico conforme a los datos del mux WS."""
         stale = max(self.ping_every * 2, 20)
         mux = getattr(self, "_mux", None)
         if mux is not None:
@@ -93,6 +100,7 @@ if __name__ == "__main__":
 
 
     async def main():
+        """Ejecuta un ejemplo que imprime cierres recibidos por el worker."""
         # Cola para recibir cierres de vela desde el worker
         q = asyncio.Queue(maxsize=100)
 
@@ -106,6 +114,7 @@ if __name__ == "__main__":
         )
 
         async def consumer():
+            """Consume elementos de la cola y los muestra por consola."""
             while True:
                 sym, interval, o, h, l, c, t = await q.get()
                 print(f"[KLINE CLOSE] {sym} {interval} O={o} H={h} L={l} C={c} t={t}")

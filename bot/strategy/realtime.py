@@ -35,6 +35,7 @@ class StrategyRT:
     """EMA(10/55) + ADX(14) + LazyBear (en cierre de vela)."""
 
     def __init__(self, symbol: str, interval: str, refractory_seconds: int = 300):
+        """Prepara estado incremental, historiales y banderas de la estrategia."""
         self.symbol = symbol
         self.interval = interval
         self.ema_fast = EMAState(period=10)
@@ -69,6 +70,7 @@ class StrategyRT:
         self.regime: Optional[dict] = None
 
     def _linreg_slope(self, values):
+        """Calcula pendiente de regresión lineal para una serie de valores."""
         n = len(values)
         if n < 2:
             return 0.0
@@ -79,6 +81,7 @@ class StrategyRT:
         return 0.0 if den == 0 else num / den
 
     def _hh_hl_score(self, highs, lows, pivot: int = 2) -> int:
+        """Evalúa predominancia de Higher Highs/Higher Lows sobre la ventana."""
         n = len(highs)
         if n < pivot * 2 + 3:
             return 0
@@ -100,6 +103,7 @@ class StrategyRT:
         return score
 
     def _analyze_regime(self) -> Optional[dict]:
+        """Clasifica el régimen de mercado (UP/DOWN/RANGE/TRANSITION)."""
         n = len(self.hist_close)
         if n < 100:
             return None
@@ -116,6 +120,7 @@ class StrategyRT:
             return None
 
         def safe_ratio(cond):
+            """Cuenta la fracción de elementos que cumplen la condición dada."""
             return sum(1 for i in range(n) if cond(i)) / n
 
         above_both = safe_ratio(
@@ -243,6 +248,7 @@ class StrategyRT:
 
     def _update_price_histories(self, price: float, high: float, low: float,
                                 ema_fast: Optional[float], ema_slow: Optional[float]) -> None:
+        """Actualiza los deques de precios y EMAs para análisis posterior."""
         self.hist_close.append(price)
         self.hist_high.append(high)
         self.hist_low.append(low)
@@ -250,10 +256,12 @@ class StrategyRT:
         self.ema55_hist.append(ema_slow)
 
     def _store_atr_history(self, atr_value: Optional[float]) -> None:
+        """Registra valores de ATR disponibles para cálculos de régimen."""
         if atr_value is not None:
             self.atr_hist.append(atr_value)
 
     def _store_adx_histories(self, adx_value: Optional[float], allow_none_short: bool = False) -> None:
+        """Guarda muestras recientes de ADX en buffers cortos y largos."""
         if adx_value is None:
             if allow_none_short:
                 self.adx_hist.append(adx_value)
@@ -262,22 +270,26 @@ class StrategyRT:
         self.adx_hist_long.append(float(adx_value))
 
     def _maybe_update_regime(self) -> None:
+        """Recalcula el régimen cuando existe historial suficiente."""
         if len(self.hist_close) >= 100:
             self.regime = self._analyze_regime()
 
     def _has_valid_signal_inputs(self, snapshot: IndicatorSnapshot) -> bool:
+        """Comprueba si todos los indicadores clave están listos para generar señal."""
         return all(
             value is not None
             for value in (snapshot.ema_fast, snapshot.ema_slow, snapshot.adx, snapshot.lazybear)
         ) and len(self.adx_hist) >= 3
 
     def _compute_adx_slopes(self) -> Tuple[bool, bool]:
+        """Determina si el ADX muestra pendiente positiva o negativa sostenida."""
         a1, a2, a3 = self.adx_hist[-1], self.adx_hist[-2], self.adx_hist[-3]
         adx_pos_slope = a1 > a2 > a3
         adx_neg_slope = a1 < a2 < a3
         return adx_pos_slope, adx_neg_slope
 
     def _lazybear_flags(self, lb_value: float) -> Dict[str, bool]:
+        """Marca el color del LazyBear respecto al valor previo para describir momentum."""
         darkgreen = green = red = darkred = False
         if self._lb_prev is not None:
             if lb_value > 0 and (self._lb_prev > lb_value):
@@ -297,12 +309,14 @@ class StrategyRT:
         }
 
     def _price_position(self, price: float, ema_fast: float, ema_slow: float) -> Tuple[bool, bool]:
+        """Indica si el precio está por encima o por debajo de ambas EMAs."""
         price_above = (price > ema_fast) and (price > ema_slow)
         price_below = (price < ema_fast) and (price < ema_slow)
         return price_above, price_below
 
     def _base_close_flags(self, price_above: bool, price_below: bool,
                           ema_fast: float, ema_slow: float) -> Tuple[bool, bool]:
+        """Calcula cierres base cuando el precio cruza con sesgo contrario a las EMAs."""
         close_long = price_below and (ema_fast < ema_slow)
         close_short = price_above and (ema_fast > ema_slow)
         return bool(close_long), bool(close_short)
@@ -317,6 +331,7 @@ class StrategyRT:
         adx_pos_slope: bool,
         adx_neg_slope: bool,
     ) -> Tuple[bool, bool]:
+        """Evalúa condiciones de entrada larga y corta usando EMAs, LazyBear y ADX."""
         cond_long = (
             price_above
             and (ema_fast > ema_slow)
@@ -336,10 +351,12 @@ class StrategyRT:
         return bool(cond_long), bool(cond_short)
 
     def _apply_opposite_signal_closes(self, cond_long: bool, cond_short: bool) -> None:
+        """Fuerza cierre del lado opuesto cuando aparece señal contraria."""
         self.close_long = bool(self.close_long or cond_short)
         self.close_short = bool(self.close_short or cond_long)
 
     def _regime_allows_signal(self, cond_long: bool, cond_short: bool) -> bool:
+        """Permite extender lógica para bloquear señales según régimen actual."""
         # Bloqueo por régimen deshabilitado: siempre permitir señales
         return True
 
@@ -353,6 +370,7 @@ class StrategyRT:
         adx_neg_slope: bool,
         cond_long: bool,
     ) -> dict:
+        """Construye el diccionario de señal listo para consumo aguas arriba."""
         signal_type = "BUY" if cond_long else "SELL"
         return {
             "symbol": self.symbol,
@@ -440,6 +458,7 @@ class StrategyRT:
         )
 
     def _lazybear_color(self, lb_flags: Dict[str, bool]) -> str:
+        """Traduce los flags del LazyBear a una etiqueta legible."""
         if lb_flags.get("green"):
             return "Verde claro"
         if lb_flags.get("darkgreen"):
@@ -453,6 +472,7 @@ class StrategyRT:
     def _describe_market_condition(
         self, section: str, lb_color: str, adx_trend: str, lb_flags: Dict[str, bool]
     ) -> str:
+        """Devuelve una descripción en texto del contexto de mercado."""
         adx_key = "+" if adx_trend == "+" else "-"  # para mapeo (≈ trata como -)
         desc = ""
         if section == "ARRIBA":

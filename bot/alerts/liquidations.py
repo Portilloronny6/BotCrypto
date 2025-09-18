@@ -17,6 +17,13 @@ class LiquidationManager:
     """
 
     def __init__(self, allowed_symbols: List[str], send_to_chat: SendToChat, fmt_liq: Optional[FmtLiquidation] = None):
+        """Inicializa el manejador definiendo símbolos admitidos y callbacks.
+
+        Args:
+            allowed_symbols: Lista blanca de símbolos que se pueden suscribir.
+            send_to_chat: Coroutine que envía mensajes al chat correspondiente.
+            fmt_liq: Callback opcional para formatear eventos de liquidación.
+        """
         self.allowed: Set[str] = set([str(s).upper() for s in (allowed_symbols or [])])
         self._send_to_chat = send_to_chat
         self._fmt = fmt_liq
@@ -29,6 +36,7 @@ class LiquidationManager:
         self._mux = None
 
     def list_for_chat(self, chat_id: int) -> List[str]:
+        """Enumerar los símbolos a los que un chat está actualmente suscrito."""
         out = []
         for sym, subs in self._subs.items():
             if chat_id in subs:
@@ -49,6 +57,7 @@ class LiquidationManager:
         return True
 
     async def unsubscribe(self, chat_id: int, symbol: str) -> bool:
+        """Cancela la suscripción de un chat a un símbolo específico."""
         sym = (symbol or '').upper()
         async with self._lock:
             subs = self._subs.get(sym)
@@ -62,6 +71,7 @@ class LiquidationManager:
         return True
 
     async def shutdown(self):
+        """Apaga todas las suscripciones activas y cierra los tópicos WS."""
         async with self._lock:
             syms = list(self._subs.keys())
             for sym in syms:
@@ -72,12 +82,14 @@ class LiquidationManager:
             self._subs.clear()
 
     async def _ensure_ws(self, sym: str):
+        """Garantiza que exista una conexión WebSocket para el símbolo dado."""
         topic = f"allLiquidation.{sym}"
         mux = await get_mux("linear")
         # guardar referencia para consultar estado
         self._mux = mux
 
         async def _cb(msg: dict):
+            """Procesa mensajes WS y despacha liquidaciones formateadas a los chats."""
             try:
                 # Bybit v5: msg = {"topic": topic, "type": "snapshot|delta", "ts":..., "data": [{..}, ...]}
                 data = msg.get("data") if isinstance(msg, dict) else None
@@ -110,6 +122,7 @@ class LiquidationManager:
         self._callbacks[topic] = _cb
 
     async def _stop_ws(self, sym: str):
+        """Detiene la escucha del tópico WS asociado al símbolo proporcionado."""
         topic = f"allLiquidation.{sym}"
         cb = self._callbacks.pop(topic, None)
         mux = await get_mux("linear")
@@ -119,6 +132,7 @@ class LiquidationManager:
             pass
 
     def _format_event(self, ev: Dict[str, Any]) -> str:
+        """Convierte un payload de liquidación de Bybit en texto legible."""
         if callable(self._fmt):
             try:
                 txt = self._fmt(ev)

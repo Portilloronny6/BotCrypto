@@ -212,6 +212,7 @@ DISPLAY_TO_SYMBOL: Dict[str, str] = {v.lower(): k for k, v in SYMBOL_DISPLAY_MAP
 
 
 def symbol_to_display(sym: Optional[str]) -> str:
+    """Devuelve el nombre amigable configurado para un símbolo interno."""
     try:
         s = str(sym or "").upper()
     except Exception:
