@@ -34,7 +34,7 @@ class IndicatorSnapshot:
 class StrategyRT:
     """EMA(10/55) + ADX(14) + LazyBear (en cierre de vela)."""
 
-    def __init__(self, symbol: str, interval: str, refractory_seconds: int = 300):
+    def __init__(self, symbol: str, interval: str, refractory_seconds: int = 300, *, strict_entry_lb: bool = False):
         """Prepara estado incremental, historiales y banderas de la estrategia."""
         self.symbol = symbol
         self.interval = interval
@@ -68,6 +68,12 @@ class StrategyRT:
         self.last_condition: Optional[dict] = None
         # Régimen (UP/DOWN/RANGE/TRANSITION)
         self.regime: Optional[dict] = None
+        # Modo estricto para TF de entrada (quita green/red en entrada)
+        self.strict_entry_lb: bool = bool(strict_entry_lb)
+
+    def set_strict_entry_lb(self, v: bool):
+        """Activa o desactiva el modo estricto LazyBear para este timeframe."""
+        self.strict_entry_lb = bool(v)
 
     def _linreg_slope(self, values):
         """Calcula pendiente de regresión lineal para una serie de valores."""
@@ -332,22 +338,38 @@ class StrategyRT:
         adx_neg_slope: bool,
     ) -> Tuple[bool, bool]:
         """Evalúa condiciones de entrada larga y corta usando EMAs, LazyBear y ADX."""
-        cond_long = (
-            price_above
-            and (ema_fast > ema_slow)
-            and (
-                (lb_flags.get("darkred") and adx_neg_slope)
-                or (lb_flags.get("green") and (adx_pos_slope or adx_neg_slope))
+        if self.strict_entry_lb:
+            # Modo ESTRICTO solo para el TF de ENTRADA (más pequeño):
+            # Long: solo darkred + pendiente ADX negativa.
+            # Short: solo darkgreen + pendiente ADX negativa.
+            cond_long = (
+                price_above
+                and (ema_fast > ema_slow)
+                and (lb_flags.get("darkred") and adx_neg_slope)
             )
-        )
-        cond_short = (
-            price_below
-            and (ema_fast < ema_slow)
-            and (
-                (lb_flags.get("darkgreen") and adx_neg_slope)
-                or (lb_flags.get("red") and (adx_pos_slope or adx_neg_slope))
+            cond_short = (
+                price_below
+                and (ema_fast < ema_slow)
+                and (lb_flags.get("darkgreen") and adx_neg_slope)
             )
-        )
+        else:
+            # Lógica estándar para TFs que solo VALIDAN (dependencias superiores)
+            cond_long = (
+                price_above
+                and (ema_fast > ema_slow)
+                and (
+                    (lb_flags.get("darkred") and adx_neg_slope)
+                    or (lb_flags.get("green") and (adx_pos_slope or adx_neg_slope))
+                )
+            )
+            cond_short = (
+                price_below
+                and (ema_fast < ema_slow)
+                and (
+                    (lb_flags.get("darkgreen") and adx_neg_slope)
+                    or (lb_flags.get("red") and (adx_pos_slope or adx_neg_slope))
+                )
+            )
         return bool(cond_long), bool(cond_short)
 
     def _apply_opposite_signal_closes(self, cond_long: bool, cond_short: bool) -> None:

@@ -203,6 +203,8 @@ class App:
                     )
                     self.kline_workers[(sym, tf)] = w
                     self.strategies[(sym, tf)] = StrategyRT(sym, tf, refractory_seconds=self.cfg.refractory_seconds)
+                # Aplicar modo estricto al TF de entrada del símbolo
+                self._apply_strict_entry_flag_for_symbol(sym)
                 # ticker/trade per symbol
                 tw = TickerWorker(
                     market=self.cfg.market,
@@ -2860,6 +2862,9 @@ class App:
                 log.info("Set dependency profile: %s -> %s", s, n)
             except Exception:
                 pass
+            # Reaplicar modo estricto para el símbolo según nuevo perfil
+            with contextlib.suppress(Exception):
+                self._apply_strict_entry_flag_for_symbol(s)
             return True
         except Exception:
             return False
@@ -2886,6 +2891,57 @@ class App:
         except Exception:
             return {}
 
+    # ========= Helpers para TF de entrada estricto =========
+    def _priority_order(self) -> list[str]:
+        return ['1m', '5m', '15m', '1h', '4h', '12h', '1d', '1w']
+
+    def _pick_smallest_entry_root_for_symbol(self, sym: str) -> str | None:
+        """Elige el TF de ENTRADA más pequeño permitido para el símbolo.
+        - Si el usuario fijó explícitamente una raíz, usarla.
+        - Si no, tomar la más pequeña de las raíces del perfil (claves del deps_map).
+        """
+        try:
+            s = (sym or '').upper()
+            # 1) Respeta elección explícita del usuario
+            root = self.get_entry_root(s)
+            if root:
+                return root
+            # 2) Toma la más pequeña entre las raíces del perfil
+            deps_map = self.get_dependencies_for_symbol(s) or {}
+            profile_roots = list(deps_map.keys())
+            if not profile_roots:
+                return None
+            order = self._priority_order()
+            for tf in order:
+                if tf in profile_roots:
+                    return tf
+            return profile_roots[0]
+        except Exception:
+            return None
+
+    def _apply_strict_entry_flag_for_symbol(self, sym: str) -> None:
+        """Activa strict_entry_lb solo en la raíz de entrada más pequeña del símbolo."""
+        try:
+            s = (sym or '').upper()
+            strict_tf = self._pick_smallest_entry_root_for_symbol(s)
+            for (sym2, tf), strat in self.strategies.items():
+                if sym2 != s:
+                    continue
+                want_strict = (strict_tf is not None and tf == strict_tf)
+                try:
+                    strat.set_strict_entry_lb(want_strict)
+                except Exception:
+                    try:
+                        strat.strict_entry_lb = bool(want_strict)
+                    except Exception:
+                        pass
+            try:
+                log.info("Modo estricto LazyBear: %s → %s", s, strict_tf or '-')
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     # ========= Raíz de entrada por símbolo =========
     def set_entry_root(self, sym: str, tf: str) -> bool:
         """Define la TF de entrada (raíz) para un símbolo. Devuelve True si se guardó."""
@@ -2899,6 +2955,9 @@ class App:
                 log.info("Entrada configurada: %s → %s", s, t)
             except Exception:
                 pass
+            # Reaplicar modo estricto para el símbolo según nueva raíz
+            with contextlib.suppress(Exception):
+                self._apply_strict_entry_flag_for_symbol(s)
             return True
         except Exception:
             return False
@@ -3056,6 +3115,8 @@ class App:
             self.kline_queues[key] = asyncio.Queue(maxsize=self.cfg.queue_maxsize)
         if key not in self.strategies:
             self.strategies[key] = StrategyRT(sym, tf, refractory_seconds=self.cfg.refractory_seconds)
+            # Aplicar/actualizar modo estricto para el símbolo (puede depender del perfil o raíz)
+            self._apply_strict_entry_flag_for_symbol(sym)
         # Warmup opcional antes de iniciar WS y lanzar consumidor
         interval_code = INTERVAL_MAP.get(tf)
         if not interval_code:
