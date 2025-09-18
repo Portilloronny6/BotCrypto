@@ -2124,7 +2124,7 @@ class App:
         if sig is not None:
             return True
         try:
-            return bool(getattr(strat, "close_long", False) or getattr(strat, "close_short", False))
+            return getattr(strat, "close_long", False) or getattr(strat, "close_short", False)
         except Exception:
             return False
 
