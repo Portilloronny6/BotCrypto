@@ -132,6 +132,8 @@ class App:
             # Inyectar callbacks de configuración avanzada
             try:
                 self.notifier.get_wallet_overview = self.tg_get_wallet_overview
+                self.notifier.get_unified_balances = self.tg_get_unified_balances
+                self.notifier.spot_sell_base = self.tg_spot_sell_base
                 self.notifier.set_market_and_leverage = self.tg_set_market_and_leverage
                 self.notifier.set_order_pct = self.tg_set_order_pct
                 self.notifier.get_current_settings = self.tg_get_current_settings
@@ -830,6 +832,33 @@ class App:
             except Exception:
                 pass
         return {"accountType": "N/A", "total": 0.0, "available": 0.0}
+
+    async def tg_get_unified_balances(self) -> List[Dict[str, Any]]:
+        """Lista balances por moneda de la cuenta UNIFIED (para Telegram)."""
+        if getattr(self, 'trader', None):
+            try:
+                items = await asyncio.to_thread(self.trader.get_unified_balances)
+                return items or []
+            except Exception:
+                pass
+        return []
+
+    async def tg_spot_sell_base(self, symbol: str, qty: float) -> Dict[str, Any]:
+        """Vende a mercado en Spot usando cantidad base (p. ej., vender 0.5 BTC en BTCUSDT)."""
+        sym = str(symbol or "").upper()
+        try:
+            q = float(qty)
+        except Exception:
+            q = 0.0
+        if q <= 0:
+            return {"executed": False, "action": "SPOT_SELL", "symbol": sym, "error": "qty_invalid"}
+        if not self.cfg.execute_orders or not getattr(self, 'trader', None):
+            return {"executed": False, "action": "SPOT_SELL", "symbol": sym, "qty": q, "reason": "EXEC_DISABLED"}
+        try:
+            resp = await asyncio.to_thread(self.trader.place_spot_market_sell, sym, q)
+            return {"executed": True, "action": "SPOT_SELL", "symbol": sym, "qty": q, "resp": resp, "category": "spot"}
+        except Exception as e:
+            return {"executed": False, "action": "SPOT_SELL", "symbol": sym, "qty": q, "error": str(e)}
 
     async def _set_leverage_bulk(self, symbols: List[str], leverage: int, max_concurrency: int = 6,
                                  batch_size: int = 5, batch_sleep: float = 0.2) -> Dict[str, dict]:

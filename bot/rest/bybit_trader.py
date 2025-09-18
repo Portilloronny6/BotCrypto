@@ -1211,3 +1211,55 @@ class BybitTrader:
         else:
             # Otras categorías (inverse, option, etc.) no soportadas explícitamente
             raise ValueError(f"category no soportada para MARKET: {self.category}")
+
+
+
+    def get_unified_balances(self) -> list[dict]:
+        """Lista balances por moneda desde cuenta UNIFIED.
+
+        Retorna lista de dicts: [{coin, available, total, raw}] solo con available>0.
+        """
+        try:
+            resp = self._http.get_wallet_balance(accountType="UNIFIED")
+            result = (resp or {}).get("result") or {}
+            list_items = result.get("list") or []
+            if not list_items:
+                return []
+            item = list_items[0] or {}
+            coins = item.get("coin") or []
+        except Exception as e:
+            self._log.info("get_unified_balances error: %s", e)
+            return []
+        out: list[dict] = []
+        for c in coins or []:
+            try:
+                coin = str(c.get("coin") or "").upper()
+            except Exception:
+                coin = c.get("coin")
+            # available preferente
+            avail = None
+            for k in ("availableToWithdraw", "free", "availableBalance", "walletBalance", "equity"):
+                v = c.get(k)
+                if v is not None:
+                    try:
+                        avail = float(v)
+                        break
+                    except Exception:
+                        continue
+            if not avail or avail <= 0:
+                continue
+            total = None
+            for k in ("walletBalance", "equity", "total"):
+                v = c.get(k)
+                if v is not None:
+                    try:
+                        total = float(v)
+                        break
+                    except Exception:
+                        continue
+            out.append({"coin": coin, "available": float(avail or 0.0), "total": float(total or 0.0), "raw": c})
+        try:
+            out.sort(key=lambda x: x.get("available", 0.0), reverse=True)
+        except Exception:
+            pass
+        return out

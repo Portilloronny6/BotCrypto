@@ -56,6 +56,8 @@ class TelegramNotifier:
     get_kline_status_for_symbol: Optional[Callable[[str], Dict[str, Any]]] = None
     # Callbacks para configuración avanzada (inyectados desde App)
     get_wallet_overview: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None
+    get_unified_balances: Optional[Callable[[], Awaitable[List[Dict[str, Any]]]]] = None
+    spot_sell_base: Optional[Callable[[str, float], Awaitable[Dict[str, Any]]]] = None
     set_market_and_leverage: Optional[Callable[[str, Optional[int]], Awaitable[Tuple[str, int]]]] = None
     set_order_pct: Optional[Callable[[float], Awaitable[float]]] = None
     get_current_settings: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None
@@ -2105,6 +2107,186 @@ class TelegramNotifier:
                 await msg.answer(f"Error obteniendo estadísticas: {e}")
                 return
             await msg.answer(self.fmt_stats(stats))
+
+        # --- Wallet UNIFIED: listar y vender a mercado (Spot) ---
+        @self.dp.message(Command("wallet"))
+        async def handle_wallet(msg: Message):
+            async def _render_wallet():
+                ov = await self._fetch_wallet_overview()
+                total = float(ov.get("total") or 0.0)
+                avail_tot = float(ov.get("available") or 0.0)
+                lines = [
+                    "💼 Wallet UNIFIED",
+                    f"Total: <b>{_fmt_num(total)}</b> USDT • Disponible: <b>{_fmt_num(avail_tot)}</b> USDT",
+                    "",
+                    "Activos con saldo disponible:",
+                ]
+                items: List[Dict[str, Any]] = []
+                getter = getattr(self, "get_unified_balances", None)
+                if callable(getter):
+                    with contextlib.suppress(Exception):
+                        items = await getter()
+                if not items:
+                    lines.append("— Sin activos con saldo disponible —")
+                else:
+                    for it in items:
+                        try:
+                            coin = str(it.get("coin") or "").upper()
+                            av = float(it.get("available") or 0.0)
+                        except Exception:
+                            continue
+                        lines.append(f"• {coin}: <b>{_fmt_num(av)}</b>")
+                rows: List[List[InlineKeyboardButton]] = []
+                n = 0
+                for it in items or []:
+                    coin = str(it.get("coin") or "").upper()
+                    if coin in {"USDT", "USD"}:
+                        continue
+                    try:
+                        av = float(it.get("available") or 0.0)
+                    except Exception:
+                        av = 0.0
+                    if av <= 0:
+                        continue
+                    qty_s = f"{av:.12g}"
+                    rows.append([InlineKeyboardButton(text=f"Vender {coin} a mercado", callback_data=f"WALLETSELL:{coin}:{qty_s}")])
+                    n += 1
+                    if n >= 12:
+                        break
+                rows.append([
+                    InlineKeyboardButton(text="🔄 Refrescar", callback_data="WALLET:REFRESH"),
+                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+                ])
+                kb = InlineKeyboardMarkup(inline_keyboard=rows)
+                return "\n".join(lines), kb
+            text, kb = await _render_wallet()
+            await msg.answer(text, reply_markup=kb)
+
+        @self.dp.callback_query(F.data == "WALLET:REFRESH")
+        async def handle_wallet_refresh(call: CallbackQuery):
+            async def _render_wallet():
+                ov = await self._fetch_wallet_overview()
+                total = float(ov.get("total") or 0.0)
+                avail_tot = float(ov.get("available") or 0.0)
+                lines = [
+                    "💼 Wallet UNIFIED",
+                    f"Total: <b>{_fmt_num(total)}</b> USDT • Disponible: <b>{_fmt_num(avail_tot)}</b> USDT",
+                    "",
+                    "Activos con saldo disponible:",
+                ]
+                items: List[Dict[str, Any]] = []
+                getter = getattr(self, "get_unified_balances", None)
+                if callable(getter):
+                    with contextlib.suppress(Exception):
+                        items = await getter()
+                if not items:
+                    lines.append("— Sin activos con saldo disponible —")
+                else:
+                    for it in items:
+                        try:
+                            coin = str(it.get("coin") or "").upper()
+                            av = float(it.get("available") or 0.0)
+                        except Exception:
+                            continue
+                        lines.append(f"• {coin}: <b>{_fmt_num(av)}</b>")
+                rows: List[List[InlineKeyboardButton]] = []
+                n = 0
+                for it in items or []:
+                    coin = str(it.get("coin") or "").upper()
+                    if coin in {"USDT", "USD"}:
+                        continue
+                    try:
+                        av = float(it.get("available") or 0.0)
+                    except Exception:
+                        av = 0.0
+                    if av <= 0:
+                        continue
+                    qty_s = f"{av:.12g}"
+                    rows.append([InlineKeyboardButton(text=f"Vender {coin} a mercado", callback_data=f"WALLETSELL:{coin}:{qty_s}")])
+                    n += 1
+                    if n >= 12:
+                        break
+                rows.append([
+                    InlineKeyboardButton(text="🔄 Refrescar", callback_data="WALLET:REFRESH"),
+                    InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main"),
+                ])
+                kb = InlineKeyboardMarkup(inline_keyboard=rows)
+                return "\n".join(lines), kb
+            text, kb = await _render_wallet()
+            try:
+                if call.message:
+                    await call.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data.startswith("WALLETSELL:"))
+        async def handle_wallet_sell_prompt(call: CallbackQuery):
+            try:
+                _, coin, qty_s = call.data.split(":", 2)
+            except Exception:
+                return await call.answer("Dato inválido", show_alert=True)
+            coin = str(coin or "").upper()
+            if coin in {"USDT", "USD"}:
+                return await call.answer("No aplica para esta moneda", show_alert=True)
+            sym = f"{coin}USDT"
+            exec_enabled = False
+            with contextlib.suppress(Exception):
+                settings = await self._fetch_current_settings()
+                exec_enabled = bool(settings.get("execute_orders"))
+            warn = "" if exec_enabled else "\n\n⚠️ Ejecución REAL DESACTIVADA: se simulará el envío."
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ Confirmar venta a MARKET", callback_data=f"WALLETSELLCONFIRM:{sym}:{qty_s}"),
+                    InlineKeyboardButton(text="⬅️ Volver", callback_data="WALLET:REFRESH"),
+                ]
+            ])
+            try:
+                if call.message:
+                    await call.message.edit_text(
+                        f"Vas a vender a mercado en SPOT <b>{qty_s} {coin}</b> en el par <b>{sym}</b>.{warn}",
+                        reply_markup=kb
+                    )
+            except Exception:
+                pass
+            await call.answer()
+
+        @self.dp.callback_query(F.data.startswith("WALLETSELLCONFIRM:"))
+        async def handle_wallet_sell_confirm(call: CallbackQuery):
+            if not callable(getattr(self, "spot_sell_base", None)):
+                return await call.answer("Venta no disponible", show_alert=True)
+            try:
+                _, sym, qty_s = call.data.split(":", 2)
+                qty = float(qty_s)
+            except Exception:
+                return await call.answer("Dato inválido", show_alert=True)
+            try:
+                res = await self.spot_sell_base(sym, qty)
+            except Exception as e:
+                try:
+                    if call.message:
+                        await call.message.edit_text(f"❌ Error enviando orden: {e}",
+                                                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Volver", callback_data="WALLET:REFRESH")]]))
+                except Exception:
+                    pass
+                return await call.answer("Error", show_alert=True)
+            ok = bool(res.get("executed"))
+            if ok:
+                rc = None
+                rm = None
+                with contextlib.suppress(Exception):
+                    rc = (res.get("resp") or {}).get("retCode")
+                    rm = (res.get("resp") or {}).get("retMsg")
+                txt = f"✅ Venta MARKET enviada: <b>{sym}</b> qty=<b>{qty_s}</b>\nretCode={rc} retMsg={rm}"
+            else:
+                txt = f"❌ Venta NO ejecutada: {res.get('reason') or res.get('error') or 'desconocido'}"
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Volver", callback_data="WALLET:REFRESH")]])
+            try:
+                if call.message:
+                    await call.message.edit_text(txt, reply_markup=kb)
+            except Exception:
+                pass
+            await call.answer("Listo")
 
         # --- Comando para enviar una tarjeta de trade genérica ---
         @self.dp.message(Command("tradecard"))
