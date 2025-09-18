@@ -1688,7 +1688,8 @@ class TelegramNotifier:
                     tfs_by_sym: Dict[str, Set[str]] = {}
                     for _p in positions:
                         try:
-                            if not (getattr(_p, 'open', True) if hasattr(_p, 'open') else (_p.get('open', True) if isinstance(_p, dict) else True)):
+                            if not (getattr(_p, 'open', True) if hasattr(_p, 'open') else (
+                                    _p.get('open', True) if isinstance(_p, dict) else True)):
                                 continue
                             _sym = (getattr(_p, 'symbol', None) or (_p.get('symbol') if isinstance(_p, dict) else None))
                             if not _sym:
@@ -2149,7 +2150,8 @@ class TelegramNotifier:
                     if av <= 0:
                         continue
                     qty_s = f"{av:.12g}"
-                    rows.append([InlineKeyboardButton(text=f"Vender {coin} a mercado", callback_data=f"WALLETSELL:{coin}:{qty_s}")])
+                    rows.append([InlineKeyboardButton(text=f"Vender {coin} a mercado",
+                                                      callback_data=f"WALLETSELL:{coin}:{qty_s}")])
                     n += 1
                     if n >= 12:
                         break
@@ -2159,6 +2161,7 @@ class TelegramNotifier:
                 ])
                 kb = InlineKeyboardMarkup(inline_keyboard=rows)
                 return "\n".join(lines), kb
+
             text, kb = await _render_wallet()
             await msg.answer(text, reply_markup=kb)
 
@@ -2202,7 +2205,8 @@ class TelegramNotifier:
                     if av <= 0:
                         continue
                     qty_s = f"{av:.12g}"
-                    rows.append([InlineKeyboardButton(text=f"Vender {coin} a mercado", callback_data=f"WALLETSELL:{coin}:{qty_s}")])
+                    rows.append([InlineKeyboardButton(text=f"Vender {coin} a mercado",
+                                                      callback_data=f"WALLETSELL:{coin}:{qty_s}")])
                     n += 1
                     if n >= 12:
                         break
@@ -2212,6 +2216,7 @@ class TelegramNotifier:
                 ])
                 kb = InlineKeyboardMarkup(inline_keyboard=rows)
                 return "\n".join(lines), kb
+
             text, kb = await _render_wallet()
             try:
                 if call.message:
@@ -2237,7 +2242,8 @@ class TelegramNotifier:
             warn = "" if exec_enabled else "\n\n⚠️ Ejecución REAL DESACTIVADA: se simulará el envío."
             kb = InlineKeyboardMarkup(inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="✅ Confirmar venta a MARKET", callback_data=f"WALLETSELLCONFIRM:{sym}:{qty_s}"),
+                    InlineKeyboardButton(text="✅ Confirmar venta a MARKET",
+                                         callback_data=f"WALLETSELLCONFIRM:{sym}:{qty_s}"),
                     InlineKeyboardButton(text="⬅️ Volver", callback_data="WALLET:REFRESH"),
                 ]
             ])
@@ -2266,7 +2272,9 @@ class TelegramNotifier:
                 try:
                     if call.message:
                         await call.message.edit_text(f"❌ Error enviando orden: {e}",
-                                                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Volver", callback_data="WALLET:REFRESH")]]))
+                                                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                                         [InlineKeyboardButton(text="⬅️ Volver",
+                                                                               callback_data="WALLET:REFRESH")]]))
                 except Exception:
                     pass
                 return await call.answer("Error", show_alert=True)
@@ -2280,7 +2288,8 @@ class TelegramNotifier:
                 txt = f"✅ Venta MARKET enviada: <b>{sym}</b> qty=<b>{qty_s}</b>\nretCode={rc} retMsg={rm}"
             else:
                 txt = f"❌ Venta NO ejecutada: {res.get('reason') or res.get('error') or 'desconocido'}"
-            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Volver", callback_data="WALLET:REFRESH")]])
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ Volver", callback_data="WALLET:REFRESH")]])
             try:
                 if call.message:
                     await call.message.edit_text(txt, reply_markup=kb)
@@ -3715,7 +3724,8 @@ class TelegramNotifier:
                         payload = text_str.encode("utf-8", errors="replace")
                     document = BufferedInputFile(payload, filename=filename)
                     # Construir kwargs válidos para documento (sin parse_mode ni opciones de link preview)
-                    doc_kwargs = {k: v for k, v in send_kwargs.items() if k not in ("parse_mode", "disable_web_page_preview", "link_preview_options")}
+                    doc_kwargs = {k: v for k, v in send_kwargs.items() if
+                                  k not in ("parse_mode", "disable_web_page_preview", "link_preview_options")}
                     caption = "El mensaje excedía el límite de 4096 caracteres y se adjunta como archivo de texto."
                     msg = await self.bot.send_document(chat_id, document=document, caption=caption, **doc_kwargs)
                 else:
@@ -5525,7 +5535,7 @@ class TelegramNotifier:
             f"\n🔍 <b>Auditoría</b>\n"
             f"ADX = {sig.get('adx')}{adx_paren}\n{lb_line}\n"
             f"EMAf = {sig.get('ema_fast')}\n"
-            f"EMAs = {sig.get('ema_slow')}\n"
+            f"EMAs = {sig.get('ema_slow')}"
         )
 
         parts = [head]
