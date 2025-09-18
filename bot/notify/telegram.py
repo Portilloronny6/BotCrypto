@@ -774,6 +774,14 @@ class TelegramNotifier:
                     nm = getter_names()
                     if isinstance(nm, list) and nm:
                         names = nm
+            # Display labels with icons if available
+            display_map: Dict[str, str] = {}
+            getter_disp = getattr(self, 'get_dependency_profile_display_names', None)
+            if callable(getter_disp):
+                with contextlib.suppress(Exception):
+                    dm = getter_disp()
+                    if isinstance(dm, dict):
+                        display_map = dm
             cur_prof = None
             getter_cur = getattr(self, 'get_symbol_dependency_profile', None)
             if callable(getter_cur):
@@ -782,9 +790,11 @@ class TelegramNotifier:
             rows: List[List[InlineKeyboardButton]] = []
             for p in names:
                 mark = "✅ " if cur_prof == p else ""
-                rows.append([InlineKeyboardButton(text=f"{mark}{p}", callback_data=f"SYMPROFILE:{p}")])
+                label = display_map.get(p, p)
+                rows.append([InlineKeyboardButton(text=f"{mark}{label}", callback_data=f"SYMPROFILE:{p}")])
             if cur_prof:
-                rows.append([InlineKeyboardButton(text=f"➡️ Continuar con perfil actual: {cur_prof}",
+                cur_label = display_map.get(cur_prof, cur_prof)
+                rows.append([InlineKeyboardButton(text=f"➡️ Continuar con perfil actual: {cur_label}",
                                                   callback_data="SYMPROFILE_USE_CUR")])
             kb = InlineKeyboardMarkup(inline_keyboard=rows)
             await call.message.edit_text(
@@ -1138,9 +1148,17 @@ class TelegramNotifier:
                     if callable(getter):
                         with contextlib.suppress(Exception):
                             names = getter() or []
+                    # Map to display labels with icons if available
+                    labels = names
+                    getter_disp = getattr(self, 'get_dependency_profile_display_names', None)
+                    if callable(getter_disp):
+                        with contextlib.suppress(Exception):
+                            dm = getter_disp() or {}
+                            if isinstance(dm, dict) and names:
+                                labels = [dm.get(n, n) for n in names]
                     return await msg.answer(
                         "Uso: /set_profile SYMBOL PROFILE\nPerfiles disponibles: " + (
-                            ", ".join(names) if names else "light, intraday, swing"))
+                            ", ".join(labels) if labels else "light, intraday, swing"))
                 _, sym, prof = parts
                 ok = False
                 setter = getattr(self, 'on_set_symbol_dependency_profile', None)
@@ -4846,6 +4864,36 @@ class TelegramNotifier:
         except Exception:
             return "?"
 
+    def _compute_duration_text(self, ev: Dict[str, Any]) -> Optional[str]:
+        """Calcula el mismo texto de duración que usan las trade cards (entry_at → exit_at/closed_at o ahora)."""
+        try:
+            meta = ev.get('meta') or {}
+            ent_t = (meta or {}).get('entry_at')
+            ext_t = (meta or {}).get('exit_at') or ev.get('closed_at')
+            # Fallback a ahora si no hay salida (p. ej., TP parcial)
+            if ent_t and not ext_t:
+                ext_t = int(time.time())
+            if ent_t and ext_t:
+                et = int(ent_t)
+                xt = int(ext_t)
+                if et > 10_000_000_000:
+                    et //= 1000
+                if xt > 10_000_000_000:
+                    xt //= 1000
+                sec = max(0, xt - et)
+                m, s = divmod(sec, 60)
+                h, m = divmod(m, 60)
+                d, h = divmod(h, 24)
+                if d > 0:
+                    return f"{d}d {h:02d}:{m:02d} horas"
+                elif h > 0:
+                    return f"{h:02d}:{m:02d} horas"
+                else:
+                    return f"{m} minutos"
+        except Exception:
+            pass
+        return None
+
     async def _fetch_json(self, url: str) -> Optional[Dict[str, Any]]:
         """Helper para fetch json."""
         timeout = aiohttp.ClientTimeout(total=15)
@@ -5678,8 +5726,7 @@ class TelegramNotifier:
             lines.append(f"\n💸 Sangría total: <b>{_num(usdt_value)} USDT</b>")
         return "\n".join(lines)
 
-    @staticmethod
-    def fmt_tp_sl(ev: dict) -> str:
+    def fmt_tp_sl(self, ev: dict) -> str:
         """Formatea un evento de TP/SL/Trailing para Telegram (HTML)."""
         t = str(ev.get('type') or '').upper()
         sym = ev.get('symbol')
@@ -5731,6 +5778,9 @@ class TelegramNotifier:
                 f"🎯 TP Parcial ({label}) — <b>{sym}</b> ({side})",
                 f"• Precio: <b>{price}</b>",
             ]
+            dur_text = self._compute_duration_text(ev)
+            if dur_text:
+                lines.append(f"⏱ Duración: <b>{dur_text}</b>")
             if qty is not None:
                 lines.append(f"• Cantidad ejecutada: <b>{_fmt_num(qty)}</b>")
             if qrem is not None:
@@ -5813,6 +5863,9 @@ class TelegramNotifier:
                 f"🏁 Trailing Stop — <b>{sym}</b> ({side})",
                 f"• Precio salida: <b>{price}</b>",
             ]
+            dur_text = self._compute_duration_text(ev)
+            if dur_text:
+                lines.append(f"⏱ Duración: <b>{dur_text}</b>")
             if qty is not None:
                 lines.append(f"• Cantidad: <b>{qty}</b>")
             if market:
@@ -6462,6 +6515,13 @@ class TelegramNotifier:
             pass
         if interval:
             lines.append(f"⏱ TF: {interval}")
+        # Duración (mismo formato que la trade card)
+        try:
+            dur_text = self._compute_duration_text(ev)
+            if dur_text:
+                lines.append(f"⏱ Duración: <b>{dur_text}</b>")
+        except Exception:
+            pass
         # Cuerpo principal
         entry_v = ev.get('entry')
         exit_v = ev.get('exit')

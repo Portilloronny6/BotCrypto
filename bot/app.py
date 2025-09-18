@@ -25,7 +25,7 @@ from bot.positions.manager import PositionManager
 from bot.rest.bybit_rest import fetch_ohlcv, fetch_last_price, fetch_instrument_info
 from bot.rest.bybit_trader import BybitTrader
 from bot.strategy.realtime import StrategyRT
-from bot.utils.helpers import fmt_ws_status, DEPENDENCY_PROFILES
+from bot.utils.helpers import fmt_ws_status, DEPENDENCY_PROFILES, DEPENDENCY_PROFILE_DISPLAY
 from bot.utils.logging import setup_logging
 from bot.ws.kline_worker import KlineWorker
 from bot.ws.ticker_worker import TickerWorker
@@ -155,6 +155,8 @@ class App:
                 self.notifier.get_dependencies_for_symbol = self.get_dependencies_for_symbol
                 self.notifier.get_symbol_dependency_profile = self.get_symbol_dependency_profile
                 self.notifier.get_dependency_profile_names = lambda: list(self.dep_profiles.keys())
+                # Etiquetas con iconos para UI
+                self.notifier.get_dependency_profile_display_names = lambda: dict(DEPENDENCY_PROFILE_DISPLAY)
                 import asyncio as _asyncio
                 self.notifier.on_set_symbol_dependency_profile = lambda sym, name: _asyncio.to_thread(
                     self.set_symbol_dependency_profile, sym, name)

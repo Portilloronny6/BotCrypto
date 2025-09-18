@@ -205,13 +205,13 @@ def fmt_ws_status(d: Dict[str, Any]) -> str:
 
 # Perfil ligero: 15m depende de 1h y 4h
 PROFILE_LIGHT = {
-    '15m': ['1h', '4h'],
+    '15m': ['1h'],
 }
 
 # Perfil intradía: validaciones más estrictas con 12h y 1d
 PROFILE_INTRADAY = {
-    '15m': ['1h', '4h', '12h'],
-    '1h': ['4h', '12h', '1d'],
+    '15m': ['1h', '4h'],
+    '1h': ['4h', '12h'],
 }
 
 # Perfil swing: entradas en 4h validadas por 12h y 1d; 1d por 1w
@@ -230,4 +230,12 @@ DEPENDENCY_PROFILES = {
     'Intraday': PROFILE_INTRADAY,
     'Swing': PROFILE_SWING,
     'Pruebas (no usar)': PROFILE_TEST,
+}
+
+# Etiquetas con íconos para mostrar en UI (no cambiar claves internas)
+DEPENDENCY_PROFILE_DISPLAY = {
+    'Light': '💡 Light',
+    'Intraday': '⚡️ Intraday',
+    'Swing': '🕰️ Swing',
+    'Pruebas (no usar)': '🧪 Pruebas (no usar)',
 }
