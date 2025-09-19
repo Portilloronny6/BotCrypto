@@ -3023,7 +3023,7 @@ class App:
             ema55 = float(cond.get('ema_slow') or 0.0)
             if ema55 <= 0:
                 return
-            near = abs(float(price) - ema55) / ema55 <= 0.005  # 0.5% de tolerancia
+            near = abs(float(price) - ema55) / ema55 <= 0.01  # 1% de tolerancia
             if not near:
                 return
             # Si hay señal de continuación, remover bloqueos para la dirección respectiva
