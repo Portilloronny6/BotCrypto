@@ -181,6 +181,126 @@ class App:
                     )
             except Exception:
                 logging.exception("No se pudo inicializar AlertManager")
+            # Espejo: replicar automáticamente mensajes desde tu chat al canal (opcional, controlado por env)
+            try:
+                admin_id = int(os.getenv("TG_ADMIN_CHAT_ID", "0") or "0")
+            except Exception:
+                admin_id = 0
+            try:
+                channel_id = int(os.getenv("TG_CHANNEL_ID", "0") or "0")
+            except Exception:
+                channel_id = 0
+            mirror_enabled = str(os.getenv("TG_MIRROR_ENABLED", "1")).strip() not in {"0", "false", "False", "no"}
+            # Enviar solo cuando la fuente es el chat admin; evita duplicados e interfiere lo mínimo
+            if mirror_enabled and (admin_id or channel_id):
+                # Wrapper para textos directos
+                if hasattr(self.notifier, "send_to_chat"):
+                    _send_to_chat_orig = self.notifier.send_to_chat
+
+                    async def _send_to_chat_mirror(chat_id: int, text: str):
+                        await _send_to_chat_orig(chat_id, text)
+                        if channel_id and (chat_id == admin_id) and (channel_id != chat_id):
+                            # Respetar preferencia del admin para 'Condición de mercado'
+                            try:
+                                t = str(text or "").strip().replace("<b>", "").replace("</b>", "")
+                                tl = t.lower()
+                                is_mc = ("condición de mercado" in tl) or ("condicion de mercado" in tl)
+                            except Exception:
+                                is_mc = False
+                            if is_mc:
+                                try:
+                                    prefs = getattr(self.notifier, "user_market_updates_enabled", {}) or {}
+                                    admin_wants = bool(prefs.get(admin_id, False))
+                                except Exception:
+                                    admin_wants = False
+                                if not admin_wants:
+                                    return
+                            await _send_to_chat_orig(channel_id, text)
+
+                    self.notifier.send_to_chat = _send_to_chat_mirror  # type: ignore[attr-defined]
+                # Wrapper para hilos (threaded replies)
+                if hasattr(self.notifier, "send_to_chat_thread"):
+                    _send_to_chat_thread_orig = self.notifier.send_to_chat_thread
+
+                    async def _send_to_chat_thread_mirror(chat_id: int, thread_key: str, text: str):
+                        await _send_to_chat_thread_orig(chat_id, thread_key, text)
+                        if channel_id and (chat_id == admin_id) and (channel_id != chat_id):
+                            # Respetar preferencia del admin para 'Condición de mercado'
+                            try:
+                                t = str(text or "").strip().replace("<b>", "").replace("</b>", "")
+                                tl = t.lower()
+                                is_mc = ("condición de mercado" in tl) or ("condicion de mercado" in tl)
+                            except Exception:
+                                is_mc = False
+                            if is_mc:
+                                try:
+                                    prefs = getattr(self.notifier, "user_market_updates_enabled", {}) or {}
+                                    admin_wants = bool(prefs.get(admin_id, False))
+                                except Exception:
+                                    admin_wants = False
+                                if not admin_wants:
+                                    return
+                            await _send_to_chat_thread_orig(channel_id, thread_key, text)
+
+                    self.notifier.send_to_chat_thread = _send_to_chat_thread_mirror  # type: ignore[attr-defined]
+                # Wrapper para gráficos/captions
+                if hasattr(self.notifier, "create_and_send_candle_chart"):
+                    _create_and_send_chart_orig = self.notifier.create_and_send_candle_chart
+
+                    async def _create_and_send_candle_chart_mirror(chat_id: int, ev, thread_key, caption=None):
+                        await _create_and_send_chart_orig(chat_id, ev, thread_key, caption=caption)
+                        if channel_id and (chat_id == admin_id) and (channel_id != chat_id):
+                            # Respetar preferencia del admin si el caption es 'Condición de mercado'
+                            is_mc = False
+                            try:
+                                if caption:
+                                    t = str(caption or "").strip().replace("<b>", "").replace("</b>", "")
+                                    tl = t.lower()
+                                    is_mc = ("condición de mercado" in tl) or ("condicion de mercado" in tl)
+                            except Exception:
+                                is_mc = False
+                            if is_mc:
+                                try:
+                                    prefs = getattr(self.notifier, "user_market_updates_enabled", {}) or {}
+                                    admin_wants = bool(prefs.get(admin_id, False))
+                                except Exception:
+                                    admin_wants = False
+                                if not admin_wants:
+                                    return
+                            await _create_and_send_chart_orig(channel_id, ev, thread_key, caption=caption)
+
+                    self.notifier.create_and_send_candle_chart = _create_and_send_candle_chart_mirror  # type: ignore[attr-defined]
+                # Wrapper para envíos filtrados por suscripción (market conditions, etc.)
+                if hasattr(self.notifier, "send_for"):
+                    _send_for_orig = self.notifier.send_for
+
+                    async def _send_for_mirror(symbol: str, interval: str, text: str):
+                        await _send_for_orig(symbol, interval, text)
+                        try:
+                            if admin_id and channel_id:
+                                subs = getattr(self.notifier, "subscriptions", {}) or {}
+                                targets = [uid for uid, subs_set in subs.items() if ((symbol or "").upper(), interval) in subs_set]
+                                if admin_id in targets:
+                                    # Respetar la preferencia del admin para 'Condición de mercado'
+                                    try:
+                                        t = str(text or "").strip().replace("<b>", "").replace("</b>", "")
+                                        tl = t.lower()
+                                        is_mc = ("condición de mercado" in tl) or ("condicion de mercado" in tl)
+                                    except Exception:
+                                        is_mc = False
+                                    if is_mc:
+                                        try:
+                                            prefs = getattr(self.notifier, "user_market_updates_enabled", {}) or {}
+                                            admin_wants = bool(prefs.get(admin_id, False))
+                                        except Exception:
+                                            admin_wants = False
+                                        if not admin_wants:
+                                            return
+                                    await self.notifier.send_to_chat(channel_id, text)
+                        except Exception:
+                            pass
+
+                    self.notifier.send_for = _send_for_mirror  # type: ignore[attr-defined]
         else:
             self.notifier = ConsoleNotifier()  # fallback
             self._use_on_demand = False

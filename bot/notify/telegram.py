@@ -5824,7 +5824,7 @@ class TelegramNotifier:
             ]
             dur_text = self._compute_duration_text(ev)
             if dur_text:
-                lines.append(f"⏱ Duración: <b>{dur_text}</b>")
+                lines.append(f"• Duración: <b>{dur_text}</b>")
             if qty is not None:
                 lines.append(f"• Cantidad ejecutada: <b>{_fmt_num(qty)}</b>")
             if qrem is not None:
@@ -5909,7 +5909,7 @@ class TelegramNotifier:
             ]
             dur_text = self._compute_duration_text(ev)
             if dur_text:
-                lines.append(f"⏱ Duración: <b>{dur_text}</b>")
+                lines.append(f"• Duración: <b>{dur_text}</b>")
             if qty is not None:
                 lines.append(f"• Cantidad: <b>{qty}</b>")
             if market:
@@ -6563,7 +6563,7 @@ class TelegramNotifier:
         try:
             dur_text = self._compute_duration_text(ev)
             if dur_text:
-                lines.append(f"⏱ Duración: <b>{dur_text}</b>")
+                lines.append(f"• Duración: <b>{dur_text}</b>")
         except Exception:
             pass
         # Cuerpo principal
