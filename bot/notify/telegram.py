@@ -2127,6 +2127,50 @@ class TelegramNotifier:
                 return
             await msg.answer(self.fmt_stats(stats))
 
+        @self.dp.message(Command("trades"))
+        async def handle_trades_cmd(msg: Message):
+            text_raw = (msg.text or '').strip()
+            parts = text_raw.split()
+            arg = parts[1].lower() if len(parts) > 1 else ''
+            # Acepta sinónimos comunes
+            if arg in {"futures", "future", "futuros", "fut", "linear"}:
+                cat = "linear"
+            elif arg in {"spot"}:
+                cat = "spot"
+            else:
+                # Si no se especifica, usar el market actual si existe, o por defecto linear
+                if callable(getattr(self, 'get_current_settings', None)):
+                    try:
+                        cfg = await self.get_current_settings()
+                        mk = (cfg or {}).get('market')
+                        cat = 'linear' if str(mk).lower() == 'linear' else 'spot'
+                    except Exception:
+                        cat = 'linear'
+                else:
+                    cat = 'linear'
+
+            getter = getattr(self, 'get_last_fills', None)
+            if not callable(getter):
+                await msg.answer("Este bot no tiene habilitada la consulta de trades.")
+                return
+
+            try:
+                out = await getter(cat, 30)
+            except Exception as e:
+                out = f"Error: {html.escape(str(e))}"
+            # Si el mensaje es muy largo para Telegram, enviarlo como archivo de texto
+            try:
+                if isinstance(out, str) and len(out) > 3500:
+                    fname = f"trades_{cat}_" + time.strftime('%Y%m%d_%H%M%S', time.gmtime()) + ".txt"
+                    doc = BufferedInputFile(out.encode('utf-8'), filename=fname)
+                    caption = "Últimos 30 trades — " + ("Futuros" if cat == "linear" else "Spot")
+                    await msg.answer_document(doc, caption=caption)
+                else:
+                    await msg.answer(out, disable_web_page_preview=True)
+            except Exception:
+                # Fallback por si falla el envío de documento
+                await msg.answer(out, disable_web_page_preview=True)
+
         # --- Wallet UNIFIED: listar y vender a mercado (Spot) ---
         @self.dp.message(Command("wallet"))
         async def handle_wallet(msg: Message):

@@ -328,14 +328,14 @@ class StrategyRT:
         return bool(close_long), bool(close_short)
 
     def _entry_conditions(
-        self,
-        price_above: bool,
-        price_below: bool,
-        ema_fast: float,
-        ema_slow: float,
-        lb_flags: Dict[str, bool],
-        adx_pos_slope: bool,
-        adx_neg_slope: bool,
+            self,
+            price_above: bool,
+            price_below: bool,
+            ema_fast: float,
+            ema_slow: float,
+            lb_flags: Dict[str, bool],
+            adx_pos_slope: bool,
+            adx_neg_slope: bool,
     ) -> Tuple[bool, bool]:
         """Evalúa condiciones de entrada larga y corta usando EMAs, LazyBear y ADX."""
         if self.strict_entry_lb:
@@ -343,32 +343,38 @@ class StrategyRT:
             # Long: solo darkred + pendiente ADX negativa.
             # Short: solo darkgreen + pendiente ADX negativa.
             cond_long = (
-                price_above
-                and (ema_fast > ema_slow)
-                and (lb_flags.get("darkred") and adx_neg_slope)
+                    price_above
+                    and (ema_fast > ema_slow)
+                    and (
+                            (lb_flags.get("darkred") and adx_neg_slope)
+                            or (lb_flags.get("green") and (adx_pos_slope or adx_neg_slope))
+                    )
             )
             cond_short = (
-                price_below
-                and (ema_fast < ema_slow)
-                and (lb_flags.get("darkgreen") and adx_neg_slope)
+                    price_below
+                    and (ema_fast < ema_slow)
+                    and (
+                            (lb_flags.get("darkgreen") and adx_neg_slope)
+                            or (lb_flags.get("red") and (adx_pos_slope or adx_neg_slope))
+                    )
             )
         else:
             # Lógica estándar para TFs que solo VALIDAN (dependencias superiores)
             cond_long = (
-                price_above
-                and (ema_fast > ema_slow)
-                and (
-                    (lb_flags.get("darkred") and adx_neg_slope)
-                    or (lb_flags.get("green") and (adx_pos_slope or adx_neg_slope))
-                )
+                    price_above
+                    and (ema_fast > ema_slow)
+                    and (
+                            (lb_flags.get("darkred") and adx_neg_slope)
+                            or (lb_flags.get("green") and (adx_pos_slope or adx_neg_slope))
+                    )
             )
             cond_short = (
-                price_below
-                and (ema_fast < ema_slow)
-                and (
-                    (lb_flags.get("darkgreen") and adx_neg_slope)
-                    or (lb_flags.get("red") and (adx_pos_slope or adx_neg_slope))
-                )
+                    price_below
+                    and (ema_fast < ema_slow)
+                    and (
+                            (lb_flags.get("darkgreen") and adx_neg_slope)
+                            or (lb_flags.get("red") and (adx_pos_slope or adx_neg_slope))
+                    )
             )
         return bool(cond_long), bool(cond_short)
 
@@ -383,14 +389,14 @@ class StrategyRT:
         return True
 
     def _compose_signal(
-        self,
-        *,
-        price: float,
-        closed_at: int,
-        snapshot: IndicatorSnapshot,
-        adx_pos_slope: bool,
-        adx_neg_slope: bool,
-        cond_long: bool,
+            self,
+            *,
+            price: float,
+            closed_at: int,
+            snapshot: IndicatorSnapshot,
+            adx_pos_slope: bool,
+            adx_neg_slope: bool,
+            cond_long: bool,
     ) -> dict:
         """Construye el diccionario de señal listo para consumo aguas arriba."""
         signal_type = "BUY" if cond_long else "SELL"
@@ -492,7 +498,7 @@ class StrategyRT:
         return "Neutro"
 
     def _describe_market_condition(
-        self, section: str, lb_color: str, adx_trend: str, lb_flags: Dict[str, bool]
+            self, section: str, lb_color: str, adx_trend: str, lb_flags: Dict[str, bool]
     ) -> str:
         """Devuelve una descripción en texto del contexto de mercado."""
         adx_key = "+" if adx_trend == "+" else "-"  # para mapeo (≈ trata como -)

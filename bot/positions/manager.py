@@ -193,7 +193,7 @@ class PositionManager:
                 trail_stop = None
                 # Pre-TP1: TSL fijo desde EMA55 - 1.5%
                 if (not had_tp1) and (not tp1_done) and (ema55_entry is not None):
-                    trail_stop = float(ema55_entry) * (1.0 - 0.015)
+                    trail_stop = float(ema55_entry) * (1.0 - 0.005)
                 else:
                     # Post-TP1 (o sin ema55 disponible): usar trailing por % y anclar a BE
                     be_lvl = float(entry) * (1.0 + 0.002) if tp1_done else (be_level if be_level is not None else None)

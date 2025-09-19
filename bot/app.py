@@ -148,6 +148,8 @@ class App:
                 self.notifier.list_live_linear_positions = self.list_live_linear_position_symbols
                 self.notifier.bybit_close_symbol = self.tg_bybit_close_symbol
                 self.notifier.get_spot_trades = self.get_spot_trades_text
+                # Nuevo: últimos fills/ejecuciones por categoría (linear|spot)
+                self.notifier.get_last_fills = self.tg_get_last_fills
                 # Exponer condiciones de mercado en vivo para comandos Telegram
                 self.notifier.get_last_condition = self.get_last_condition
                 self.notifier.get_all_last_conditions = self.get_all_last_conditions
@@ -1504,6 +1506,201 @@ class App:
         if not any_info:
             return "📂 Trades (Spot): sin órdenes abiertas ni balances relevantes detectados."
         return "\n".join(lines)
+
+    async def tg_get_last_fills(self, category: str, limit: int = 10) -> str:
+        """Devuelve los últimos `limit` fills (ejecuciones) de Bybit para la categoría dada.
+        category ∈ {"linear", "spot"}
+
+        Formato solicitado:
+        📋 Historial de ventas
+        
+        🔹 SYMBOL
+        • Acción: Sell|Buy
+        • Cantidad: <qty>            # sólo si es un único fill
+        • Precio: <price>
+        • Fee: <fee>                 # sólo si es un único fill
+        • Fecha: yyyy-mm-dd HH:MM:SS
+        
+        ────────────────────
+        
+        Si la orden tuvo múltiples fills, se muestra "• Operaciones:" con cada qty→fee.
+        """
+        try:
+            cat = str(category or "").lower()
+            if cat not in {"linear", "spot"}:
+                return "Uso: /trades futures|spot"
+
+            # Usar el HTTP client autenticado existente del trader si está disponible
+            http = None
+            tr = getattr(self, 'trader', None)
+            if tr is not None:
+                http = getattr(tr, '_http', None)
+            if http is None:
+                api_key = (getattr(self.cfg, 'bybit_api_key', '') or '').strip()
+                api_secret = (getattr(self.cfg, 'bybit_api_secret', '') or '').strip()
+                if not api_key or not api_secret:
+                    return "Ejecución deshabilitada: no hay conexión privada a Bybit."
+                try:
+                    http = HTTP(api_key=api_key, api_secret=api_secret,
+                                testnet=bool(getattr(self.cfg, 'bybit_testnet', False)))
+                except Exception as e:
+                    return f"No se pudo inicializar cliente Bybit: {e}"
+
+            # Helper: parse timestamp to seconds and string
+            def _parse_when(t) -> tuple[int | None, str]:
+                if t is None:
+                    return None, '—'
+                try:
+                    ts = int(t)
+                    if ts > 10_000_000_000:  # ms
+                        ts //= 1000
+                    return ts, time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(ts))
+                except Exception:
+                    return None, str(t)
+
+            # Caso especial: en FUTUROS (linear) listar posiciones cerradas (trades completados) con PnL
+            if cat == 'linear':
+                def _fetch_closed_pnl():
+                    try:
+                        resp = http.get_closed_pnl(category='linear', limit=int(limit), order='desc')
+                        res = (resp or {}).get('result') or {}
+                        return res.get('list') or []
+                    except Exception:
+                        return []
+
+                rows = await asyncio.to_thread(_fetch_closed_pnl)
+                if rows:
+                    lines: list[str] = ["📋 Historial de ventas (cerradas)", ""]
+                    sep = "\n────────────────────\n"
+                    for idx, it in enumerate(rows[: int(limit)]):
+                        try:
+                            sym = str(it.get('symbol') or '?').upper()
+                            side = (it.get('side') or it.get('positionSide') or '').title() or '—'
+                            # tamaños/precios promedio
+                            qty = it.get('size') or it.get('closedSize') or it.get('qty') or '—'
+                            entry = it.get('avgEntryPrice') or it.get('entryPrice') or it.get('avgEntry') or '—'
+                            exitp = it.get('avgExitPrice') or it.get('exitPrice') or it.get('avgExit') or '—'
+                            pnl = it.get('closedPnl') or it.get('realisedPnl') or it.get('realizedPnl')
+                            fee = it.get('fee') or it.get('cumFee') or it.get('totalFee')
+                            t_raw = it.get('updatedTime') or it.get('createdTime') or it.get('execTime')
+                            _, when = _parse_when(t_raw)
+                            # signo PnL
+                            pnl_s = None
+                            try:
+                                pnlf = float(pnl)
+                                pnl_s = ("+" if pnlf >= 0 else "") + (f"{pnlf:.6g}")
+                            except Exception:
+                                pnl_s = None
+
+                            lines.append(f"🔹 {sym}")
+                            lines.append(f"• Acción: {side}")
+                            if qty not in (None, ''):
+                                lines.append(f"• Cantidad: {qty}")
+                            # Mostrar ambos precios si se tienen
+                            if entry not in (None, '—') and exitp not in (None, '—'):
+                                lines.append(f"• Precio: {exitp} (salida) — entrada {entry}")
+                            else:
+                                price = exitp or entry or '—'
+                                lines.append(f"• Precio: {price}")
+                            if fee not in (None, ''):
+                                lines.append(f"• Fee: {fee}")
+                            if pnl_s is not None:
+                                emoji = '✅' if pnl_s.startswith('+') else '❌'
+                                lines.append(f"• PnL: {pnl_s} {emoji}")
+                            lines.append(f"• Fecha: {when}")
+                            if idx != min(len(rows), int(limit)) - 1:
+                                lines.append(sep)
+                        except Exception:
+                            continue
+                    return "\n".join(lines).rstrip()
+                # Si no hay PnL cerrado, caer al flujo de ejecuciones recientes como fallback
+
+            # Unified Trading API — executions (pybit)
+            def _fetch_execs():
+                resp = http.get_executions(category=cat, limit=int(limit), order='desc')
+                res = (resp or {}).get('result') or {}
+                return res.get('list') or []
+
+            items = await asyncio.to_thread(_fetch_execs)
+            if not items:
+                return "📋 Historial de ventas\n—"
+
+            # Tomar los más recientes hasta `limit`
+            recent = list(items[:int(limit)])
+
+            # Agrupar por orderId si existe; si no, por (symbol, side, price, minuteBucket)
+            groups: dict[tuple, list[dict]] = {}
+            for it in recent:
+                try:
+                    sym = str(it.get('symbol') or '?').upper()
+                    side = (it.get('side') or it.get('execSide') or '').title() or '—'
+                    price = it.get('execPrice') or it.get('price') or it.get('lastPrice') or '—'
+                    t_raw = it.get('execTime') or it.get('ts') or it.get('transactTime')
+                    ts, _ = _parse_when(t_raw)
+                    oid = it.get('orderId') or it.get('orderLinkId')
+                    minute = (ts // 60) if isinstance(ts, int) else 0
+                    key = (oid or None, sym, side, str(price), minute)
+                    groups.setdefault(key, []).append(it)
+                except Exception:
+                    # Si algo falla, dejarlo como un grupo aislado por su execId
+                    key = (it.get('execId') or id(it),)
+                    groups.setdefault(key, []).append(it)
+
+            # Ordenar grupos por ts más reciente dentro del grupo (desc)
+            def _group_time(g: list[dict]) -> int:
+                best = 0
+                for it in g:
+                    t_raw = it.get('execTime') or it.get('ts') or it.get('transactTime')
+                    ts, _ = _parse_when(t_raw)
+                    if isinstance(ts, int):
+                        best = max(best, ts)
+                return best
+
+            sorted_groups = sorted(groups.values(), key=_group_time, reverse=True)
+
+            lines: list[str] = ["📋 Historial de ventas", ""]
+            sep = "\n────────────────────\n"
+
+            for idx, grp in enumerate(sorted_groups):
+                # Usar el primer elemento como referencia
+                it0 = grp[0]
+                sym = str(it0.get('symbol') or '?').upper()
+                side = (it0.get('side') or it0.get('execSide') or '').title() or '—'
+                price = it0.get('execPrice') or it0.get('price') or it0.get('lastPrice') or '—'
+                t_raw = it0.get('execTime') or it0.get('ts') or it0.get('transactTime')
+                ts, when = _parse_when(t_raw)
+
+                lines.append(f"🔹 {sym}")
+                lines.append(f"• Acción: {side}")
+                if len(grp) == 1:
+                    qty = it0.get('execQty') or it0.get('lastQty') or it0.get('orderQty') or '—'
+                    fee = it0.get('execFee') or it0.get('fee')
+                    lines.append(f"• Cantidad: {qty}")
+                    lines.append(f"• Precio: {price}")
+                    if fee not in (None, ''):
+                        lines.append(f"• Fee: {fee}")
+                    lines.append(f"• Fecha: {when}")
+                else:
+                    lines.append(f"• Precio: {price}")
+                    lines.append(f"• Fecha: {when}")
+                    lines.append(f"• Operaciones:")
+                    # Listar fills en orden cronológico (más antiguo → más reciente)
+                    def _ts_of(it):
+                        t = it.get('execTime') or it.get('ts') or it.get('transactTime')
+                        s, _ = _parse_when(t)
+                        return s or 0
+                    for sub in sorted(grp, key=_ts_of):
+                        q = sub.get('execQty') or sub.get('lastQty') or sub.get('orderQty') or '—'
+                        f = sub.get('execFee') or sub.get('fee') or '—'
+                        lines.append(f"\t•\tqty={q} → fee={f}")
+                # Separador entre grupos, excepto después del último
+                if idx != len(sorted_groups) - 1:
+                    lines.append(sep)
+
+            return "\n".join(lines).rstrip()
+        except Exception as e:
+            logging.exception("tg_get_last_fills error")
+            return f"Error obteniendo trades: {e}"
 
     def _compute_order_qty(self, symbol: str, price_hint: float | None) -> float:
         """Calcula la cantidad a ordenar en función de la config (ORDER_QTY/ORDER_USD/ORDER_PCT).
