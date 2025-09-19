@@ -270,6 +270,26 @@ class App:
                             await _create_and_send_chart_orig(channel_id, ev, thread_key, caption=caption)
 
                     self.notifier.create_and_send_candle_chart = _create_and_send_candle_chart_mirror  # type: ignore[attr-defined]
+                # Wrapper para cierre: álbum (media group)
+                if hasattr(self.notifier, "create_and_send_close_album"):
+                    _create_and_send_close_album_orig = self.notifier.create_and_send_close_album
+
+                    async def _create_and_send_close_album_mirror(chat_id: int, ev, thread_key, caption=None):
+                        await _create_and_send_close_album_orig(chat_id, ev, thread_key, caption=caption)
+                        if channel_id and (chat_id == admin_id) and (channel_id != chat_id):
+                            await _create_and_send_close_album_orig(channel_id, ev, thread_key, caption=caption)
+
+                    self.notifier.create_and_send_close_album = _create_and_send_close_album_mirror  # type: ignore[attr-defined]
+                # Wrapper para cierre: trade card
+                if hasattr(self.notifier, "create_and_send_trade_card"):
+                    _create_and_send_trade_card_orig = self.notifier.create_and_send_trade_card
+
+                    async def _create_and_send_trade_card_mirror(chat_id: int, ev, thread_key, caption=None):
+                        await _create_and_send_trade_card_orig(chat_id, ev, thread_key, caption=caption)
+                        if channel_id and (chat_id == admin_id) and (channel_id != chat_id):
+                            await _create_and_send_trade_card_orig(channel_id, ev, thread_key, caption=caption)
+
+                    self.notifier.create_and_send_trade_card = _create_and_send_trade_card_mirror  # type: ignore[attr-defined]
                 # Wrapper para envíos filtrados por suscripción (market conditions, etc.)
                 if hasattr(self.notifier, "send_for"):
                     _send_for_orig = self.notifier.send_for
