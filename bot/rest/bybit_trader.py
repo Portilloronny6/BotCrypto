@@ -1077,8 +1077,14 @@ class BybitTrader:
             inst = self._get_instrument_info(sym)
             lot = (inst.get("lotSizeFilter") or {})
             qty_step = lot.get("qtyStep") or lot.get("stepSize") or "0"
+            min_qty_str = lot.get("minOrderQty") or lot.get("minQty") or "0"
+            try:
+                min_qty_d = Decimal(str(min_qty_str))
+            except Exception:
+                min_qty_d = Decimal("0")
         except Exception:
             qty_step = "0"
+            min_qty_d = Decimal("0")
 
         def _ceil_to_step_val(val: float) -> float:
             """Redondea hacia arriba respetando el tamaño de paso de cantidad."""
@@ -1119,7 +1125,14 @@ class BybitTrader:
                     "long") else "SELL"
                 close_side = "SELL" if side == "BUY" else "BUY"
 
-                q_to_send = _ceil_to_step_val(sz)
+                # Respetar minOrderQty si aplica para evitar rechazos por tamaño demasiado pequeño
+                base_qty = sz
+                try:
+                    if min_qty_d > 0 and Decimal(str(sz)) < min_qty_d:
+                        base_qty = float(min_qty_d)
+                except Exception:
+                    base_qty = sz
+                q_to_send = _ceil_to_step_val(base_qty)
                 try:
                     r = self.place_reduce_only_market(sym, close_side, q_to_send)
                     legs.append(

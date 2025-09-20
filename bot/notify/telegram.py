@@ -5602,13 +5602,35 @@ class TelegramNotifier:
         lb_line = f"LB = {sig.get('lazybear')}" + (f" ({lb_color})" if lb_color else "")
         signal = sig.get('type', 'SIGNAL')
 
-        # Cabecera BUY/SELL (nuevo formato)
+        # Cabecera BUY/SELL con mapeo a LONG/SHORT si es Futuros (linear)
         sym = sig.get('symbol')
         tf = sig.get('interval')
         price = sig.get('price')
         disp = symbol_to_display(sym)
+        # Detectar mercado (preferir meta/open_setup/order)
+        cat = ''
+        try:
+            cat = str(sig.get('category') or (sig.get('meta') or {}).get('category') or '').lower()
+        except Exception:
+            cat = ''
+        if not cat:
+            try:
+                cat = str((((sig.get('open_setup') or {}).get('meta') or {}).get('category')) or '').lower()
+            except Exception:
+                cat = ''
+        if not cat:
+            try:
+                cat = str((sig.get('order') or {}).get('category') or '').lower()
+            except Exception:
+                cat = ''
+        is_futures = (cat == 'linear')
+        sig_up = str(signal).upper()
+        is_buy = (sig_up == 'BUY')
+        base_label = 'BUY' if is_buy else 'SELL'
+        emoji = '🟢' if is_buy else '🔴'
+        side_label = ('LONG' if is_buy else 'SHORT') if is_futures else base_label
         head = (
-            f"📣 {'BUY — ' if signal == 'BUY' else 'SELL — '}{disp} {'🟢' if signal == 'BUY' else '🔴'}\n"
+            f"📣 {side_label} — {disp} {emoji}\n"
             f"⏱ TF: {tf}\n"
             f"💵 Precio: {price}"
         )
@@ -5819,7 +5841,7 @@ class TelegramNotifier:
                     pct_exec = None
 
             lines = [
-                f"🎯 TP Parcial ({label}) — <b>{sym}</b> ({side})",
+                f"🎯 TP Parcial ({label}) — <b>{sym}</b>\n",
                 f"• Precio: <b>{price}</b>",
             ]
             dur_text = self._compute_duration_text(ev)
@@ -5962,7 +5984,6 @@ class TelegramNotifier:
         interval = meta.get('interval') if isinstance(meta, dict) else None
         iv_s = f" TF={interval}" if interval else ""
         # tick-aware price formatting
-        tick = None
         try:
             tsv = (meta or {}).get('tick_size')
             tick = float(tsv) if tsv is not None else None
@@ -6026,9 +6047,7 @@ class TelegramNotifier:
         Los precios objetivo se calculan sobre el % base (no apalancado).
         """
         meta = ev.get('meta') or {}
-        sym = ev.get('symbol')
         side = str(ev.get('side') or '').lower()
-        entry = None
         try:
             entry = float(meta.get('entry') if meta.get('entry') is not None else ev.get('price'))
         except Exception:
@@ -6037,7 +6056,6 @@ class TelegramNotifier:
             except Exception:
                 entry = None
         interval = meta.get('interval') if isinstance(meta, dict) else None
-        iv_s = f" TF={interval}" if interval else ""
         # Tick size para redondeo en presentación
         tick = None
         try:
@@ -6494,7 +6512,6 @@ class TelegramNotifier:
         """
         meta = ev.get('meta') or {}
         interval = meta.get('interval') if isinstance(meta, dict) else None
-        iv_s = f"\nTF={interval}" if interval else ""
         outcome = ev.get('outcome')
         icon = {
             "POS": "✅",
@@ -6693,19 +6710,13 @@ class TelegramNotifier:
 
         # Construir bloque de ejecución
         exec_lines = ["\n⚙️ <b>Ejecución</b>"]
-        executed = None
         action = 'CLOSE'
         side = ev.get('side')
-        qty = None
-        price = None
-        lev = None
-        margin = None
         reason = None
 
         if isinstance(od, dict):
             executed = od.get('executed')
             action = od.get('action') or action
-            side = od.get('side') or side
             qty = od.get('qty')
             price = od.get('price')
             lev = od.get('leverage')
@@ -6715,7 +6726,8 @@ class TelegramNotifier:
             # Fallbacks desde el propio evento/meta
             # No asumir ejecución real si no hay detalles de orden
             executed = None
-            qty = (meta or {}).get('qty')
+            # Preferir cantidad del evento si está disponible
+            qty = ev.get('qty') or ev.get('qty_closed') or (meta or {}).get('qty_closed') or (meta or {}).get('qty')
             price = ev.get('exit')
             lev = (meta or {}).get('leverage') or (meta or {}).get('lev')
             margin = (meta or {}).get('margin') or (meta or {}).get('tradeMode')
@@ -6725,9 +6737,6 @@ class TelegramNotifier:
             exec_lines.append(f"• Estado: {'EJECUTADA' if executed else 'ENVIADA'} ({action})")
         except Exception:
             exec_lines.append(f"• Estado: ({action})")
-        # Lado
-        if side:
-            exec_lines.append(f"• Lado: {side}")
         # Cantidad
         if qty is not None:
             try:

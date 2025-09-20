@@ -104,7 +104,6 @@ class PositionManager:
                 # Actualizar remanente lógico
                 qty_remain = max(0.0, qty_remain - q) if q > 0 else qty_remain
                 # Calcular PnL bruto del parcial y tarifas estimadas (si fee_rate está disponible)
-                pnl_part_bruto = 0.0
                 try:
                     if side == 'long':
                         pnl_part_bruto = (float(last) - float(entry)) * float(q)
@@ -113,7 +112,6 @@ class PositionManager:
                 except Exception:
                     pnl_part_bruto = 0.0
                 # Estimar tarifas proporcionales (apertura/cierre) para este parcial
-                fee_rate_val = 0.0
                 try:
                     fee_rate_val = float((meta or {}).get("fee_rate") or 0.0)
                 except Exception:
@@ -170,18 +168,14 @@ class PositionManager:
 
             # 2) Actualizar picos para trailing y calcular stop según régimen solicitado
             had_tp1 = bool((meta or {}).get("tp1_done", False))
-            prev_trail = None
             try:
                 prev_trail = float((meta or {}).get("trail_stop"))
             except Exception:
                 prev_trail = None
-            ema55_entry = None
             try:
                 ema55_entry = float((meta or {}).get("ema55_entry") or 0.0) or None
             except Exception:
                 ema55_entry = None
-            be_locked = bool((meta or {}).get("be_locked", False))
-            be_level = None
             try:
                 be_level = float((meta or {}).get("be_level") or 0.0) or None
             except Exception:
@@ -191,7 +185,7 @@ class PositionManager:
                 if last > peak:
                     peak = last
                 trail_stop = None
-                # Pre-TP1: TSL fijo desde EMA55 - 1.5%
+                # Pre-TP1: TSL fijo desde EMA55 - 0.5%
                 if (not had_tp1) and (not tp1_done) and (ema55_entry is not None):
                     trail_stop = float(ema55_entry) * (1.0 - 0.005)
                 else:
@@ -207,7 +201,6 @@ class PositionManager:
                     # Si acabamos de alcanzar TP1, forzar BE exacto
                     if (not had_tp1) and tp1_done:
                         trail_stop = float(entry) * (1.0 + 0.002)
-                        be_lvl = float(trail_stop)
                 # Clamp de seguridad pre-TP1: nunca permitir trail por encima de la entrada (margen 0.05%)
                 try:
                     if (not had_tp1) and (not tp1_done) and (trail_stop is not None):
@@ -265,8 +258,8 @@ class PositionManager:
                     trough = last
                 trail_stop = None
                 if (not had_tp1) and (not tp1_done) and (ema55_entry is not None):
-                    # Pre-TP1: TSL fijo desde EMA55 + 1.5%
-                    trail_stop = float(ema55_entry) * (1.0 + 0.015)
+                    # Pre-TP1: TSL fijo desde EMA55 + 0.5%
+                    trail_stop = float(ema55_entry) * (1.0 + 0.005)
                 else:
                     # Post-TP1: trailing % anclado a BE (no aflojar por encima de BE)
                     be_lvl = float(entry) * (1.0 - 0.002) if tp1_done else (be_level if be_level is not None else None)
@@ -280,7 +273,6 @@ class PositionManager:
                     # Si acabamos de alcanzar TP1, forzar BE exacto
                     if (not had_tp1) and tp1_done:
                         trail_stop = float(entry) * (1.0 - 0.002)
-                        be_lvl = float(trail_stop)
                 # Clamp de seguridad pre-TP1: nunca permitir trail por debajo de la entrada (margen 0.05%)
                 try:
                     if (not had_tp1) and (not tp1_done) and (trail_stop is not None):
@@ -400,6 +392,8 @@ class PositionManager:
             qty_init = float((meta or {}).get("qty_init") or 0.0)
         except Exception:
             qty_init = 0.0
+        # Guardar referencia del remanente previo al cierre para auditoría
+        qty_remain_before = qty_remain
         qty_effective = qty if qty > 0 else (qty_remain if qty_remain > 0 else (qty_init if qty_init > 0 else 0.0))
         # Offline fallback: si no hay qty conocida, asumir 1 unidad y no aplicar comisiones
         offline = False
@@ -478,7 +472,7 @@ class PositionManager:
         except Exception:
             # fallback por si valores corruptos
             bucket["pnl"] = float(pnl_neto)
-        # actualizar meta con info de fees/funding
+        # actualizar meta con info de fees/funding y cantidades
         meta = dict(meta)
         if closed_at is not None:
             meta["exit_at"] = closed_at
@@ -491,6 +485,14 @@ class PositionManager:
             meta["funding_usdt"] = round(funding, 8)
         if offline:
             meta["offline"] = True
+        # Actualizar cantidades para reflejar el cierre total
+        try:
+            meta["qty_closed"] = float(qty_effective)
+            meta["qty"] = float(qty_effective)
+            meta["qty_remain_before"] = float(qty_remain_before)
+            meta["qty_remain"] = 0.0
+        except Exception:
+            pass
         # evento de salida
         event = {
             "symbol": symbol,
@@ -504,6 +506,8 @@ class PositionManager:
             "fees": round(fees_total, 8),
             "funding": round(funding, 8),
             "outcome": outcome,
+            "qty": float(qty_effective),
+            "qty_closed": float(qty_effective),
             "meta": meta,
         }
         if offline:
