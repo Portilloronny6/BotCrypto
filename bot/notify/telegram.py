@@ -134,9 +134,9 @@ class TelegramNotifier:
     _FNG_CRYPTO_THREAD: str = "FNG:CRYPTO"
     _FNG_ANALYSIS_THREAD: str = "FNG:ANALYSIS"
 
-    # ------------------------------------------------------------------
+    # -----------------------------------------------------------------
     # Helpers de uso general
-    # ------------------------------------------------------------------
+    # -----------------------------------------------------------------
     def _label_from_message(self, msg: Message) -> str:
         """Componer etiqueta legible para logs a partir de un mensaje."""
         try:
