@@ -4353,7 +4353,9 @@ class TelegramNotifier:
                 self._per_chat_last_send[chat_id] = time.monotonic()
                 if thread_key and msgs:
                     with contextlib.suppress(Exception):
-                        mid = getattr(msgs[-1], "message_id", None)
+                        # Guardar el id del PRIMER elemento del álbum como ancla del hilo,
+                        # para que las futuras respuestas apunten a la primera imagen, no a la última.
+                        mid = getattr(msgs[0], "message_id", None)
                         if isinstance(mid, int):
                             self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
                 return

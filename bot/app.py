@@ -267,6 +267,14 @@ class App:
                                     admin_wants = False
                                 if not admin_wants:
                                     return
+                            # Evitar duplicados para TP parciales/Trailing: el original delega a create_and_send_close_album,
+                            # que ya está envuelto con mirror y enviará al canal una vez.
+                            try:
+                                t_ev = str((ev or {}).get('type') or '').upper()
+                            except Exception:
+                                t_ev = ""
+                            if t_ev in ('TP_PARTIAL', 'TRAIL_STOP'):
+                                return
                             await _create_and_send_chart_orig(channel_id, ev, thread_key, caption=caption)
 
                     self.notifier.create_and_send_candle_chart = _create_and_send_candle_chart_mirror  # type: ignore[attr-defined]
