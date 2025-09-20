@@ -1192,7 +1192,6 @@ class App:
                     logging.exception("No se pudo inicializar BybitTrader para cambiar modo de margen")
                     return m
         # Decidir alcance usando el perfil de la cuenta
-        scope = "symbol"
         try:
             scope = await asyncio.to_thread(self.trader.margin_switch_scope)
         except Exception:
