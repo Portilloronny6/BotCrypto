@@ -152,9 +152,15 @@ class Config:
 
     # Trailing / Chandelier
     trailing_type: str = os.getenv("TRAILING_TYPE", "percent").lower()
-    trail_pct: float = float(os.getenv("TRAIL_PCT", 0.010))  # 1.5% por defecto
+    trail_pct: float = float(os.getenv("TRAIL_PCT", 0.015))  # 1.5% por defecto
     chandelier_k: float = float(os.getenv("CHAND_K", 3.0))
     chandelier_period: int = int(os.getenv("CHAND_PERIOD", 14))
+
+    # Offsets TSL/BE basados en EMA55 y entrada (configurables)
+    ema55_trail_init_pct: float = float(os.getenv("EMA55_TRAIL_INIT_PCT", 0.015))        # 1.5%
+    ema55_trail_pre_tp1_pct: float = float(os.getenv("EMA55_TRAIL_PRE_TP1_PCT", 0.005))  # 0.5%
+    entry_clamp_pre_tp1_pct: float = float(os.getenv("ENTRY_CLAMP_PRE_TP1_PCT", 0.0005)) # 0.05%
+    be_offset_pct: float = float(os.getenv("BE_OFFSET_PCT", 0.002))                       # 0.2%
 
     # TP parciales
     tp1_pct: float = float(os.getenv("TP1_PCT", 0.01))

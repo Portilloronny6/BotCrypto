@@ -72,6 +72,11 @@ class TelegramNotifier:
     set_tp2_pct: Optional[Callable[[float], Awaitable[float]]] = None
     set_tp1_frac: Optional[Callable[[float], Awaitable[float]]] = None
     set_tp2_frac: Optional[Callable[[float], Awaitable[float]]] = None
+    # New: EMA55/BE/clamp tunables
+    set_tsl_init_pct: Optional[Callable[[float], Awaitable[float]]] = None
+    set_tsl_pre_tp1_pct: Optional[Callable[[float], Awaitable[float]]] = None
+    set_entry_clamp_pct: Optional[Callable[[float], Awaitable[float]]] = None
+    set_be_offset_pct: Optional[Callable[[float], Awaitable[float]]] = None
     # Nuevo: callback para cerrar una posición de un usuario (chat)
     close_user_position: Optional[Callable[[int, str, str, float, int], Awaitable[Dict[str, Any]]]] = None
     chat_ids: Set[int] = field(default_factory=set)
@@ -623,10 +628,19 @@ class TelegramNotifier:
         tp1_frac = float(settings.get("tp1_frac", 0.5))
         tp2_frac = float(settings.get("tp2_frac", 0.25))
         chand_p = int(settings.get("chandelier_period", 14))
+        # Nuevos parámetros configurables
+        ema55_init = float(settings.get("ema55_trail_init_pct", 0.015))
+        ema55_pre = float(settings.get("ema55_trail_pre_tp1_pct", 0.005))
+        clamp_pre = float(settings.get("entry_clamp_pre_tp1_pct", 0.0005))
+        be_off = float(settings.get("be_offset_pct", 0.002))
         txt = (
             "⚙️ Ajustes de Trailing/TP actuales:\n"
             f"• Tipo: <b>{ttype}</b>\n"
             f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
+            f"• EMA55 TSL inicial: <b>{ema55_init * 100:.2f}%</b>\n"
+            f"• EMA55 TSL pre-TP1: <b>{ema55_pre * 100:.2f}%</b>\n"
+            f"• Clamp vs entrada (pre-TP1): <b>{clamp_pre * 100:.3f}%</b>\n"
+            f"• Offset BE tras TP1: <b>{be_off * 100:.2f}%</b>\n"
             f"• Chandelier k: <b>{chand_k:.2f}</b>\n"
             f"• Chandelier period: <b>{chand_p}</b>\n"
             f"• TP1: al <b>{tp1_pct * 100:.2f}%</b> el <b>{tp1_frac * 100:.0f}%</b>\n"
@@ -659,6 +673,22 @@ class TelegramNotifier:
             [
                 InlineKeyboardButton(text="Trail% -0.1", callback_data="TPADJ:trail_pct:-0.001"),
                 InlineKeyboardButton(text="Trail% +0.1", callback_data="TPADJ:trail_pct:0.001"),
+            ],
+            [
+                InlineKeyboardButton(text="EMA init -0.1", callback_data="TPADJ:ema_init:-0.001"),
+                InlineKeyboardButton(text="EMA init +0.1", callback_data="TPADJ:ema_init:0.001"),
+            ],
+            [
+                InlineKeyboardButton(text="EMA pre -0.1", callback_data="TPADJ:ema_pre:-0.001"),
+                InlineKeyboardButton(text="EMA pre +0.1", callback_data="TPADJ:ema_pre:0.001"),
+            ],
+            [
+                InlineKeyboardButton(text="Clamp -0.01", callback_data="TPADJ:clamp_pre:-0.0001"),
+                InlineKeyboardButton(text="Clamp +0.01", callback_data="TPADJ:clamp_pre:0.0001"),
+            ],
+            [
+                InlineKeyboardButton(text="BE off -0.1", callback_data="TPADJ:be_off:-0.001"),
+                InlineKeyboardButton(text="BE off +0.1", callback_data="TPADJ:be_off:0.001"),
             ],
             [
                 InlineKeyboardButton(text="Chand k -0.5", callback_data="TPADJ:chand_k:-0.5"),
@@ -1386,6 +1416,11 @@ class TelegramNotifier:
                 "trail_pct": self.set_trail_pct,
                 "chand_k": self.set_chandelier_k,
                 "chand_p": self.set_chandelier_period,
+                # nuevos parámetros interactivos
+                "ema_init": self.set_tsl_init_pct,
+                "ema_pre": self.set_tsl_pre_tp1_pct,
+                "clamp_pre": self.set_entry_clamp_pct,
+                "be_off": self.set_be_offset_pct,
             }
             if param not in setters or not setters[param]:
                 return await call.answer("Acción no disponible", show_alert=True)
@@ -1405,6 +1440,14 @@ class TelegramNotifier:
                 cur_val = float((s or {}).get("chandelier_k", 3.0))
             elif param == "chand_p":
                 cur_val = int((s or {}).get("chandelier_period", 14))
+            elif param == "ema_init":
+                cur_val = float((s or {}).get("ema55_trail_init_pct", 0.015))
+            elif param == "ema_pre":
+                cur_val = float((s or {}).get("ema55_trail_pre_tp1_pct", 0.005))
+            elif param == "clamp_pre":
+                cur_val = float((s or {}).get("entry_clamp_pre_tp1_pct", 0.0005))
+            elif param == "be_off":
+                cur_val = float((s or {}).get("be_offset_pct", 0.002))
             # Delta
             try:
                 if param == "chand_p":
@@ -1427,6 +1470,91 @@ class TelegramNotifier:
             except Exception:
                 pass
             await call.answer("Actualizado")
+
+        # Comandos para ajustar TSL/BE en caliente
+        @self.dp.message(Command("tsl_init"))
+        async def handle_tsl_init_cmd(msg: Message):
+            if not self.set_tsl_init_pct:
+                return await msg.answer("Acción no disponible")
+            parts = (msg.text or "").split()
+            if len(parts) < 2:
+                return await msg.answer("Uso: /tsl_init 0.015  (1.5%)")
+            val_s = parts[1].strip()
+            try:
+                if val_s.endswith("%"):
+                    v = float(val_s[:-1]) / 100.0
+                else:
+                    v = float(val_s)
+            except Exception:
+                return await msg.answer("Valor inválido")
+            try:
+                v = await self.set_tsl_init_pct(v)
+            except Exception:
+                return await msg.answer("No se pudo aplicar")
+            await msg.answer(f"TSL inicial (EMA55): {v*100:.3f}%")
+
+        @self.dp.message(Command("tsl_pre"))
+        async def handle_tsl_pre_cmd(msg: Message):
+            if not self.set_tsl_pre_tp1_pct:
+                return await msg.answer("Acción no disponible")
+            parts = (msg.text or "").split()
+            if len(parts) < 2:
+                return await msg.answer("Uso: /tsl_pre 0.005  (0.5%)")
+            val_s = parts[1].strip()
+            try:
+                if val_s.endswith("%"):
+                    v = float(val_s[:-1]) / 100.0
+                else:
+                    v = float(val_s)
+            except Exception:
+                return await msg.answer("Valor inválido")
+            try:
+                v = await self.set_tsl_pre_tp1_pct(v)
+            except Exception:
+                return await msg.answer("No se pudo aplicar")
+            await msg.answer(f"TSL pre-TP1 (EMA55): {v*100:.3f}%")
+
+        @self.dp.message(Command("tsl_clamp"))
+        async def handle_tsl_clamp_cmd(msg: Message):
+            if not self.set_entry_clamp_pct:
+                return await msg.answer("Acción no disponible")
+            parts = (msg.text or "").split()
+            if len(parts) < 2:
+                return await msg.answer("Uso: /tsl_clamp 0.0005  (0.05%)")
+            val_s = parts[1].strip()
+            try:
+                if val_s.endswith("%"):
+                    v = float(val_s[:-1]) / 100.0
+                else:
+                    v = float(val_s)
+            except Exception:
+                return await msg.answer("Valor inválido")
+            try:
+                v = await self.set_entry_clamp_pct(v)
+            except Exception:
+                return await msg.answer("No se pudo aplicar")
+            await msg.answer(f"Clamp pre-TP1 (vs entrada): {v*100:.4f}%")
+
+        @self.dp.message(Command("be_offset"))
+        async def handle_be_offset_cmd(msg: Message):
+            if not self.set_be_offset_pct:
+                return await msg.answer("Acción no disponible")
+            parts = (msg.text or "").split()
+            if len(parts) < 2:
+                return await msg.answer("Uso: /be_offset 0.002  (0.2%)")
+            val_s = parts[1].strip()
+            try:
+                if val_s.endswith("%"):
+                    v = float(val_s[:-1]) / 100.0
+                else:
+                    v = float(val_s)
+            except Exception:
+                return await msg.answer("Valor inválido")
+            try:
+                v = await self.set_be_offset_pct(v)
+            except Exception:
+                return await msg.answer("No se pudo aplicar")
+            await msg.answer(f"Break Even offset: {v*100:.3f}%")
 
         @self.dp.callback_query(F.data.startswith("LEV:"))
         async def handle_lev_select(call: CallbackQuery):
@@ -4715,6 +4843,24 @@ class TelegramNotifier:
                                 trail_price = (ent - chand_k * atr_entry) if atr_entry is not None else None
                 except Exception:
                     tp1_price = tp2_price = trail_price = None
+
+                # Override con el trailing real guardado en meta para graficar
+                try:
+                    trm = (meta or {}).get('trail_stop')
+                    if trm is not None:
+                        trail_price = float(trm)
+                except Exception:
+                    pass
+
+                # Etiqueta si el motivo del cierre fue trailing stop
+                trail_label = None
+                try:
+                    reason_key = str((ev.get('reason') or '')).upper()
+                    if reason_key == 'TRAIL_STOP':
+                        trail_label = 'TSL final'
+                except Exception:
+                    pass
+
                 chart_path = generate_candle_chart(
                     symbol=str(sym),
                     interval=str(tf),
@@ -4727,6 +4873,7 @@ class TelegramNotifier:
                     tp1=tp1_price,
                     tp2=tp2_price,
                     trail=trail_price,
+                    trail_label=trail_label,
                     show_minmax=True,
                 )
             # 2) Construir trade card
@@ -6166,7 +6313,7 @@ class TelegramNotifier:
             f"• 🎯 TP2: al {sgn}{disp_tp2_pct * 100:.2f}% el {tp2_frac * 100:.0f}% → {tp2_txt}")
         if trailing_type == 'percent':
             lines.append(
-                f"• 🏹 Trailing: {disp_trail_pct * 100:.2f}% → Stop inicial {trail_txt}")
+                f"• 🏹 Trailing: Stop inicial {trail_txt}")
         else:
             if atr_entry is not None:
                 lines.append(
@@ -6601,7 +6748,7 @@ class TelegramNotifier:
         try:
             out_up = str(outcome).upper()
             human_out = {'POS': 'Positivo', 'NEG': 'Negativo', 'EVEN': 'Neutro'}.get(out_up, str(outcome))
-            out_icon = '🔵' if out_up == 'POS' else ('🔴' if out_up == 'NEG' else '⚪️')
+            out_icon = '🟢' if out_up == 'POS' else ('🔴' if out_up == 'NEG' else '⚪️')
             lines.append(f"{out_icon} Trade: {human_out}")
         except Exception:
             pass

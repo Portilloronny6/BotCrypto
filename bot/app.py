@@ -1312,6 +1312,11 @@ class App:
             "trail_pct": trail_pct,
             "chandelier_k": chand_k,
             "chandelier_period": chand_period,
+            # EMA55/BE/clamp tunables
+            "ema55_trail_init_pct": float(getattr(self.cfg, 'ema55_trail_init_pct', 0.015)),
+            "ema55_trail_pre_tp1_pct": float(getattr(self.cfg, 'ema55_trail_pre_tp1_pct', 0.005)),
+            "entry_clamp_pre_tp1_pct": float(getattr(self.cfg, 'entry_clamp_pre_tp1_pct', 0.0005)),
+            "be_offset_pct": float(getattr(self.cfg, 'be_offset_pct', 0.002)),
             # partial TPs
             "tp1_pct": tp1_pct,
             "tp2_pct": tp2_pct,
@@ -2585,20 +2590,22 @@ class App:
                         ema55_val = None
                     if ema55_val is not None and ema55_val > 0:
                         meta_open["ema55_entry"] = float(ema55_val)
-                        # TSL inicial: 1.5% respecto a EMA55 según lado + clamp de seguridad vs entrada
+                        # TSL inicial: pct configurable respecto a EMA55 según lado + clamp de seguridad vs entrada
                         try:
+                            init_pct = float(getattr(self.cfg, 'ema55_trail_init_pct', 0.015))
+                            clamp_pre_tp1 = float(getattr(self.cfg, 'entry_clamp_pre_tp1_pct', 0.0005))
                             side_tmp = 'long' if stype == 'BUY' else 'short'
                             if side_tmp == 'long':
-                                ts = float(ema55_val) * (1.0 - 0.015)
-                                # clamp: nunca por encima de la entrada (deja margen 0.05%)
-                                ts = min(ts, float(price) * (1.0 - 0.0005))
+                                ts = float(ema55_val) * (1.0 - init_pct)
+                                # clamp: nunca por encima de la entrada (deja margen configurable)
+                                ts = min(ts, float(price) * (1.0 - clamp_pre_tp1))
                             else:
-                                ts = float(ema55_val) * (1.0 + 0.015)
-                                # clamp: nunca por debajo de la entrada (margen 0.05%)
-                                ts = max(ts, float(price) * (1.0 + 0.0005))
+                                ts = float(ema55_val) * (1.0 + init_pct)
+                                # clamp: nunca por debajo de la entrada (margen configurable)
+                                ts = max(ts, float(price) * (1.0 + clamp_pre_tp1))
                             meta_open["trail_stop"] = float(ts)
                             meta_open["trail_updated_at"] = int(time.time())
-                            meta_open["trail_init_source"] = "ema55_1.5pct"
+                            meta_open["trail_init_source"] = f"ema55_{init_pct:.4f}"
                         except Exception:
                             pass
                     # Guardar info de instrumento (tick_size, price_scale) para presentación
@@ -2627,6 +2634,10 @@ class App:
                         meta_open["trailing_type"] = str(getattr(self.cfg, 'trailing_type', 'percent')).lower()
                         meta_open["trail_pct"] = float(getattr(self.cfg, 'trail_pct', 0.015))
                         meta_open["chandelier_k"] = float(getattr(self.cfg, 'chandelier_k', 3.0))
+                        # Inyectar parámetros TSL/BE configurables para persistirlos en la operación
+                        meta_open["ema55_pre_tp1_pct"] = float(getattr(self.cfg, 'ema55_trail_pre_tp1_pct', 0.005))
+                        meta_open["entry_clamp_pre_tp1_pct"] = float(getattr(self.cfg, 'entry_clamp_pre_tp1_pct', 0.0005))
+                        meta_open["be_offset_pct"] = float(getattr(self.cfg, 'be_offset_pct', 0.002))
                         # Registrar ATR del momento de entrada si viene en la señal
                         atr_sig = None
                         try:
@@ -4012,6 +4023,11 @@ class App:
                 self.notifier.set_tp2_pct = self.tg_set_tp2_pct
                 self.notifier.set_tp1_frac = self.tg_set_tp1_frac
                 self.notifier.set_tp2_frac = self.tg_set_tp2_frac
+                # EMA55/BE/clamp tunables via Telegram
+                self.notifier.set_tsl_init_pct = self.tg_set_tsl_init_pct
+                self.notifier.set_tsl_pre_tp1_pct = self.tg_set_tsl_pre_tp1_pct
+                self.notifier.set_entry_clamp_pct = self.tg_set_entry_clamp_pct
+                self.notifier.set_be_offset_pct = self.tg_set_be_offset_pct
             except Exception:
                 pass
             # Inyección de callbacks para motor de alertas
@@ -4263,3 +4279,64 @@ class App:
                 interval_code = INTERVAL_MAP[tf]
                 tasks.append(self._warmup_one(category, sym, interval_code, tf))
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+    async def tg_set_tsl_init_pct(self, pct: float) -> float:
+        """Ajusta el porcentaje inicial del TSL respecto a EMA55 al abrir.
+        Rango sugerido: 0.0 - 0.20 (0% a 20%)."""
+        try:
+            v = float(pct)
+        except Exception:
+            v = float(getattr(self.cfg, 'ema55_trail_init_pct', 0.015))
+        v = max(0.0, min(0.20, v))
+        self.cfg.ema55_trail_init_pct = v
+        try:
+            log.info("EMA55 TSL inicial %% actualizado: %.4f", v)
+        except Exception:
+            pass
+        return v
+
+    async def tg_set_tsl_pre_tp1_pct(self, pct: float) -> float:
+        """Ajusta el porcentaje del TSL fijo pre-TP1 basado en EMA55 de entrada.
+        Rango sugerido: 0.0 - 0.10 (0% a 10%)."""
+        try:
+            v = float(pct)
+        except Exception:
+            v = float(getattr(self.cfg, 'ema55_trail_pre_tp1_pct', 0.005))
+        v = max(0.0, min(0.10, v))
+        self.cfg.ema55_trail_pre_tp1_pct = v
+        try:
+            log.info("EMA55 TSL pre-TP1 %% actualizado: %.4f", v)
+        except Exception:
+            pass
+        return v
+
+    async def tg_set_entry_clamp_pct(self, pct: float) -> float:
+        """Ajusta el clamp de seguridad pre-TP1 respecto a la entrada.
+        Rango sugerido: 0.0 - 0.02 (0% a 2%)."""
+        try:
+            v = float(pct)
+        except Exception:
+            v = float(getattr(self.cfg, 'entry_clamp_pre_tp1_pct', 0.0005))
+        v = max(0.0, min(0.02, v))
+        self.cfg.entry_clamp_pre_tp1_pct = v
+        try:
+            log.info("Clamp pre-TP1 (vs entrada) actualizado: %.6f", v)
+        except Exception:
+            pass
+        return v
+
+    async def tg_set_be_offset_pct(self, pct: float) -> float:
+        """Ajusta el offset de BE tras TP1.
+        Rango sugerido: 0.0 - 0.02 (0% a 2%)."""
+        try:
+            v = float(pct)
+        except Exception:
+            v = float(getattr(self.cfg, 'be_offset_pct', 0.002))
+        v = max(0.0, min(0.02, v))
+        self.cfg.be_offset_pct = v
+        try:
+            log.info("BE offset %% actualizado: %.4f", v)
+        except Exception:
+            pass
+        return v

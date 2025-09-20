@@ -169,7 +169,11 @@ class PybitWSMux:
                 continue
 
     def _on_message(self, msg: dict):
-        """Actualiza métricas del tópico y delega el mensaje a los callbacks registrados."""
+        """Actualiza métricas del tópico y delega el mensaje a los callbacks registrados.
+
+        También normaliza topics conocidos cuando pybit entrega el topic sin símbolo,
+        por ejemplo: tickers -> tickers.SYMBOL
+        """
         # Este callback se ejecuta en hilo interno de pybit. Bridging a asyncio loop.
         try:
             topic = None
@@ -177,16 +181,39 @@ class PybitWSMux:
                 topic = msg.get("topic")
             if not topic:
                 return
-            # métricas por tópico
+
+            # Normalización de topic para streams que omiten el símbolo
+            norm_topic = topic
+            if topic == "tickers":
+                try:
+                    data = msg.get("data") or []
+                    items = data if isinstance(data, list) else [data]
+                    if items and isinstance(items[0], dict):
+                        sym = items[0].get("symbol") or items[0].get("s")
+                        if sym:
+                            norm_topic = f"tickers.{sym}"
+                except Exception:
+                    # Si no podemos normalizar, seguimos con el topic original
+                    pass
+
+            # métricas por tópico normalizado
             now = time.monotonic()
-            self._last_message_at[topic] = now
-            self._message_count[topic] = self._message_count.get(topic, 0) + 1
-            callbacks = list(self._callbacks.get(topic, []))
+            self._last_message_at[norm_topic] = now
+            self._message_count[norm_topic] = self._message_count.get(norm_topic, 0) + 1
+            callbacks = list(self._callbacks.get(norm_topic, []))
             if not callbacks:
                 return
+
             # Usar el loop guardado durante subscribe() para despachar callbacks asíncronos
             loop = self._loop
             if loop and not loop.is_closed():
+                # Asegurar que el mensaje refleje el topic normalizado para consumidores aguas arriba
+                try:
+                    if isinstance(msg, dict) and norm_topic != topic:
+                        msg = dict(msg)
+                        msg["topic"] = norm_topic
+                except Exception:
+                    pass
                 for cb in callbacks:
                     try:
                         loop.call_soon_threadsafe(asyncio.create_task, cb(msg))
@@ -195,7 +222,7 @@ class PybitWSMux:
             else:
                 # Sin loop conocido, no ejecutar callbacks para evitar coroutines no esperadas
                 try:
-                    log.debug("No event loop available to dispatch WS message for topic %s", topic)
+                    log.debug("No event loop available to dispatch WS message for topic %s", norm_topic)
                 except Exception:
                     pass
         except Exception:
