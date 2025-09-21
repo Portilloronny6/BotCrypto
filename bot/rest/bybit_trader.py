@@ -1,8 +1,10 @@
 import logging
 import contextlib
+import time
 from decimal import Decimal, ROUND_DOWN, ROUND_UP, getcontext
 
 from pybit.unified_trading import HTTP
+from pybit.exceptions import InvalidRequestError
 
 
 class BybitTrader:
@@ -807,8 +809,15 @@ class BybitTrader:
             with contextlib.suppress(Exception):
                 self.set_category(cat_prev)
 
-    def place_reduce_only_market(self, symbol: str, side: str, qty: float) -> dict:
-        """Cierra/reduce posición con orden MARKET reduceOnly (solo linear)."""
+    def place_reduce_only_market(self, symbol: str, side: str, qty: float) -> dict | None:
+        """Cierra/reduce posición con orden MARKET reduceOnly (solo linear) de forma segura.
+
+        - Relee la posición y limita la qty al tamaño real de la posición.
+        - Redondea por debajo al paso permitido (qtyStep).
+        - Valida minOrderQty y evita enviar si la qty queda 0 o por debajo del mínimo.
+        - Reintenta una vez tras código 110017 (posición ya 0 en el envío) releyendo posición.
+        - Devuelve None si no hay posición que cerrar o si la qty válida es 0.
+        """
         if str(self.category).lower() != "linear":
             raise ValueError("reduceOnly solo aplica a category=linear")
         side = str(side or "").upper()
@@ -816,26 +825,107 @@ class BybitTrader:
             raise ValueError("side debe ser BUY o SELL")
         if qty is None or qty <= 0:
             raise ValueError("qty debe ser > 0")
-        # Ajustar qty al stepSize (sin precio para market). Usar ceil para no sub-redondear.
-        inst = self._get_instrument_info(symbol)
+
+        sym = str(symbol or "").upper()
+
+        # Info de instrumento para pasos y mínimos
+        inst = self._get_instrument_info(sym)
         lot = inst.get("lotSizeFilter", {}) or {}
         qty_step = lot.get("qtyStep") or lot.get("stepSize") or "0"
+        min_qty = lot.get("minOrderQty") or lot.get("minQty") or "0"
         try:
-            q_adj = self._ceil_to_step(qty, qty_step if qty_step not in (None, "", "0") else 0)
+            min_qty_d = Decimal(str(min_qty))
         except Exception:
-            q_adj = self._floor_to_step(qty, qty_step if qty_step not in (None, "", "0") else 0)
+            min_qty_d = Decimal("0")
+
+        # Leer posición fresca y limitar qty al tamaño real
+        pos = self.get_position(sym)
+        pos_qty = 0.0
+        pos_side = None
+        if isinstance(pos, dict):
+            with contextlib.suppress(Exception):
+                pos_qty = float(pos.get("size") or 0.0)
+            pos_side = (pos.get("side") or "").upper() if pos.get("side") else None
+        if not pos_qty or pos_qty <= 0:
+            self._log.info("[reduceOnly] %s sin posición. Omitiendo MARKET close.", sym)
+            return None
+
+        # Limitar a la posición y redondear hacia abajo al step
+        try:
+            raw = min(float(qty), float(pos_qty))
+        except Exception:
+            raw = float(pos_qty)
+        q_adj = self._floor_to_step(raw, qty_step if qty_step not in (None, "", "0") else 0)
+
+        # Validar mínimos
+        try:
+            if q_adj <= 0 or (min_qty_d > 0 and Decimal(str(q_adj)) < min_qty_d):
+                self._log.info(
+                    "[reduceOnly] %s qty inválida tras ajuste (qty=%s, min=%s, step=%s). Omitiendo.",
+                    sym, format(q_adj, 'f'), min_qty, qty_step,
+                )
+                return None
+        except Exception:
+            if q_adj <= 0:
+                self._log.info("[reduceOnly] %s qty<=0 tras ajuste. Omitiendo.", sym)
+                return None
+
         req = {
             "category": "linear",
-            "symbol": symbol.upper(),
+            "symbol": sym,
             "side": "Buy" if side == "BUY" else "Sell",
             "orderType": "Market",
             "qty": format(q_adj, 'f'),
             "reduceOnly": True,
+            "orderLinkId": f"closeMkt-{sym}-{int(time.time()*1000)}",
+            # timeInForce no es necesario para Market, pero IOC es seguro si Bybit lo acepta
+            # "timeInForce": "IOC",
         }
-        self._log.info("Placing REDUCE-ONLY MARKET %s %s qty=%s", symbol, side, req["qty"])
-        resp = self._http.place_order(**req)
-        self._log.debug("reduceOnly MARKET place_order resp: %s", resp)
-        return resp
+
+        self._log.info(
+            "Placing REDUCE-ONLY MARKET %s side=%s qty=%s (pos_qty=%.12f step=%s min=%s)",
+            sym, side, req["qty"], float(pos_qty), qty_step, min_qty,
+        )
+        try:
+            resp = self._http.place_order(**req)
+            self._log.debug("reduceOnly MARKET place_order resp: %s", resp)
+            return resp
+        except InvalidRequestError as e:
+            msg = str(e)
+            if "110017" in msg:
+                # Releer posición y decidir si reintentar o salir silenciosamente
+                pos2 = self.get_position(sym)
+                try:
+                    pos2_qty = float(pos2.get("size") or 0.0) if isinstance(pos2, dict) else 0.0
+                except Exception:
+                    pos2_qty = 0.0
+                if pos2_qty <= 0:
+                    self._log.info("[reduceOnly] %s ya está en 0 (110017). Nada que cerrar.", sym)
+                    return None
+                # Recalcular qty y reintentar una vez
+                raw2 = min(float(qty), float(pos2_qty))
+                q2 = self._floor_to_step(raw2, qty_step if qty_step not in (None, "", "0") else 0)
+                try:
+                    if q2 <= 0 or (min_qty_d > 0 and Decimal(str(q2)) < min_qty_d):
+                        self._log.info("[reduceOnly] %s qty inválida tras reintento: %s. Omitiendo.", sym, format(q2, 'f'))
+                        return None
+                except Exception:
+                    if q2 <= 0:
+                        self._log.info("[reduceOnly] %s qty<=0 tras reintento. Omitiendo.", sym)
+                        return None
+                req["qty"] = format(q2, 'f')
+                req["orderLinkId"] = req["orderLinkId"] + "-retry"
+                self._log.info("[reduceOnly] Reintentando MARKET %s qty=%s", sym, req["qty"])
+                return self._http.place_order(**req)
+            # Otros errores: propagar para que el caller maneje/loggee
+            raise
+        except Exception as e:
+            # Por si pybit lanza otra excepción que no sea InvalidRequestError pero contiene código
+            msg = str(e)
+            if "110017" in msg:
+                self._log.info("[reduceOnly] %s posición 0 detectada. Nada que cerrar.", sym)
+                return None
+            raise
 
     def get_wallet_overview(self) -> dict:
         """Obtiene resumen simple de balance en USDT.
