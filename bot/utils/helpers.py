@@ -205,12 +205,12 @@ def fmt_ws_status(d: Dict[str, Any]) -> str:
 
 # Perfil ligero: 15m depende de 1h y 4h
 PROFILE_LIGHT = {
-    '15m': ['1h', '4h'],
+    '15m': ['1h'],
 }
 
 # Perfil intradía: validaciones más estrictas con 12h y 1d
 PROFILE_INTRADAY = {
-    '15m': ['1h', '4h', '12h'],
+    '15m': ['1h', '4h'],
     '1h': ['4h', '12h'],
 }
 
