@@ -1491,7 +1491,7 @@ class TelegramNotifier:
                 v = await self.set_tsl_init_pct(v)
             except Exception:
                 return await msg.answer("No se pudo aplicar")
-            await msg.answer(f"TSL inicial (EMA55): {v*100:.3f}%")
+            await msg.answer(f"TSL inicial (EMA55): {v * 100:.3f}%")
 
         @self.dp.message(Command("tsl_pre"))
         async def handle_tsl_pre_cmd(msg: Message):
@@ -1512,7 +1512,7 @@ class TelegramNotifier:
                 v = await self.set_tsl_pre_tp1_pct(v)
             except Exception:
                 return await msg.answer("No se pudo aplicar")
-            await msg.answer(f"TSL pre-TP1 (EMA55): {v*100:.3f}%")
+            await msg.answer(f"TSL pre-TP1 (EMA55): {v * 100:.3f}%")
 
         @self.dp.message(Command("tsl_clamp"))
         async def handle_tsl_clamp_cmd(msg: Message):
@@ -1533,7 +1533,7 @@ class TelegramNotifier:
                 v = await self.set_entry_clamp_pct(v)
             except Exception:
                 return await msg.answer("No se pudo aplicar")
-            await msg.answer(f"Clamp pre-TP1 (vs entrada): {v*100:.4f}%")
+            await msg.answer(f"Clamp pre-TP1 (vs entrada): {v * 100:.4f}%")
 
         @self.dp.message(Command("be_offset"))
         async def handle_be_offset_cmd(msg: Message):
@@ -1554,7 +1554,7 @@ class TelegramNotifier:
                 v = await self.set_be_offset_pct(v)
             except Exception:
                 return await msg.answer("No se pudo aplicar")
-            await msg.answer(f"Break Even offset: {v*100:.3f}%")
+            await msg.answer(f"Break Even offset: {v * 100:.3f}%")
 
         @self.dp.callback_query(F.data.startswith("LEV:"))
         async def handle_lev_select(call: CallbackQuery):
@@ -2283,7 +2283,7 @@ class TelegramNotifier:
                 return
 
             try:
-                out = await getter(cat, 30)
+                out = await getter(cat, 100)
             except Exception as e:
                 out = f"Error: {html.escape(str(e))}"
             # Si el mensaje es muy largo para Telegram, enviarlo como archivo de texto
@@ -2291,7 +2291,7 @@ class TelegramNotifier:
                 if isinstance(out, str) and len(out) > 3500:
                     fname = f"trades_{cat}_" + time.strftime('%Y%m%d_%H%M%S', time.gmtime()) + ".txt"
                     doc = BufferedInputFile(out.encode('utf-8'), filename=fname)
-                    caption = "Últimos 30 trades — " + ("Futuros" if cat == "linear" else "Spot")
+                    caption = "Últimos 100 trades — " + ("Futuros" if cat == "linear" else "Spot")
                     await msg.answer_document(doc, caption=caption)
                 else:
                     await msg.answer(out, disable_web_page_preview=True)

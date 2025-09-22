@@ -1366,3 +1366,104 @@ class BybitTrader:
         except Exception:
             pass
         return out
+
+    def flatten_position(self, symbol: str, max_retries: int = 8, poll: float = 0.25) -> dict:
+        """Cierra la posición LINEAR por completo usando órdenes MARKET reduceOnly hasta quedar en 0.
+
+        - Cancela órdenes abiertas del símbolo para evitar bloqueos.
+        - Lee el tamaño real en Bybit en cada iteración y envía la cantidad adecuada,
+          respetando qtyStep y minOrderQty (ceiled para cubrir remanentes).
+        - Repite hasta que el tamaño sea 0 o se agoten los reintentos.
+        - Devuelve un resumen con acciones y tamaño remanente final.
+        """
+        if str(self.category).lower() != "linear":
+            return {"skipped": True, "reason": "not linear", "symbol": str(symbol or '').upper()}
+        sym = str(symbol or '').upper()
+        actions: list[dict] = []
+        # Filtros del instrumento
+        try:
+            inst = self._get_instrument_info(sym)
+            lot = (inst.get("lotSizeFilter") or {})
+            qty_step = lot.get("qtyStep") or lot.get("stepSize") or "0"
+            min_qty_str = lot.get("minOrderQty") or lot.get("minQty") or "0"
+            try:
+                min_qty_d = Decimal(str(min_qty_str))
+            except Exception:
+                min_qty_d = Decimal("0")
+        except Exception:
+            qty_step = "0"
+            min_qty_d = Decimal("0")
+
+        def _ceil_step(val: float) -> float:
+            try:
+                s = Decimal(str(qty_step))
+                if s == 0:
+                    return float(val)
+                return float((Decimal(str(val)) / s).to_integral_value(rounding=ROUND_UP) * s)
+            except Exception:
+                return float(val)
+
+        # Cancelar órdenes abiertas (best-effort)
+        with contextlib.suppress(Exception):
+            self.cancel_all_orders(sym)
+
+        retries = 0
+        last_remaining = 0.0
+        while retries < int(max_retries):
+            retries += 1
+            # Leer tamaño actual
+            try:
+                resp = self._http.get_positions(category="linear", symbol=sym)
+                result = (resp or {}).get("result") or {}
+                items = result.get("list") or []
+            except Exception as e:
+                self._log.info("flatten_position: get_positions error: %s", e)
+                items = []
+
+            # Calcular tamaño total remanente y cerrar cada pierna detectada
+            total_sz = 0.0
+            did = False
+            for it in items or []:
+                size_str = it.get("size") or it.get("positionQty") or it.get("qty")
+                try:
+                    sz = float(size_str or 0)
+                except Exception:
+                    sz = 0.0
+                if not sz or sz <= 0:
+                    continue
+                total_sz += sz
+                side_raw = (it.get("side") or it.get("positionSide") or "").strip()
+                cur_side = "BUY" if str(side_raw).lower().startswith("buy") or str(side_raw).lower().startswith("long") else "SELL"
+                close_side = "SELL" if cur_side == "BUY" else "BUY"
+                base_qty = sz
+                try:
+                    if min_qty_d > 0 and Decimal(str(sz)) < min_qty_d:
+                        base_qty = float(min_qty_d)
+                except Exception:
+                    base_qty = sz
+                q_send = _ceil_step(base_qty)
+                # Over-ask ligeramente para asegurar cierre completo; reduceOnly limita al tamaño real
+                try:
+                    q_send = float(q_send) * 1.02
+                except Exception:
+                    pass
+                try:
+                    resp = self.place_reduce_only_market(sym, close_side, float(q_send))
+                    actions.append({"side": close_side, "qty": float(q_send), "resp": resp, "retry": retries})
+                    did = True
+                except Exception as e:
+                    actions.append({"side": close_side, "qty": float(q_send), "error": str(e), "retry": retries})
+                    self._log.info("flatten_position: error cerrando %s %s: %s", sym, cur_side, e)
+            last_remaining = float(total_sz)
+            if total_sz <= 0:
+                break
+            # Si no hicimos nada en esta iteración, salir para evitar bucle muerto
+            if not did:
+                break
+            # Esperar un poco para que el estado se asiente
+            try:
+                time.sleep(float(poll))
+            except Exception:
+                pass
+
+        return {"symbol": sym, "actions": actions, "retries": retries, "remaining": float(last_remaining)}

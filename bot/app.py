@@ -508,15 +508,9 @@ class App:
         # Barrido final por si quedó remanente (lineal + ejecución habilitada)
         try:
             if self.cfg.execute_orders and getattr(self, 'trader', None) and str(self.cfg.market).lower() == 'linear':
-                for _ in range(3):  # hasta 3 intentos
-                    still_open = await asyncio.to_thread(self.trader.has_open_position, sym)
-                    if not still_open:
-                        break
-                    sweep = await asyncio.to_thread(self.trader.close_all_positions_market, sym)
-                    ev.setdefault("order_close", {})
-                    ev["order_close"]["final_sweep"] = sweep
-                    # micro espera para consolidación del estado en Bybit
-                    await asyncio.sleep(0.15)
+                summary_flat = await asyncio.to_thread(self.trader.flatten_position, sym)
+                ev.setdefault("order_close", {})
+                ev["order_close"]["final_flatten"] = summary_flat
         except Exception:
             logging.exception("Barrido final post-close falló para %s", sym)
 
@@ -810,14 +804,9 @@ class App:
                             try:
                                 if self.cfg.execute_orders and getattr(self, 'trader', None) and str(
                                         self.cfg.market).lower() == 'linear':
-                                    for _ in range(3):
-                                        if not await asyncio.to_thread(self.trader.has_open_position, symbol.upper()):
-                                            break
-                                        sweep = await asyncio.to_thread(self.trader.close_all_positions_market,
-                                                                        symbol.upper())
-                                        close_ev.setdefault('order', {})
-                                        close_ev['order']['final_sweep'] = sweep
-                                        await asyncio.sleep(0.15)
+                                    summary_flat = await asyncio.to_thread(self.trader.flatten_position, symbol.upper())
+                                    close_ev.setdefault('order', {})
+                                    close_ev['order']['final_flatten'] = summary_flat
                             except Exception:
                                 logging.exception("Barrido final post-TRAIL_STOP falló para %s", symbol)
                             # Notificar cierre
@@ -1612,25 +1601,27 @@ class App:
         return "\n".join(lines)
 
     async def tg_bybit_close_symbol(self, symbol: str) -> str:
-        """Cierra todas las piernas abiertas del símbolo en Bybit (linear) y retorna un resumen en texto."""
+        """Cierra completamente el símbolo en Bybit (linear) usando MARKET reduceOnly hasta quedar en 0."""
         sym = str(symbol or '').upper()
         if not getattr(self, 'trader', None) or str(self.cfg.market).lower() != 'linear':
             return "Cierre no disponible: ejecución deshabilitada o mercado no es linear."
         try:
-            summary = await asyncio.to_thread(self.trader.close_all_positions_market, sym)
+            summary = await asyncio.to_thread(self.trader.flatten_position, sym)
         except Exception as e:
             return f"Error cerrando {sym}: {e}"
-        legs = (summary or {}).get('legs') or []
+        actions = (summary or {}).get('actions') or []
+        remaining = (summary or {}).get('remaining')
         lines = [f"✅ Cierre a MARKET en {sym}"]
-        for lg in legs:
+        for ac in actions:
             try:
-                src = lg.get('src_side')
-                qty = lg.get('qty')
-                cs = lg.get('close_side')
-                ok = 'resp' in lg and lg.get('resp') is not None and (lg.get('error') is None)
-                lines.append(f"  - {src} {qty} → {cs} — {'OK' if ok else ('ERR: ' + str(lg.get('error')))}")
+                side = ac.get('side')
+                qty = ac.get('qty')
+                ok = 'resp' in ac and ac.get('resp') is not None and (ac.get('error') is None)
+                lines.append(f"  - {side} qty={qty} — {'OK' if ok else ('ERR: ' + str(ac.get('error')))}")
             except Exception:
                 continue
+        if remaining is not None:
+            lines.append(f"Restante: {remaining}")
         # Liberar locks por seguridad
         try:
             self._release_symbol_entry_lock(sym, 'BUY')
@@ -1679,7 +1670,7 @@ class App:
             return "📂 Trades (Spot): sin órdenes abiertas ni balances relevantes detectados."
         return "\n".join(lines)
 
-    async def tg_get_last_fills(self, category: str, limit: int = 10) -> str:
+    async def tg_get_last_fills(self, category: str, limit: int = 100) -> str:
         """Devuelve los últimos `limit` fills (ejecuciones) de Bybit para la categoría dada.
         category ∈ {"linear", "spot"}
 
@@ -1748,16 +1739,28 @@ class App:
                         try:
                             sym = str(it.get('symbol') or '?').upper()
                             side = (it.get('side') or it.get('positionSide') or '').title() or '—'
-                            # tamaños/precios promedio
-                            qty = it.get('size') or it.get('closedSize') or it.get('qty') or '—'
-                            entry = it.get('avgEntryPrice') or it.get('entryPrice') or it.get('avgEntry') or '—'
-                            exitp = it.get('avgExitPrice') or it.get('exitPrice') or it.get('avgExit') or '—'
+                            # Campos de get_closed_pnl
+                            oid = it.get('orderId')
+                            otype = it.get('orderType') or '—'
+                            exect = it.get('execType') or '—'
+                            closed_size = it.get('closedSize') or it.get('size') or '—'
+                            qty = it.get('qty') or '—'
+                            order_price = it.get('orderPrice') or '—'
+                            entry = it.get('avgEntryPrice') or '—'
+                            exitp = it.get('avgExitPrice') or '—'
+                            cum_entry_val = it.get('cumEntryValue') or '—'
+                            cum_exit_val = it.get('cumExitValue') or '—'
+                            fill_count = it.get('fillCount') or '—'
+                            leverage = it.get('leverage') or '—'
+                            open_fee = it.get('openFee') or '—'
+                            close_fee = it.get('closeFee') or '—'
                             pnl = it.get('closedPnl') or it.get('realisedPnl') or it.get('realizedPnl')
-                            fee = it.get('fee') or it.get('cumFee') or it.get('totalFee')
-                            t_raw = it.get('updatedTime') or it.get('createdTime') or it.get('execTime')
-                            _, when = _parse_when(t_raw)
+                            t_upd = it.get('updatedTime') or it.get('execTime')
+                            t_cre = it.get('createdTime')
+                            _, when_upd = _parse_when(t_upd)
+                            _, when_cre = _parse_when(t_cre)
+
                             # signo PnL
-                            pnl_s = None
                             try:
                                 pnlf = float(pnl)
                                 pnl_s = ("+" if pnlf >= 0 else "") + (f"{pnlf:.6g}")
@@ -1766,20 +1769,41 @@ class App:
 
                             lines.append(f"🔹 {sym}")
                             lines.append(f"• Acción: {side}")
-                            if qty not in (None, ''):
-                                lines.append(f"• Cantidad: {qty}")
-                            # Mostrar ambos precios si se tienen
-                            if entry not in (None, '—') and exitp not in (None, '—'):
-                                lines.append(f"• Precio: {exitp} (salida) — entrada {entry}")
-                            else:
-                                price = exitp or entry or '—'
-                                lines.append(f"• Precio: {price}")
-                            if fee not in (None, ''):
-                                lines.append(f"• Fee: {fee}")
+                            if oid:
+                                lines.append(f"• Orden: {oid}")
+                            if otype not in (None, '', '—'):
+                                lines.append(f"• Tipo: {otype}")
+                            if exect not in (None, '', '—'):
+                                lines.append(f"• Exec: {exect}")
+                            if qty not in (None, '', '—'):
+                                lines.append(f"• Qty: {qty}")
+                            if closed_size not in (None, '', '—'):
+                                lines.append(f"• Tamaño cerrado: {closed_size}")
+                            if order_price not in (None, '', '—'):
+                                lines.append(f"• Precio: {order_price}")
+                            if entry not in (None, '', '—'):
+                                lines.append(f"• Entrada prom: {entry}")
+                            if exitp not in (None, '', '—'):
+                                lines.append(f"• Salida prom: {exitp}")
+                            if cum_entry_val not in (None, '', '—'):
+                                lines.append(f"• Valor entrada: {cum_entry_val}")
+                            if cum_exit_val not in (None, '', '—'):
+                                lines.append(f"• Valor salida: {cum_exit_val}")
+                            if fill_count not in (None, '', '—'):
+                                lines.append(f"• Fills: {fill_count}")
+                            if leverage not in (None, '', '—'):
+                                lines.append(f"• Leverage: {leverage}")
+                            if open_fee not in (None, '', '—'):
+                                lines.append(f"• Fee abrir: {open_fee}")
+                            if close_fee not in (None, '', '—'):
+                                lines.append(f"• Fee cerrar: {close_fee}")
                             if pnl_s is not None:
                                 emoji = '✅' if pnl_s.startswith('+') else '❌'
                                 lines.append(f"• PnL: {pnl_s} {emoji}")
-                            lines.append(f"• Fecha: {when}")
+                            if when_cre != '—':
+                                lines.append(f"• Creado: {when_cre}")
+                            if when_upd != '—':
+                                lines.append(f"• Actualizado: {when_upd}")
                             if idx != min(len(rows), int(limit)) - 1:
                                 lines.append(sep)
                         except Exception:
@@ -1951,18 +1975,24 @@ class App:
                 details["reason"] = "locked_wait_close"
                 return details
 
-            # CLOSE: cancelar pendientes y cerrar MARKET reduce-only (todas las piernas), luego liberar lock
+            # CLOSE: cancelar pendientes y cerrar MARKET reduce-only (hasta quedar en 0), luego liberar lock
             if stype == "CLOSE" and market == "linear":
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(self.trader.cancel_all_orders, symbol)
                 details["action"] = "CLOSE"
                 summary = None
                 with contextlib.suppress(Exception):
-                    summary = await asyncio.to_thread(self.trader.close_all_positions_market, symbol)
+                    summary = await asyncio.to_thread(self.trader.flatten_position, symbol)
                 if isinstance(summary, dict):
                     details["close_summary"] = summary
-                    closed = int(summary.get("closed", 0))
-                    if closed > 0:
+                    try:
+                        remaining = float(summary.get("remaining", 0.0))
+                    except Exception:
+                        remaining = None
+                    actions_ct = len(summary.get("actions", [])) if isinstance(summary.get("actions", []), list) else 0
+                    if remaining is not None and remaining <= 0:
+                        details["executed"] = True
+                    elif actions_ct > 0:
                         details["executed"] = True
                     else:
                         details["executed"] = False
