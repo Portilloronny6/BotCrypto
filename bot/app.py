@@ -307,7 +307,8 @@ class App:
                         try:
                             if admin_id and channel_id:
                                 subs = getattr(self.notifier, "subscriptions", {}) or {}
-                                targets = [uid for uid, subs_set in subs.items() if ((symbol or "").upper(), interval) in subs_set]
+                                targets = [uid for uid, subs_set in subs.items() if
+                                           ((symbol or "").upper(), interval) in subs_set]
                                 if admin_id in targets:
                                     # Respetar la preferencia del admin para 'Condición de mercado'
                                     try:
@@ -507,12 +508,15 @@ class App:
         # Barrido final por si quedó remanente (lineal + ejecución habilitada)
         try:
             if self.cfg.execute_orders and getattr(self, 'trader', None) and str(self.cfg.market).lower() == 'linear':
-                # Si aún hay posición, reintentar barrido
-                still_open = await asyncio.to_thread(self.trader.has_open_position, sym)
-                if still_open:
+                for _ in range(3):  # hasta 3 intentos
+                    still_open = await asyncio.to_thread(self.trader.has_open_position, sym)
+                    if not still_open:
+                        break
                     sweep = await asyncio.to_thread(self.trader.close_all_positions_market, sym)
                     ev.setdefault("order_close", {})
                     ev["order_close"]["final_sweep"] = sweep
+                    # micro espera para consolidación del estado en Bybit
+                    await asyncio.sleep(0.15)
         except Exception:
             logging.exception("Barrido final post-close falló para %s", sym)
 
@@ -584,15 +588,28 @@ class App:
                     if exch_qty > 0:
                         try:
                             order_side = 'SELL' if side_pos == 'long' else 'BUY'
+                            qty_sweep = float(exch_qty)
+                            try:
+                                filt = self.trader.get_symbol_filters(symbol) or {}
+                                lot = (filt.get('lotSizeFilter') or {})
+                                step = lot.get('qtyStep') or lot.get('stepSize') or lot.get('basePrecision') or '0'
+                                if step and step not in ('0', 0, None):
+                                    from decimal import Decimal, ROUND_UP
+                                    qty_sweep = float((Decimal(str(exch_qty)) / Decimal(str(step))).to_integral_value(
+                                        rounding=ROUND_UP) * Decimal(str(step)))
+                                    # enviar un poco más; reduceOnly recorta al tamaño disponible
+                                    qty_sweep *= 1.03
+                            except Exception:
+                                pass
                             od = await asyncio.to_thread(
-                                self.trader.place_reduce_only_market, symbol, order_side, float(exch_qty)
+                                self.trader.place_reduce_only_market, symbol, order_side, float(qty_sweep)
                             )
                             ev.setdefault('order', {})
                             order_payload = {
                                 'category': 'linear',
                                 'executed': True,
                                 'side': order_side,
-                                'qty': float(exch_qty),
+                                'qty': float(qty_sweep),
                                 'resp': od,
                             }
                             if ctx == 'tick':
@@ -793,11 +810,14 @@ class App:
                             try:
                                 if self.cfg.execute_orders and getattr(self, 'trader', None) and str(
                                         self.cfg.market).lower() == 'linear':
-                                    if await asyncio.to_thread(self.trader.has_open_position, symbol.upper()):
+                                    for _ in range(3):
+                                        if not await asyncio.to_thread(self.trader.has_open_position, symbol.upper()):
+                                            break
                                         sweep = await asyncio.to_thread(self.trader.close_all_positions_market,
                                                                         symbol.upper())
                                         close_ev.setdefault('order', {})
                                         close_ev['order']['final_sweep'] = sweep
+                                        await asyncio.sleep(0.15)
                             except Exception:
                                 logging.exception("Barrido final post-TRAIL_STOP falló para %s", symbol)
                             # Notificar cierre
@@ -1836,11 +1856,13 @@ class App:
                     lines.append(f"• Precio: {price}")
                     lines.append(f"• Fecha: {when}")
                     lines.append(f"• Operaciones:")
+
                     # Listar fills en orden cronológico (más antiguo → más reciente)
                     def _ts_of(it):
                         t = it.get('execTime') or it.get('ts') or it.get('transactTime')
                         s, _ = _parse_when(t)
                         return s or 0
+
                     for sub in sorted(grp, key=_ts_of):
                         q = sub.get('execQty') or sub.get('lastQty') or sub.get('orderQty') or '—'
                         f = sub.get('execFee') or sub.get('fee') or '—'
@@ -2644,7 +2666,8 @@ class App:
                         meta_open["chandelier_k"] = float(getattr(self.cfg, 'chandelier_k', 3.0))
                         # Inyectar parámetros TSL/BE configurables para persistirlos en la operación
                         meta_open["ema55_pre_tp1_pct"] = float(getattr(self.cfg, 'ema55_trail_pre_tp1_pct', 0.005))
-                        meta_open["entry_clamp_pre_tp1_pct"] = float(getattr(self.cfg, 'entry_clamp_pre_tp1_pct', 0.0005))
+                        meta_open["entry_clamp_pre_tp1_pct"] = float(
+                            getattr(self.cfg, 'entry_clamp_pre_tp1_pct', 0.0005))
                         meta_open["be_offset_pct"] = float(getattr(self.cfg, 'be_offset_pct', 0.002))
                         # Registrar ATR del momento de entrada si viene en la señal
                         atr_sig = None
@@ -2701,6 +2724,34 @@ class App:
                             'price': price,
                             'meta': meta_open,
                         }
+                # Validar si debemos notificar apertura: solo si la orden de OPEN fue realmente ejecutada
+                send_open_msg = True
+                fail_reason = None
+                if isinstance(od, dict):
+                    try:
+                        act = str(od.get("action") or "").upper()
+                        if act == "OPEN" and not bool(od.get("executed")):
+                            send_open_msg = False
+                            try:
+                                details_list = od.get('details')
+                            except Exception:
+                                details_list = None
+                            fail_reason = od.get('reason') or (
+                                "; ".join(details_list) if details_list else None) or "no ejecutada"
+                    except Exception:
+                        pass
+                if not send_open_msg:
+                    try:
+                        fail_msg = f"❌ No se abrió {sym} (TF={tf}): {fail_reason}"
+                        if hasattr(self.notifier, 'send_to_chat_thread'):
+                            tasks.append(self.notifier.send_to_chat_thread(cid, thread_key, fail_msg))
+                        elif hasattr(self.notifier, 'send_to_chat'):
+                            tasks.append(self.notifier.send_to_chat(cid, fail_msg))
+                        else:
+                            tasks.append(self.notifier.send_text(fail_msg))
+                    except Exception:
+                        pass
+                    continue
                 # Construir mensaje (incluye setup si fue adjuntado)
                 msg_sig = self.notifier.fmt_signal(sig_for_msg) if hasattr(self.notifier, 'fmt_signal') else str(
                     sig_for_msg)
@@ -4287,7 +4338,6 @@ class App:
                 interval_code = INTERVAL_MAP[tf]
                 tasks.append(self._warmup_one(category, sym, interval_code, tf))
         await asyncio.gather(*tasks, return_exceptions=True)
-
 
     async def tg_set_tsl_init_pct(self, pct: float) -> float:
         """Ajusta el porcentaje inicial del TSL respecto a EMA55 al abrir.
