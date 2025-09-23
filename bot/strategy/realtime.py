@@ -361,20 +361,12 @@ class StrategyRT:
         else:
             # Lógica estándar para TFs que solo VALIDAN (dependencias superiores)
             cond_long = (
-                    price_above
-                    and (ema_fast > ema_slow)
-                    and (
-                            (lb_flags.get("darkred") and adx_neg_slope)
-                            or (lb_flags.get("green"))
-                    )
+                    (lb_flags.get("darkred") and adx_neg_slope)
+                    or (lb_flags.get("green"))
             )
             cond_short = (
-                    price_below
-                    and (ema_fast < ema_slow)
-                    and (
-                            (lb_flags.get("darkgreen") and adx_neg_slope)
-                            or (lb_flags.get("red"))
-                    )
+                    (lb_flags.get("darkgreen") and adx_neg_slope)
+                    or (lb_flags.get("red"))
             )
         return bool(cond_long), bool(cond_short)
 

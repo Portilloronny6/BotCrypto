@@ -163,9 +163,9 @@ class Config:
     be_offset_pct: float = float(os.getenv("BE_OFFSET_PCT", 0.002))                       # 0.2%
 
     # TP parciales
-    tp1_pct: float = float(os.getenv("TP1_PCT", 0.005))
+    tp1_pct: float = float(os.getenv("TP1_PCT", 0.003))
     tp2_pct: float = float(os.getenv("TP2_PCT", 0.01))
-    tp1_frac: float = float(os.getenv("TP1_FRAC", 0.5))
+    tp1_frac: float = float(os.getenv("TP1_FRAC", 1))
     tp2_frac: float = float(os.getenv("TP2_FRAC", 0.40))
 
     # Entorno
