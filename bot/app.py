@@ -2740,6 +2740,29 @@ class App:
                             meta_open["leverage"] = int(getattr(self.cfg, 'futures_leverage', 1) or 1)
                     except Exception:
                         pass
+                    # Persistir cantidad inicial y margen inicial para ROE correcto en CLOSE
+                    try:
+                        qty_init = float(meta_open.get("qty")) if meta_open.get("qty") is not None else None
+                    except Exception:
+                        qty_init = None
+                    if qty_init is not None and qty_init > 0:
+                        try:
+                            meta_open["qty_init"] = float(qty_init)
+                            meta_open["qty_remain"] = float(qty_init)
+                        except Exception:
+                            pass
+                        # Calcular y guardar margen inicial si es un mercado de futuros (linear) y hay leverage
+                        try:
+                            lev = float(meta_open.get("leverage") or 0.0)
+                        except Exception:
+                            lev = 0.0
+                        if str(market).lower() == "linear" and lev and lev > 0:
+                            try:
+                                entry_px = float(price)
+                                margin0 = (entry_px * float(qty_init)) / float(lev)
+                                meta_open["margin_initial_usdt"] = float(margin0)
+                            except Exception:
+                                pass
                     # Añadir a PM solo si la orden fue ejecutada (evitar listar trades fallidos)
                     can_add_pm = True
                     if isinstance(od, dict):
@@ -2966,7 +2989,8 @@ class App:
         cond = getattr(strat, 'last_condition', None)
         if not cond:
             return
-        msg_cond = self.notifier.fmt_market_condition(cond) if hasattr(self.notifier, 'fmt_market_condition') else str(cond)
+        msg_cond = self.notifier.fmt_market_condition(cond) if hasattr(self.notifier, 'fmt_market_condition') else str(
+            cond)
 
         # Enviar sólo mediante send_for si está disponible; no hay fallback legacy.
         if hasattr(self.notifier, 'send_for'):

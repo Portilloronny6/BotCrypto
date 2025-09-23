@@ -461,11 +461,19 @@ class TelegramNotifier:
         partial_filled = self._safe_float(meta.get('partial_qty_filled')) or 0.0
         qty_init = self._safe_float(meta.get('qty_init'))
 
-        # Determinar cantidad inicial efectiva
+        # Determinar cantidad inicial efectiva (robusto ante fallos de registro de parciales)
         if qty_init and qty_init > 0:
             total_qty = qty_init
         else:
-            total_qty = (qty_closed or 0.0) + (partial_filled or 0.0)
+            cand = [
+                (qty_closed or 0.0) + (partial_filled or 0.0),
+                self._safe_float(meta.get('qty')),  # qty viva en meta
+                self._safe_float(meta.get('qty_remain_before')),
+                self._safe_float(ev.get('qty_open')),
+            ]
+            # escoger la mayor válida (>0) como aproximación del tamaño inicial
+            cand_valid = [c for c in cand if c and c > 0]
+            total_qty = max(cand_valid) if cand_valid else 0.0
 
         if not total_qty or total_qty <= 0:
             return None, None
@@ -600,9 +608,23 @@ class TelegramNotifier:
             except Exception:
                 pass
             gross_pct, net_pct = self._compute_realized_return_pct(ev)
-            if net_pct is not None:
+            meta_obj = (ev.get('meta') or {})
+            # Intentar ROE por margen inicial si está disponible
+            roe_from_margin = None
+            try:
+                margin0 = float(meta_obj.get('margin_initial_usdt')) if meta_obj.get('margin_initial_usdt') is not None else None
+            except Exception:
+                margin0 = None
+            if margin0 and margin0 > 0 and (pnl_net_total is not None):
                 try:
-                    category = str((ev.get('meta') or {}).get('category') or '').lower()
+                    roe_from_margin = (float(pnl_net_total) / float(margin0)) * 100.0
+                except Exception:
+                    roe_from_margin = None
+            if roe_from_margin is not None:
+                lines.append(f"PnL: <b>{pnl_disp} USDT</b>  ({roe_from_margin:+.2f}% neto (ROE))")
+            elif net_pct is not None:
+                try:
+                    category = str(meta_obj.get('category') or '').lower()
                 except Exception:
                     category = ''
                 lev = self._get_leverage(ev)
@@ -6856,9 +6878,36 @@ class TelegramNotifier:
                 lines.append(f"\n📈 PnL neto (después de tarifas): {pnl_net:.6f} USDT")
         # Rendimiento neto ponderado (por cantidades). En futuros mostrar ROE (multiplicado por leverage).
         gross_pct, net_pct = self._compute_realized_return_pct(ev)
-        if net_pct is not None:
+        meta_obj = (ev.get('meta') or {})
+        # Preferir ROE directo usando margen inicial si está disponible
+        try:
+            margin0 = float(meta_obj.get('margin_initial_usdt')) if meta_obj.get('margin_initial_usdt') is not None else None
+        except Exception:
+            margin0 = None
+        roe_from_margin = None
+        if margin0 and margin0 > 0:
             try:
-                category = str((ev.get('meta') or {}).get('category') or '').lower()
+                # Reutilizamos PnL neto acumulado calculado antes
+                pnl_net_calc = None
+                try:
+                    # localizar variable calculada arriba en este contexto
+                    pnl_net_calc = pnl_net
+                except Exception:
+                    pnl_net_calc = None
+                if pnl_net_calc is None:
+                    try:
+                        _, pnl_net_calc = self._compute_accumulated_pnl(ev)
+                    except Exception:
+                        pnl_net_calc = None
+                if pnl_net_calc is not None:
+                    roe_from_margin = (float(pnl_net_calc) / float(margin0)) * 100.0
+            except Exception:
+                roe_from_margin = None
+        if roe_from_margin is not None:
+            lines.append(f"📏 % ponderado: {roe_from_margin:+.2f}% neto (ROE)")
+        elif net_pct is not None:
+            try:
+                category = str(meta_obj.get('category') or '').lower()
             except Exception:
                 category = ''
             lev = self._get_leverage(ev)
