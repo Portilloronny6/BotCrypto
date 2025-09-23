@@ -4215,6 +4215,13 @@ class TelegramNotifier:
         """
         if not self.bot or not self.chat_ids:
             return
+        # Evita broadcast global de "Condición de mercado"
+        try:
+            t = str(text or "").strip()
+            if t.startswith("📊 <b>Condición de mercado</b>"):
+                return
+        except Exception:
+            pass
         for cid in list(self.chat_ids):
             # broadcast: no coalescamos
             await self._enqueue(cid, text)

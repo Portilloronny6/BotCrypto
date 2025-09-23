@@ -2966,12 +2966,13 @@ class App:
         cond = getattr(strat, 'last_condition', None)
         if not cond:
             return
-        msg_cond = self.notifier.fmt_market_condition(cond) if hasattr(self.notifier, 'fmt_market_condition') else str(
-            cond)
-        if hasattr(self.notifier, 'send_for') and has_targets:
+        msg_cond = self.notifier.fmt_market_condition(cond) if hasattr(self.notifier, 'fmt_market_condition') else str(cond)
+
+        # Enviar sólo mediante send_for si está disponible; no hay fallback legacy.
+        if hasattr(self.notifier, 'send_for'):
             await self.notifier.send_for(sym, tf, msg_cond)
-        else:
-            await self.notifier.send_text(msg_cond)
+            return
+        # Si el notificador no soporta send_for, no envíes nada.
 
     async def _consume_kline(self, sym: str, tf: str, q: asyncio.Queue):
         """Consume cierres de vela, actualiza estrategia, ejecuta órdenes y notifica.
