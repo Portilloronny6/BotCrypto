@@ -347,7 +347,7 @@ class StrategyRT:
                     and (ema_fast > ema_slow)
                     and (
                             (lb_flags.get("darkred") and adx_neg_slope)
-                            or (lb_flags.get("green") and (adx_pos_slope or adx_neg_slope))
+                            or (lb_flags.get("green") and adx_pos_slope)
                     )
             )
             cond_short = (
@@ -355,7 +355,7 @@ class StrategyRT:
                     and (ema_fast < ema_slow)
                     and (
                             (lb_flags.get("darkgreen") and adx_neg_slope)
-                            or (lb_flags.get("red") and (adx_pos_slope or adx_neg_slope))
+                            or (lb_flags.get("red") and adx_pos_slope)
                     )
             )
         else:
@@ -365,7 +365,7 @@ class StrategyRT:
                     and (ema_fast > ema_slow)
                     and (
                             (lb_flags.get("darkred") and adx_neg_slope)
-                            or (lb_flags.get("green") and (adx_pos_slope or adx_neg_slope))
+                            or (lb_flags.get("green") and adx_pos_slope)
                     )
             )
             cond_short = (
@@ -373,7 +373,7 @@ class StrategyRT:
                     and (ema_fast < ema_slow)
                     and (
                             (lb_flags.get("darkgreen") and adx_neg_slope)
-                            or (lb_flags.get("red") and (adx_pos_slope or adx_neg_slope))
+                            or (lb_flags.get("red") and adx_pos_slope)
                     )
             )
         return bool(cond_long), bool(cond_short)
