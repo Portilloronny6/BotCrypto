@@ -446,6 +446,57 @@ class TelegramNotifier:
 
         return gross_total, pnl_net
 
+    def _compute_realized_return_pct(self, ev: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
+        """Devuelve (bruto_pct, neto_pct) ponderados por cantidad inicial.
+
+        - bruto_pct: usa PnL bruto acumulado (parciales + cierre)
+        - neto_pct: usa PnL neto final (después de fees y funding)
+        """
+        meta = (ev.get('meta') or {})
+        e = self._safe_float(ev.get('entry') or meta.get('entry'))
+        if not e or e <= 0:
+            return None, None
+
+        qty_closed = self._safe_float(ev.get('qty_closed') or meta.get('qty_closed')) or 0.0
+        partial_filled = self._safe_float(meta.get('partial_qty_filled')) or 0.0
+        qty_init = self._safe_float(meta.get('qty_init'))
+
+        # Determinar cantidad inicial efectiva
+        if qty_init and qty_init > 0:
+            total_qty = qty_init
+        else:
+            total_qty = (qty_closed or 0.0) + (partial_filled or 0.0)
+
+        if not total_qty or total_qty <= 0:
+            return None, None
+
+        gross_pnl, pnl_net = self._compute_accumulated_pnl(ev)
+        if gross_pnl is None:
+            return None, None
+
+        base_notional = e * total_qty
+        if base_notional <= 0:
+            return None, None
+
+        gross_pct = (gross_pnl / base_notional) * 100.0
+        net_pct = (pnl_net / base_notional) * 100.0 if pnl_net is not None else None
+        return gross_pct, net_pct
+
+    def _get_leverage(self, ev: Dict[str, Any]) -> Optional[float]:
+        meta = (ev.get('meta') or {})
+        order = ev.get('order') or {}
+        order_close = ev.get('order_close') or {}
+        lev = (
+            self._safe_float((order or {}).get('leverage'))
+            or self._safe_float((order_close or {}).get('leverage'))
+            or self._safe_float(ev.get('leverage'))
+            or self._safe_float(meta.get('leverage'))
+            or self._safe_float(meta.get('lev'))
+        )
+        if lev and lev > 0:
+            return float(lev)
+        return None
+
     def _render_history_page(self, chat_id: int, page: int, per_page: int = 5) -> Tuple[str, InlineKeyboardMarkup]:
         """Helper para render historial page."""
         items = list(self.trade_history.get(chat_id, []) or [])
@@ -487,15 +538,6 @@ class TelegramNotifier:
                     if xt > 10_000_000_000:
                         xt //= 1000
                     dur_s = fmt_duration(max(0, xt - et))
-            pnl_pct = None
-            with contextlib.suppress(Exception):
-                e = float(entry)
-                x = float(exitp)
-                if e > 0 and x > 0:
-                    if str(side).lower() in ("short", "sell"):
-                        pnl_pct = (e - x) / e * 100.0
-                    else:
-                        pnl_pct = (x - e) / e * 100.0
             tf_s = f" · TF={tf}" if tf else ""
             lines.append(f"{icon} <b>{sym}</b> ({side}){tf_s}")
             if ent_s or ext_s or dur_s:
@@ -557,8 +599,18 @@ class TelegramNotifier:
                     lines.append(f"📕 Motivo: <b>{reason_h}</b>")
             except Exception:
                 pass
-            if pnl_pct is not None:
-                lines.append(f"PnL: <b>{pnl_disp} USDT</b>  ({pnl_pct:.2f}%)")
+            gross_pct, net_pct = self._compute_realized_return_pct(ev)
+            if net_pct is not None:
+                try:
+                    category = str((ev.get('meta') or {}).get('category') or '').lower()
+                except Exception:
+                    category = ''
+                lev = self._get_leverage(ev)
+                if category == 'linear' and lev and lev > 1:
+                    roe_pct = net_pct * lev
+                    lines.append(f"PnL: <b>{pnl_disp} USDT</b>  ({roe_pct:+.2f}% neto (ROE))")
+                else:
+                    lines.append(f"PnL: <b>{pnl_disp} USDT</b>  ({net_pct:+.2f}% neto)")
             else:
                 lines.append(f"PnL: <b>{pnl_disp} USDT</b>")
             if pnl_net_total is not None:
@@ -6795,6 +6847,19 @@ class TelegramNotifier:
                 lines.append(f"\n📈 PnL neto (después de tarifas y funding): {pnl_net:.6f} USDT")
             else:
                 lines.append(f"\n📈 PnL neto (después de tarifas): {pnl_net:.6f} USDT")
+        # Rendimiento neto ponderado (por cantidades). En futuros mostrar ROE (multiplicado por leverage).
+        gross_pct, net_pct = self._compute_realized_return_pct(ev)
+        if net_pct is not None:
+            try:
+                category = str((ev.get('meta') or {}).get('category') or '').lower()
+            except Exception:
+                category = ''
+            lev = self._get_leverage(ev)
+            if category == 'linear' and lev and lev > 1:
+                roe_pct = net_pct * lev
+                lines.append(f"📏 % ponderado: {roe_pct:+.2f}% neto (ROE)")
+            else:
+                lines.append(f"📏 % ponderado: {net_pct:+.2f}% neto")
         # A partir de aquí, la Auditoría permanece igual
 
         # Bloque de auditoría: flags de cierre y snapshot de indicadores
