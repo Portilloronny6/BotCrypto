@@ -317,16 +317,28 @@ def generate_candle_chart(
 
     # 4) Líneas horizontales TP1/TP2/Trailing en panel 1 (si están disponibles)
     n = len(c)
+    tp1_legend_label = None
+    tp2_legend_label = None
     if tp1 is not None and not math.isnan(float(tp1)):
         y = float(tp1)
         ax1.axhline(y, color="#66BB6A", linestyle=":", linewidth=1.2, alpha=0.45, zorder=1)
-        ax1.text(0.5, y, f"TP1 {_fmt_num(y)}", color="#A5D6A7", fontsize=8, ha="left", va="bottom", alpha=0.9,
-                 bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#2e7d32", alpha=0.35))
+        ax1.text(
+            0.5, y, f"TP1 {_fmt_num(y)}",
+            transform=ax1.get_xaxis_transform(),
+            color="#A5D6A7", fontsize=8, ha="center", va="bottom", alpha=0.9,
+            bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#2e7d32", alpha=0.35),
+        )
+        tp1_legend_label = f"TP1 @ {_fmt_num(y)}"
     if tp2 is not None and not math.isnan(float(tp2)):
         y = float(tp2)
         ax1.axhline(y, color="#00BCD4", linestyle=":", linewidth=1.2, alpha=0.45, zorder=1)
-        ax1.text(0.5, y, f"TP2 {_fmt_num(y)}", color="#80DEEA", fontsize=8, ha="left", va="bottom", alpha=0.9,
-                 bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#00838F", alpha=0.35))
+        ax1.text(
+            0.5, y, f"TP2 {_fmt_num(y)}",
+            transform=ax1.get_xaxis_transform(),
+            color="#80DEEA", fontsize=8, ha="center", va="bottom", alpha=0.9,
+            bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#00838F", alpha=0.35),
+        )
+        tp2_legend_label = f"TP2 @ {_fmt_num(y)}"
     trail_line_handle = None
     trail_legend_label = None
     if trail is not None and not math.isnan(float(trail)):
@@ -334,8 +346,12 @@ def generate_candle_chart(
         trail_line_handle = ax1.axhline(y, color="#FF7043", linestyle=(0, (2, 2)), linewidth=1.2, alpha=0.45, zorder=1)
         right_label = f"{trail_label} {_fmt_num(y)}" if (
                     trail_label is not None and len(str(trail_label)) > 0) else f"TSL {_fmt_num(y)}"
-        ax1.text(0.5, y, right_label, color="#FFAB91", fontsize=8, ha="left", va="top", alpha=0.9,
-                 bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#E64A19", alpha=0.35))
+        ax1.text(
+            0.5, y, right_label,
+            transform=ax1.get_xaxis_transform(),
+            color="#FFAB91", fontsize=8, ha="center", va="top", alpha=0.9,
+            bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#E64A19", alpha=0.35),
+        )
         trail_legend_label = f"{trail_label} @ {_fmt_num(y)}" if (
                     trail_label is not None and len(str(trail_label)) > 0) else f"TSL @ {_fmt_num(y)}"
 
@@ -377,6 +393,14 @@ def generate_candle_chart(
     # Construir leyenda con EMA y (opcional) Entrada/Salida
     handles = [ema10_line, ema55_line]
     labels = [e10_label, e55_label]
+    # Añadir TP1/TP2 a la leyenda si están disponibles
+    if tp1_legend_label:
+        handles.append(Line2D([0], [0], color="#66BB6A", linestyle=":"))
+        labels.append(tp1_legend_label)
+    if tp2_legend_label:
+        handles.append(Line2D([0], [0], color="#00BCD4", linestyle=":"))
+        labels.append(tp2_legend_label)
+    # Añadir TSL a la leyenda si está disponible
     if trail_line_handle is not None and trail_legend_label:
         handles.append(Line2D([0], [0], color="#FF7043", linestyle=(0, (2, 2))))
         labels.append(trail_legend_label)
