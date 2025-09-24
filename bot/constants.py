@@ -20,7 +20,8 @@ DEFAULT_SYMBOLS: Tuple[str, ...] = (
     "AAVEUSDT",
     "MNTUSDT",
     "TONUSDT",
-    "KASUSDT"
+    "KASUSDT",
+    "ASTERUSDT"
 )
 
 DEFAULT_SYMBOLS_SET: FrozenSet[str] = frozenset(DEFAULT_SYMBOLS)
