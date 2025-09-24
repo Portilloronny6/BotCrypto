@@ -282,6 +282,12 @@ class BybitTrader:
             "price": str(p_adj),
             "timeInForce": tif,
         }
+        # Añadir positionIdx automáticamente en Hedge (solo linear): BUY→1, SELL→2
+        try:
+            if str(self.category).lower() == "linear" and self.is_hedge_mode(symbol):
+                req["positionIdx"] = 1 if side == "BUY" else 2
+        except Exception:
+            pass
         resp = self._http.place_order(**req)
         self._log.debug("Bybit place_order resp: %s", resp)
         # Validación básica de retCode y registro de orden activa
@@ -408,6 +414,73 @@ class BybitTrader:
             self._log.warning("get_position error: %s", e)
             return None
 
+    def is_hedge_mode(self, symbol: str | None = None) -> bool:
+        """Inferir si el símbolo/cuenta opera en modo Hedge (dos piernas) usando positions v5.
+
+        Devuelve True si encontramos positionIdx 1 o 2 en las posiciones del símbolo indicado.
+        Cachea el resultado por símbolo para evitar llamadas repetidas.
+        """
+        try:
+            if str(self.category).lower() != "linear":
+                return False
+            sym = str(symbol or "").upper() if symbol else None
+            cache_key = f"hedge::{sym or '*'}"
+            self._cache_flags = getattr(self, "_cache_flags", {})
+            hit = self._cache_flags.get(cache_key)
+            if isinstance(hit, bool):
+                return hit
+            if sym:
+                resp = self._http.get_positions(category="linear", symbol=sym)
+            else:
+                resp = self._http.get_positions(category="linear")
+            items = ((resp or {}).get("result") or {}).get("list") or []
+            hedge = False
+            for it in items:
+                with contextlib.suppress(Exception):
+                    pid = int(it.get("positionIdx") or it.get("position_index") or 0)
+                    if pid in (1, 2):
+                        hedge = True
+                        break
+            self._cache_flags[cache_key] = hedge
+            return hedge
+        except Exception:
+            return False
+
+    def get_positions_map(self, symbol: str) -> dict:
+        """Retorna {'long': {..}|None, 'short': {..}|None, 'raw': [..]} para linear.
+        Cada leg contiene: {positionIdx, side(BUY/SELL), size, avgPrice}.
+        """
+        out = {"long": None, "short": None, "raw": []}
+        if str(self.category).lower() != "linear":
+            return out
+        sym = str(symbol or "").upper()
+        try:
+            resp = self._http.get_positions(category="linear", symbol=sym)
+            items = ((resp or {}).get("result") or {}).get("list") or []
+        except Exception:
+            items = []
+        out["raw"] = items
+        for it in items:
+            try:
+                sz = float(it.get("size") or it.get("positionQty") or it.get("qty") or 0)
+            except Exception:
+                sz = 0.0
+            if sz <= 0:
+                continue
+            side_raw = str(it.get("side") or it.get("positionSide") or "").lower()
+            side = "BUY" if side_raw.startswith("buy") or side_raw.startswith("long") else "SELL"
+            avg = 0.0
+            with contextlib.suppress(Exception):
+                avg = float(it.get("avgPrice") or it.get("entryPrice") or it.get("avgEntryPrice") or 0)
+            with contextlib.suppress(Exception):
+                pid = int(it.get("positionIdx") or it.get("position_index") or 0)
+            leg = {"positionIdx": pid, "side": side, "size": float(sz), "avgPrice": avg}
+            if side == "BUY":
+                out["long"] = leg
+            else:
+                out["short"] = leg
+        return out
+
     def place_reduce_only_order(self, symbol: str, side: str, qty: float, price: float,
                                 time_in_force: str = "GTC") -> dict:
         """Crea una orden LIMIT reduce-only para cerrar/reducir posición (solo linear)."""
@@ -433,6 +506,17 @@ class BybitTrader:
             "timeInForce": tif,
             "reduceOnly": True,
         }
+        # Añadir positionIdx cuando estamos en Hedge: BUY cierra short (idx=2), SELL cierra long (idx=1)
+        try:
+            if self.is_hedge_mode(symbol):
+                # Para reduceOnly, el side es el de la orden, que es opuesto a la pierna a cerrar
+                pos_map = self.get_positions_map(symbol)
+                leg = pos_map.get("short") if side == "BUY" else pos_map.get("long")
+                pid = int((leg or {}).get("positionIdx") or 0)
+                if pid in (1, 2):
+                    req["positionIdx"] = pid
+        except Exception:
+            pass
         resp = self._http.place_order(**req)
         self._log.debug("Bybit reduceOnly place_order resp: %s", resp)
         return resp
@@ -812,11 +896,10 @@ class BybitTrader:
     def place_reduce_only_market(self, symbol: str, side: str, qty: float) -> dict | None:
         """Cierra/reduce posición con orden MARKET reduceOnly (solo linear) de forma segura.
 
-        - Relee la posición y limita la qty al tamaño real de la posición.
-        - Redondea por debajo al paso permitido (qtyStep).
-        - Valida minOrderQty y evita enviar si la qty queda 0 o por debajo del mínimo.
-        - Reintenta una vez tras código 110017 (posición ya 0 en el envío) releyendo posición.
-        - Devuelve None si no hay posición que cerrar o si la qty válida es 0.
+        - Selecciona la pierna correcta en Hedge usando positionIdx.
+        - Limita la qty a la pierna correspondiente y respeta qtyStep/minOrderQty.
+        - Reintenta una vez tras código 110017 releyendo la leg.
+        - Devuelve None si no hay pierna que cerrar o si la qty válida es 0.
         """
         if str(self.category).lower() != "linear":
             raise ValueError("reduceOnly solo aplica a category=linear")
@@ -838,16 +921,13 @@ class BybitTrader:
         except Exception:
             min_qty_d = Decimal("0")
 
-        # Leer posición fresca y limitar qty al tamaño real
-        pos = self.get_position(sym)
-        pos_qty = 0.0
-        pos_side = None
-        if isinstance(pos, dict):
-            with contextlib.suppress(Exception):
-                pos_qty = float(pos.get("size") or 0.0)
-            pos_side = (pos.get("side") or "").upper() if pos.get("side") else None
-        if not pos_qty or pos_qty <= 0:
-            self._log.info("[reduceOnly] %s sin posición. Omitiendo MARKET close.", sym)
+        # Seleccionar la leg objetivo: BUY reduceOnly cierra short; SELL reduceOnly cierra long
+        pos_map = self.get_positions_map(sym)
+        leg = pos_map.get("short") if side == "BUY" else pos_map.get("long")
+        pos_qty = float((leg or {}).get("size") or 0.0)
+        pos_pid = int((leg or {}).get("positionIdx") or 0)
+        if pos_qty <= 0:
+            self._log.info("[reduceOnly] %s sin pierna elegible para side=%s. Omitiendo MARKET close.", sym, side)
             return None
 
         # Limitar a la posición y redondear hacia abajo al step
@@ -878,13 +958,14 @@ class BybitTrader:
             "qty": format(q_adj, 'f'),
             "reduceOnly": True,
             "orderLinkId": f"closeMkt-{sym}-{int(time.time()*1000)}",
-            # timeInForce no es necesario para Market, pero IOC es seguro si Bybit lo acepta
-            # "timeInForce": "IOC",
         }
+        # Incluir positionIdx si estamos en Hedge
+        if self.is_hedge_mode(sym) and pos_pid in (1, 2):
+            req["positionIdx"] = pos_pid
 
         self._log.info(
-            "Placing REDUCE-ONLY MARKET %s side=%s qty=%s (pos_qty=%.12f step=%s min=%s)",
-            sym, side, req["qty"], float(pos_qty), qty_step, min_qty,
+            "Placing REDUCE-ONLY MARKET %s side=%s qty=%s (pos_qty=%.12f step=%s min=%s pid=%s)",
+            sym, side, req["qty"], float(pos_qty), qty_step, min_qty, pos_pid if pos_pid else "-",
         )
         try:
             resp = self._http.place_order(**req)
@@ -893,12 +974,11 @@ class BybitTrader:
         except InvalidRequestError as e:
             msg = str(e)
             if "110017" in msg:
-                # Releer posición y decidir si reintentar o salir silenciosamente
-                pos2 = self.get_position(sym)
-                try:
-                    pos2_qty = float(pos2.get("size") or 0.0) if isinstance(pos2, dict) else 0.0
-                except Exception:
-                    pos2_qty = 0.0
+                # Releer pierna y decidir si reintentar o salir silenciosamente
+                pos_map2 = self.get_positions_map(sym)
+                leg2 = pos_map2.get("short") if side == "BUY" else pos_map2.get("long")
+                pos2_qty = float((leg2 or {}).get("size") or 0.0)
+                pos2_pid = int((leg2 or {}).get("positionIdx") or 0)
                 if pos2_qty <= 0:
                     self._log.info("[reduceOnly] %s ya está en 0 (110017). Nada que cerrar.", sym)
                     return None
@@ -915,7 +995,9 @@ class BybitTrader:
                         return None
                 req["qty"] = format(q2, 'f')
                 req["orderLinkId"] = req["orderLinkId"] + "-retry"
-                self._log.info("[reduceOnly] Reintentando MARKET %s qty=%s", sym, req["qty"])
+                if self.is_hedge_mode(sym) and pos2_pid in (1, 2):
+                    req["positionIdx"] = pos2_pid
+                self._log.info("[reduceOnly] Reintentando MARKET %s qty=%s (pid=%s)", sym, req["qty"], pos2_pid or "-")
                 return self._http.place_order(**req)
             # Otros errores: propagar para que el caller maneje/loggee
             raise
@@ -1294,7 +1376,14 @@ class BybitTrader:
                 "orderType": "Market",
                 "qty": format(q_out, 'f'),
             }
-            self._log.info("Placing LINEAR MARKET %s %s qty=%s", sym, side_u, req["qty"])
+            # Añadir positionIdx en Hedge: BUY→1, SELL→2
+            try:
+                if self.is_hedge_mode(sym):
+                    req["positionIdx"] = 1 if side_u == "BUY" else 2
+            except Exception:
+                pass
+            self._log.info("Placing LINEAR MARKET %s %s qty=%s%s", sym, side_u, req["qty"],
+                           f" pid={req.get('positionIdx')}" if "positionIdx" in req else "")
             resp = self._http.place_order(**req)
             self._log.debug("Bybit place_order MARKET resp: %s", resp)
             return resp
