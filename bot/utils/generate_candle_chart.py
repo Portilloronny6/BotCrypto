@@ -232,8 +232,6 @@ def generate_candle_chart(
     ax1.tick_params(colors=Color["ticks"], labelsize=8)
 
     # Valores actuales de EMA10/EMA55 para mostrar en la gráfica/leyenda
-    e10_last = None
-    e55_last = None
     try:
         e10_last = next((float(x) for x in reversed(ema10_s) if not math.isnan(float(x))), None)
     except Exception:
