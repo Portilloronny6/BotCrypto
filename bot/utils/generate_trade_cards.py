@@ -2,7 +2,7 @@
 
 Crea una imagen vertical (1080x1600) con información de un trade, íconos de
 resultado (ganancia/pérdida) y detalles como ROI, precios y timeframe. Pensado
-para compartir en Telegram. No se altera la lógica, sólo se documenta.
+para compartir en Telegram.
 """
 
 from PIL import Image, ImageDraw, ImageFont
