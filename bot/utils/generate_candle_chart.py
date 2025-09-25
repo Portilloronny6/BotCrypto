@@ -301,7 +301,8 @@ def generate_candle_chart(
     except Exception:
         lb_last = None
     try:
-        if adx_last is not None and lb_last is not None and not math.isnan(float(adx_last)) and not math.isnan(float(lb_last)):
+        if adx_last is not None and lb_last is not None and not math.isnan(float(adx_last)) and not math.isnan(
+                float(lb_last)):
             ax2.text(
                 0.995, 0.98,
                 f"ADX: {adx_last:.2f}   LB: {lb_last:.4f}",
@@ -335,11 +336,11 @@ def generate_candle_chart(
         y = float(trail)
         trail_line_handle = ax1.axhline(y, color="#FF7043", linestyle=(0, (2, 2)), linewidth=1.2, alpha=0.45, zorder=1)
         right_label = f"{trail_label} {_fmt_num(y)}" if (
-                    trail_label is not None and len(str(trail_label)) > 0) else f"TSL {_fmt_num(y)}"
+                trail_label is not None and len(str(trail_label)) > 0) else f"TSL {_fmt_num(y)}"
         ax1.text(0.5, y, right_label, color="#FFAB91", fontsize=8, ha="left", va="top", alpha=0.9,
                  bbox=dict(boxstyle="round,pad=0.15", fc="#0b1116", ec="#E64A19", alpha=0.35))
         trail_legend_label = f"{trail_label} @ {_fmt_num(y)}" if (
-                    trail_label is not None and len(str(trail_label)) > 0) else f"TSL @ {_fmt_num(y)}"
+                trail_label is not None and len(str(trail_label)) > 0) else f"TSL @ {_fmt_num(y)}"
 
     # 5) Anotaciones de entrada/salida en panel 1
     side_disp = None

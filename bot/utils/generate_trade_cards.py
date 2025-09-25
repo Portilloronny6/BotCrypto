@@ -237,7 +237,7 @@ def generate_trade_card_with_icons(
     # Watermark: similar to the chart, large, centered, rotated and subtle
     try:
         wm_text = "Portillos"
-        wm_font = try_font(200)
+        wm_font = try_font(300)
         # Measure text bbox using a temporary draw context
         tmp_img = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
         tmp_draw = ImageDraw.Draw(tmp_img)
