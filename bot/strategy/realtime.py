@@ -337,7 +337,15 @@ class StrategyRT:
             adx_pos_slope: bool,
             adx_neg_slope: bool,
     ) -> Tuple[bool, bool]:
-        """Evalúa condiciones de entrada larga y corta usando EMAs, LazyBear y ADX."""
+        """Evalúa condiciones de entrada larga y corta usando EMAs, LazyBear y ADX.
+
+        Requisito adicional: ADX debe estar por encima de 23 para habilitar entradas.
+        Se evalúa aquí para centralizar la lógica de filtros de entrada.
+        """
+        # Umbral mínimo de fuerza de tendencia para habilitar entradas
+        adx_value = self.adx_hist[-1] if len(self.adx_hist) > 0 else None
+        adx_ok = (adx_value is not None) and (adx_value > 23)
+
         if self.strict_entry_lb:
             # Modo ESTRICTO solo para el TF de ENTRADA (más pequeño):
             # Long: solo darkred + pendiente ADX negativa.
@@ -345,22 +353,7 @@ class StrategyRT:
             cond_long = (
                     price_above
                     and (ema_fast > ema_slow)
-                    and (
-                        (lb_flags.get("darkred") and adx_neg_slope)
-                    )
-            )
-            cond_short = (
-                    price_below
-                    and (ema_fast < ema_slow)
-                    and (
-                        (lb_flags.get("darkgreen") and adx_neg_slope)
-                    )
-            )
-        else:
-            # Lógica estándar para TFs que solo VALIDAN (dependencias superiores)
-            cond_long = (
-                    price_above
-                    and (ema_fast > ema_slow)
+                    and adx_ok
                     and (
                             (lb_flags.get("darkred") and adx_neg_slope)
                             or (lb_flags.get("green"))
@@ -369,6 +362,27 @@ class StrategyRT:
             cond_short = (
                     price_below
                     and (ema_fast < ema_slow)
+                    and adx_ok
+                    and (
+                            (lb_flags.get("darkgreen") and adx_neg_slope)
+                            or (lb_flags.get("red"))
+                    )
+            )
+        else:
+            # Lógica estándar para TFs que solo VALIDAN (dependencias superiores)
+            cond_long = (
+                    price_above
+                    and (ema_fast > ema_slow)
+                    and adx_ok
+                    and (
+                            (lb_flags.get("darkred") and adx_neg_slope)
+                            or (lb_flags.get("green"))
+                    )
+            )
+            cond_short = (
+                    price_below
+                    and (ema_fast < ema_slow)
+                    and adx_ok
                     and (
                             (lb_flags.get("darkgreen") and adx_neg_slope)
                             or (lb_flags.get("red"))
