@@ -356,7 +356,7 @@ class StrategyRT:
                     and adx_ok
                     and (
                             (lb_flags.get("darkred") and adx_neg_slope)
-                            or (lb_flags.get("green"))
+                            or (lb_flags.get("green") and adx_pos_slope)
                     )
             )
             cond_short = (
@@ -365,7 +365,7 @@ class StrategyRT:
                     and adx_ok
                     and (
                             (lb_flags.get("darkgreen") and adx_neg_slope)
-                            or (lb_flags.get("red"))
+                            or (lb_flags.get("red") and adx_pos_slope)
                     )
             )
         else:
@@ -376,7 +376,7 @@ class StrategyRT:
                     and adx_ok
                     and (
                             (lb_flags.get("darkred") and adx_neg_slope)
-                            or (lb_flags.get("green"))
+                            or (lb_flags.get("green") and adx_pos_slope)
                     )
             )
             cond_short = (
@@ -385,7 +385,7 @@ class StrategyRT:
                     and adx_ok
                     and (
                             (lb_flags.get("darkgreen") and adx_neg_slope)
-                            or (lb_flags.get("red"))
+                            or (lb_flags.get("red") and adx_pos_slope)
                     )
             )
         return bool(cond_long), bool(cond_short)

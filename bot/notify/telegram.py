@@ -670,15 +670,25 @@ class TelegramNotifier:
         exec_on = bool(settings.get("execute_orders", False))
         mmode = str(settings.get("futures_margin_mode", "isolated"))
         pct_label = f"{int(pct * 100)}%{' ⚠️' if pct > 0.10 else ''}"
+        # Capital efectivo para sizing y fuente
+        effective_total = float(settings.get('effective_total_usd', float(wallet.get('total', 0.0))))
+        cap_src = str(settings.get('effective_capital_source', 'real')).lower()
+        is_fake_active = (not exec_on) and bool(settings.get('use_fake_capital_when_dry', True))
+        fake_cap_cfg = float(settings.get('fake_capital_usdt', 0.0))
         lines = [
             "⚙️ Ajustes",
-            f"• Saldo total: <b>{wallet.get('total', 0.0):.4f} USDT</b>",
+            f"• Saldo Bybit (reportado): <b>{wallet.get('total', 0.0):.4f} USDT</b>",
             f"• Disponible: <b>{wallet.get('available', 0.0):.4f} USDT</b>",
+        ]
+        if is_fake_active:
+            lines.append(f"• Capital ficticio (paper): <b>{fake_cap_cfg:.4f} USDT</b> ✅")
+        lines.extend([
+            f"• Fuente de capital: <b>{'FICTICIO' if cap_src == 'fake' else 'REAL'}</b>",
             f"• Por operación: <b>{pct_label}</b>",
-            f"• Monto por operación: <b>{float(wallet.get('total', 0.0)) * float(pct):.4f} USDT</b>",
+            f"• Monto por operación: <b>{effective_total * float(pct):.4f} USDT</b>",
             f"• Mercado actual: <b>{'FUTUROS' if mkt == 'linear' else 'SPOT'}</b>",
             f"• Ejecución real: <b>{'ACTIVADA ✅' if exec_on else 'DESACTIVADA ⛔️'}</b>",
-        ]
+        ])
         if mkt == "linear":
             lines.append(f"• Apalancamiento: <b>{lev}x</b>")
             lines.append(f"• Modo de margen: <b>{mmode.upper()}</b>")
@@ -1827,6 +1837,8 @@ class TelegramNotifier:
                                 syms_added.add(sym)
                                 rows.append(
                                     [InlineKeyboardButton(text=f"❌ Cerrar {sym}", callback_data=f"pos:bybitcls:{sym}")])
+                            # Botón global de cierre
+                            rows.append([InlineKeyboardButton(text="❌ Cerrar TODO (Bybit)", callback_data="pos:bybitall:cfm")])
                     # 2) Botones de Trade Card y Chart SOLO para posiciones abiertas por el bot (PM del usuario)
                     try:
                         chat_id = msg.chat.id
@@ -2134,6 +2146,38 @@ class TelegramNotifier:
                     await call.message.answer(result_text)
             await call.answer()
 
+        @self.dp.message(Command("closeall", "cerrartodo"))
+        async def handle_close_all_cmd(msg: Message):
+            """Comando para cerrar todas las posiciones abiertas en Bybit (Linear)."""
+            if not callable(getattr(self, 'bybit_close_all', None)):
+                return await msg.answer("No disponible en esta versión o ejecución deshabilitada.")
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Confirmar CERRAR TODO a MARKET", callback_data="pos:bybitall:cfm")],
+                [InlineKeyboardButton(text="⬅️ Cancelar", callback_data="back:main")],
+            ])
+            await msg.answer(
+                "Vas a cerrar TODAS las posiciones abiertas (Bybit — Linear) a MARKET (reduce-only). ¿Confirmas?",
+                reply_markup=kb,
+            )
+
+        @self.dp.callback_query(F.data == "pos:bybitall:cfm")
+        async def handle_close_all_confirm(call: CallbackQuery):
+            if not callable(getattr(self, 'bybit_close_all', None)):
+                return await call.answer("No disponible en esta versión", show_alert=True)
+            try:
+                text = await self.bybit_close_all()
+            except Exception as e:
+                text = f"Error: {html.escape(str(e))}"
+            try:
+                if call.message:
+                    await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]
+                    ))
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await call.message.answer(text)
+            await call.answer()
+
         @self.dp.callback_query(F.data.startswith("pos:card:"))
         async def handle_pos_card(call: CallbackQuery):
             """Genera y envía la trade card de una posición ABIERTA seleccionada."""
@@ -2380,12 +2424,21 @@ class TelegramNotifier:
                 ov = await self._fetch_wallet_overview()
                 total = float(ov.get("total") or 0.0)
                 avail_tot = float(ov.get("available") or 0.0)
+                # Leer settings para saber si está activo el capital ficticio
+                settings = await self._fetch_current_settings()
+                exec_on = bool(settings.get("execute_orders", False))
+                is_fake_active = (not exec_on) and bool(settings.get("use_fake_capital_when_dry", True))
+                fake_cap_cfg = float(settings.get("fake_capital_usdt", 0.0))
                 lines = [
                     "💼 Wallet UNIFIED",
                     f"Total: <b>{_fmt_num(total)}</b> USDT • Disponible: <b>{_fmt_num(avail_tot)}</b> USDT",
+                ]
+                if is_fake_active:
+                    lines.append(f"(Paper) Capital ficticio activo: <b>{_fmt_num(fake_cap_cfg)}</b> USDT")
+                lines.extend([
                     "",
                     "Activos con saldo disponible:",
-                ]
+                ])
                 items: List[Dict[str, Any]] = []
                 getter = getattr(self, "get_unified_balances", None)
                 if callable(getter):
@@ -2435,12 +2488,21 @@ class TelegramNotifier:
                 ov = await self._fetch_wallet_overview()
                 total = float(ov.get("total") or 0.0)
                 avail_tot = float(ov.get("available") or 0.0)
+                # Leer settings para saber si está activo el capital ficticio
+                settings = await self._fetch_current_settings()
+                exec_on = bool(settings.get("execute_orders", False))
+                is_fake_active = (not exec_on) and bool(settings.get("use_fake_capital_when_dry", True))
+                fake_cap_cfg = float(settings.get("fake_capital_usdt", 0.0))
                 lines = [
                     "💼 Wallet UNIFIED",
                     f"Total: <b>{_fmt_num(total)}</b> USDT • Disponible: <b>{_fmt_num(avail_tot)}</b> USDT",
+                ]
+                if is_fake_active:
+                    lines.append(f"(Paper) Capital ficticio activo: <b>{_fmt_num(fake_cap_cfg)}</b> USDT")
+                lines.extend([
                     "",
                     "Activos con saldo disponible:",
-                ]
+                ])
                 items: List[Dict[str, Any]] = []
                 getter = getattr(self, "get_unified_balances", None)
                 if callable(getter):
@@ -6151,6 +6213,25 @@ class TelegramNotifier:
             except Exception:
                 pass
 
+            # Mostrar cambios en capital ficticio si están disponibles
+            try:
+                pd = (meta or {}).get('paper_delta')
+                pb = (meta or {}).get('paper_balance')
+                if pd is not None:
+                    try:
+                        pdv = float(pd)
+                        sign = '+' if pdv >= 0 else ''
+                        lines.append(f"• Paper Δ: <b>{sign}{_num(pdv)}</b> USDT")
+                    except Exception:
+                        lines.append(f"• Paper Δ: <b>{pd}</b> USDT")
+                if pb is not None:
+                    try:
+                        lines.append(f"• Capital ficticio: <b>{_num(float(pb))}</b> USDT")
+                    except Exception:
+                        lines.append(f"• Capital ficticio: <b>{pb}</b> USDT")
+            except Exception:
+                pass
+
             return "\n".join(lines)
         if t == 'TRAIL_STOP':
             qty = ev.get('qty')
@@ -6177,6 +6258,25 @@ class TelegramNotifier:
                     lines.append(f"• Tipo: <b>{str(liq).upper()}</b>")
                 except Exception:
                     lines.append(f"• Tipo: <b>{liq}</b>")
+            # Mostrar cambios en capital ficticio si están disponibles
+            try:
+                meta2 = ev.get('meta') or {}
+                pd = meta2.get('paper_delta')
+                pb = meta2.get('paper_balance')
+                if pd is not None:
+                    try:
+                        pdv = float(pd)
+                        sign = '+' if pdv >= 0 else ''
+                        lines.append(f"• Paper Δ: <b>{sign}{_fmt_num(pdv)}</b> USDT")
+                    except Exception:
+                        lines.append(f"• Paper Δ: <b>{pd}</b> USDT")
+                if pb is not None:
+                    try:
+                        lines.append(f"• Capital ficticio: <b>{_fmt_num(float(pb))}</b> USDT")
+                    except Exception:
+                        lines.append(f"• Capital ficticio: <b>{pb}</b> USDT")
+            except Exception:
+                pass
             return "\n".join(lines)
         if t == 'TRAIL_UPDATE':
             market = ev.get('market')
@@ -6390,6 +6490,30 @@ class TelegramNotifier:
         ]
         if entry is not None:
             lines.append(f"• Entrada: {entry_txt}")
+        # Tamaño y notional si se conoce
+        try:
+            qty0 = (meta or {}).get('qty_init')
+            if qty0 is None:
+                qty0 = (meta or {}).get('qty')
+            if qty0 is not None:
+                qf = float(qty0)
+                if qf > 0:
+                    lines.append(f"• Tamaño: <b>{_fmt_num(qf)}</b>")
+                    # try:
+                    #     notional = (entry or 0.0) * qf if entry is not None else None
+                    #     if notional is not None and notional > 0:
+                    #         lines.append(f"• Notional aprox.: <b>{_fmt_num(notional)}</b> USDT")
+                    # except Exception:
+                    #     pass
+        except Exception:
+            pass
+        # Margen inicial si está disponible (Futuros)
+        # try:
+        #     m0 = (meta or {}).get('margin_initial_usdt')
+        #     if m0 is not None:
+        #         lines.append(f"• Margen inicial aprox.: <b>{_fmt_num(float(m0))}</b> USDT")
+        # except Exception:
+        #     pass
         lines.append(
             f"• 🎯 TP1: al {sgn}{disp_tp1_pct * 100:.2f}% el {tp1_frac * 100:.0f}% → {tp1_txt}")
         lines.append(
@@ -6876,6 +7000,24 @@ class TelegramNotifier:
                 lines.append(f"\n📈 PnL neto (después de tarifas y funding): {pnl_net:.6f} USDT")
             else:
                 lines.append(f"\n📈 PnL neto (después de tarifas): {pnl_net:.6f} USDT")
+        # Cambios en capital ficticio si están disponibles
+        try:
+            pd = (meta or {}).get('paper_delta')
+            pb = (meta or {}).get('paper_balance')
+            if pd is not None:
+                try:
+                    pdv = float(pd)
+                    sign = '+' if pdv >= 0 else ''
+                    lines.append(f"• Paper Δ: <b>{sign}{_fmt_num(pdv)}</b> USDT")
+                except Exception:
+                    lines.append(f"• Paper Δ: <b>{pd}</b> USDT")
+            if pb is not None:
+                try:
+                    lines.append(f"• Capital ficticio: <b>{_fmt_num(float(pb))}</b> USDT")
+                except Exception:
+                    lines.append(f"• Capital ficticio: <b>{pb}</b> USDT")
+        except Exception:
+            pass
         # Rendimiento neto ponderado (por cantidades). En futuros mostrar ROE (multiplicado por leverage).
         gross_pct, net_pct = self._compute_realized_return_pct(ev)
         meta_obj = (ev.get('meta') or {})

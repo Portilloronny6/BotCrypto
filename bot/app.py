@@ -147,6 +147,7 @@ class App:
                 self.notifier.get_live_trades = self.get_live_trades_text
                 self.notifier.list_live_linear_positions = self.list_live_linear_position_symbols
                 self.notifier.bybit_close_symbol = self.tg_bybit_close_symbol
+                self.notifier.bybit_close_all = self.tg_bybit_close_all
                 self.notifier.get_spot_trades = self.get_spot_trades_text
                 # Nuevo: últimos fills/ejecuciones por categoría (linear|spot)
                 self.notifier.get_last_fills = self.tg_get_last_fills
@@ -687,7 +688,11 @@ class App:
                 logging.exception("Error ejecutando parcial/trailing real (trade path) para %s", symbol)
 
     def _apply_offline_qty_defaults(self, ev: dict) -> None:
-        """Completa cantidades estimadas cuando la ejecución real está deshabilitada."""
+        """Completa cantidades estimadas cuando la ejecución real está deshabilitada.
+
+        Mejora: en modo dry-run usamos la cantidad real de la posición (qty_init/qty_remain)
+        para que los TP parciales muestren unidades reales en lugar de fracciones.
+        """
         try:
             if self.cfg.execute_orders:
                 return
@@ -695,24 +700,158 @@ class App:
             q = float(ev.get('qty') or 0.0)
             meta = ev.get('meta') or {}
             if q <= 0.0:
+                try:
+                    qty_init = float((meta or {}).get('qty_init') or (meta or {}).get('qty') or 0.0)
+                except Exception:
+                    qty_init = 0.0
+                try:
+                    qty_remain_meta = float((meta or {}).get('qty_remain') or 0.0)
+                except Exception:
+                    qty_remain_meta = 0.0
                 if t_ev == 'TP_PARTIAL':
                     label = str(ev.get('label') or '').upper()
                     tp1_frac = float(meta.get('tp1_frac') or 0.5)
                     tp2_frac = float(meta.get('tp2_frac') or 0.25)
-                    if label == 'TP1':
-                        ev['qty'] = float(tp1_frac)
-                        ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac))
-                    elif label == 'TP2':
-                        ev['qty'] = float(tp2_frac)
-                        ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac) - float(tp2_frac))
+                    if qty_init > 0:
+                        if label == 'TP1':
+                            q_part = max(0.0, min(qty_init * float(tp1_frac), qty_init if qty_remain_meta <= 0 else qty_remain_meta))
+                            ev['qty'] = float(q_part)
+                            # actualizar remanente estimado
+                            remain = (qty_remain_meta if qty_remain_meta > 0 else qty_init) - q_part
+                            ev['qty_remain'] = max(0.0, float(remain))
+                        elif label == 'TP2':
+                            # Si ya descontamos TP1, usar qty_remain_meta como base
+                            base = qty_remain_meta if qty_remain_meta > 0 else max(0.0, qty_init - qty_init * float(tp1_frac))
+                            q_part = max(0.0, min(base, qty_init * float(tp2_frac)))
+                            ev['qty'] = float(q_part)
+                            ev['qty_remain'] = max(0.0, float(base - q_part))
+                    else:
+                        # Fallback a fracciones si no conocemos el tamaño
+                        if label == 'TP1':
+                            ev['qty'] = float(tp1_frac)
+                            ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac))
+                        elif label == 'TP2':
+                            ev['qty'] = float(tp2_frac)
+                            ev['qty_remain'] = max(0.0, 1.0 - float(tp1_frac) - float(tp2_frac))
                 elif t_ev == 'TRAIL_STOP':
-                    ev['qty'] = 1.0
-                    ev['qty_remain'] = 0.0
+                    # Cierre total: usar el remanente si es conocido
+                    if qty_remain_meta > 0:
+                        ev['qty'] = float(qty_remain_meta)
+                        ev['qty_remain'] = 0.0
+                    elif qty_init > 0:
+                        ev['qty'] = float(qty_init)
+                        ev['qty_remain'] = 0.0
+                    else:
+                        ev['qty'] = 1.0
+                        ev['qty_remain'] = 0.0
+        except Exception:
+            pass
+
+    def _paper_active(self) -> bool:
+        """Devuelve True si debemos usar capital ficticio y actualizar su balance."""
+        try:
+            return (not bool(getattr(self.cfg, 'execute_orders', False))) and bool(
+                getattr(self.cfg, 'use_fake_capital_when_dry', True)
+            )
+        except Exception:
+            return False
+
+    def _paper_get_balance(self) -> float:
+        """Obtiene el balance paper actual (inicializa desde cfg si no existe)."""
+        try:
+            bal = getattr(self, '_paper_balance', None)
+            if bal is None:
+                bal = float(getattr(self.cfg, 'fake_capital_usdt', 0.0) or 0.0)
+                self._paper_balance = float(bal)
+            return float(self._paper_balance)
+        except Exception:
+            return float(getattr(self.cfg, 'fake_capital_usdt', 0.0) or 0.0)
+
+    def _paper_set_balance(self, value: float) -> float:
+        """Actualiza balance paper y sincroniza cache visible de wallet."""
+        try:
+            v = max(0.0, float(value))
+        except Exception:
+            v = 0.0
+        self._paper_balance = v
+        # reflejar también en config y wallet cache para que Telegram lo vea
+        try:
+            self.cfg.fake_capital_usdt = float(v)
+        except Exception:
+            pass
+        try:
+            self._wallet_cache = {"accountType": "DRY", "total": float(v), "available": float(v)}
+        except Exception:
+            pass
+        return v
+
+    def _paper_apply_for_event(self, ev: dict) -> None:
+        """Aplica el impacto del evento sobre el capital ficticio (si está activo).
+
+        - TP_PARTIAL: usa pnl_part_bruto y fees_part_total si existen.
+        - CLOSE: usa pnl_net si está, o bien pnl - fees + funding.
+        Anota en meta: paper_delta y paper_balance.
+        """
+        try:
+            if not self._paper_active():
+                return
+            t_ev = str(ev.get('type') or '').upper()
+            meta = ev.get('meta') or {}
+            delta = None
+            if t_ev == 'TP_PARTIAL':
+                try:
+                    pnl_part = float(ev.get('pnl_part_bruto') or 0.0)
+                except Exception:
+                    pnl_part = 0.0
+                try:
+                    fees = float(ev.get('fees_part_total') or 0.0)
+                except Exception:
+                    fees = 0.0
+                delta = float(pnl_part - fees)
+            elif t_ev == 'CLOSE':
+                try:
+                    if ev.get('pnl_net') is not None:
+                        pnl_net_all = float(ev.get('pnl_net'))
+                    else:
+                        pnl = float(ev.get('pnl') or 0.0)
+                        fees = float(ev.get('fees') or 0.0)
+                        funding = float(ev.get('funding') or 0.0)
+                        pnl_net_all = float(pnl - fees + funding)
+                except Exception:
+                    pnl_net_all = None
+
+                if pnl_net_all is None:
+                    delta = None
+                else:
+                    # Evitar doble conteo: restar lo ya realizado en parciales (neto)
+                    try:
+                        meta2 = ev.get('meta') or {}
+                        partial_bruto = float(meta2.get('partial_pnl_bruto') or 0.0)
+                        partial_fees_tot = float(meta2.get('partial_fees_total') or 0.0)
+                        partial_net = float(partial_bruto - partial_fees_tot)
+                    except Exception:
+                        partial_net = 0.0
+                    delta = float(pnl_net_all - partial_net)
+            if delta is None:
+                return
+            cur = self._paper_get_balance()
+            new_bal = self._paper_set_balance(cur + float(delta))
+            # anotar en meta para que Telegram lo muestre
+            try:
+                meta = dict(meta)
+                meta['paper_delta'] = float(delta)
+                meta['paper_balance'] = float(new_bal)
+                ev['meta'] = meta
+            except Exception:
+                pass
         except Exception:
             pass
 
     async def _notify_trade_event(self, cid: int, symbol: str, ev: dict) -> None:
         """Envía la notificación correspondiente al evento TP/SL."""
+        # Aplicar paper accounting si procede antes de notificar
+        with contextlib.suppress(Exception):
+            self._paper_apply_for_event(ev)
         text = self.notifier.fmt_tp_sl(ev) if hasattr(self.notifier, 'fmt_tp_sl') else str(ev)
         try:
             meta_ev = ev.get('meta') or {}
@@ -809,6 +948,9 @@ class App:
                                     close_ev['order']['final_flatten'] = summary_flat
                             except Exception:
                                 logging.exception("Barrido final post-TRAIL_STOP falló para %s", symbol)
+                            # Actualizar capital ficticio (si aplica) antes de notificar
+                            with contextlib.suppress(Exception):
+                                self._paper_apply_for_event(close_ev)
                             # Notificar cierre
                             msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(
                                 close_ev)
@@ -921,6 +1063,9 @@ class App:
                             # Adjuntar orden ejecutada si hay
                             if ev.get('order'):
                                 close_ev['order'] = ev['order']
+                            # Actualizar capital ficticio (si aplica) antes de notificar
+                            with contextlib.suppress(Exception):
+                                self._paper_apply_for_event(close_ev)
                             # Notificar cierre (álbum si está disponible)
                             msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(
                                 close_ev)
@@ -986,7 +1131,19 @@ class App:
 
     # ===== Telegram callbacks (configuración avanzada) =====
     async def tg_get_wallet_overview(self) -> Dict[str, Any]:
-        """Obtiene el resumen de billetera para responder a un comando de Telegram."""
+        """Obtiene el resumen de billetera para responder a un comando de Telegram.
+
+        En modo dry-run (execute_orders=False) y si está habilitado el capital ficticio,
+        retorna el capital ficticio como total/disponible para que la UI refleje el "paper".
+        """
+        exec_on = bool(getattr(self.cfg, 'execute_orders', False))
+        use_fake = (not exec_on) and bool(getattr(self.cfg, 'use_fake_capital_when_dry', True))
+        fake_cap = float(getattr(self.cfg, 'fake_capital_usdt', 0.0) or 0.0)
+        if use_fake:
+            # Reflejar capital ficticio como si fuera el total/disponible
+            ov = {"accountType": "DRY", "total": fake_cap, "available": fake_cap}
+            self._wallet_cache = ov
+            return ov
         if getattr(self, 'trader', None):
             try:
                 wb = await asyncio.to_thread(self.trader.get_wallet_overview)
@@ -994,6 +1151,12 @@ class App:
                 return wb
             except Exception:
                 pass
+        # Fallback al cache si existe
+        try:
+            if isinstance(getattr(self, '_wallet_cache', None), dict):
+                return dict(self._wallet_cache)
+        except Exception:
+            pass
         return {"accountType": "N/A", "total": 0.0, "available": 0.0}
 
     async def tg_get_unified_balances(self) -> List[Dict[str, Any]]:
@@ -1287,19 +1450,41 @@ class App:
             else:
                 # Desactivar
                 self.cfg.execute_orders = False
+                # Opcional: reflejar capital ficticio en cache cuando estamos en modo dry-run
+                try:
+                    if bool(getattr(self.cfg, 'use_fake_capital_when_dry', True)):
+                        self._wallet_cache = {'total': float(getattr(self.cfg, 'fake_capital_usdt', 0.0) or 0.0)}
+                except Exception:
+                    pass
                 return False
         except Exception:
             logging.exception("tg_set_execute_orders error")
             return bool(getattr(self.cfg, 'execute_orders', False))
 
     async def tg_get_current_settings(self) -> Dict[str, Any]:
-        """Arma un snapshot de configuración para responder a Telegram."""
+        """Arma un snapshot de configuración para responder a Telegram.
+
+        Incluye información de capital ficticio y la fuente de capital efectiva usada
+        para el sizing por porcentaje.
+        """
         # Valores base desde config
         market = str(self.cfg.market).lower()
         order_pct = float(getattr(self.cfg, 'order_pct', 0.01))
         lev = int(getattr(self.cfg, 'futures_leverage', 10))
         mmode = str(getattr(self.cfg, 'futures_margin_mode', 'isolated')).lower()
         exec_on = bool(getattr(self.cfg, 'execute_orders', False))
+        # Capital ficticio (paper)
+        fake_cap = float(getattr(self.cfg, 'fake_capital_usdt', 0.0) or 0.0)
+        use_fake_when_dry = bool(getattr(self.cfg, 'use_fake_capital_when_dry', True))
+        # Wallet cache (best-effort, no llamada de red aquí)
+        try:
+            wallet_total = float((getattr(self, '_wallet_cache', None) or {}).get('total', 0.0))
+        except Exception:
+            wallet_total = 0.0
+        # Decidir fuente efectiva
+        use_fake_now = (not exec_on) and use_fake_when_dry
+        effective_total_usd = float(fake_cap if use_fake_now else wallet_total)
+        effective_source = 'fake' if use_fake_now else 'real'
         # Trailing/TP settings
         trailing_type = str(getattr(self.cfg, 'trailing_type', 'percent')).lower()
         trail_pct = float(getattr(self.cfg, 'trail_pct', 0.015))
@@ -1324,6 +1509,11 @@ class App:
             "futures_margin_mode": mmode,
             "futures_margin_scope": scope,
             "execute_orders": exec_on,
+            # Capital ficticio (paper)
+            "fake_capital_usdt": fake_cap,
+            "use_fake_capital_when_dry": use_fake_when_dry,
+            "effective_total_usd": effective_total_usd,
+            "effective_capital_source": effective_source,
             # trailing
             "trailing_type": trailing_type,
             "trail_pct": trail_pct,
@@ -1630,6 +1820,48 @@ class App:
             pass
         return "\n".join(lines)
 
+    async def tg_bybit_close_all(self) -> str:
+        """Cierra todas las posiciones abiertas (Bybit — Linear) a MARKET (reduce-only).
+        Retorna un resumen por símbolo y cualquier error."""
+        if not getattr(self, 'trader', None) or str(self.cfg.market).lower() != 'linear':
+            return "Cierre no disponible: ejecución deshabilitada o mercado no es linear."
+
+        # Obtener símbolos con posición abierta
+        try:
+            pairs = await self.list_live_linear_position_symbols()  # list[(sym, side)]
+        except Exception as e:
+            return f"No se pudieron obtener posiciones: {e}"
+
+        syms = sorted({sym for sym, _ in (pairs or [])})
+        if not syms:
+            return "No hay posiciones abiertas para cerrar."
+
+        lines = ["✅ Cierre a MARKET de todas las posiciones (Bybit — Linear):\n"]
+        for sym in syms:
+            try:
+                summary = await asyncio.to_thread(self.trader.flatten_position, sym)
+            except Exception as e:
+                lines.append(f"• {sym}: Error {e}")
+                continue
+
+            actions = (summary or {}).get('actions') or []
+            remaining = (summary or {}).get('remaining')
+            lines.append(f"• {sym}:")
+            for ac in actions:
+                side = ac.get('side')
+                qty = ac.get('qty')
+                ok = 'resp' in ac and ac.get('resp') is not None and (ac.get('error') is None)
+                lines.append(f"  - {side} qty={qty} — {'OK' if ok else ('ERR: ' + str(ac.get('error')))}")
+            if remaining is not None:
+                lines.append(f"  Restante: {remaining}")
+
+            # Liberar locks locales por seguridad
+            with contextlib.suppress(Exception):
+                self._release_symbol_entry_lock(sym, 'BUY')
+                self._release_symbol_entry_lock(sym, 'SELL')
+
+        return "\n".join(lines)
+
     async def get_spot_trades_text(self) -> str:
         """Muestra órdenes abiertas y holdings relevantes por símbolo para SPOT."""
         if not getattr(self, 'trader', None):
@@ -1903,29 +2135,39 @@ class App:
     def _compute_order_qty(self, symbol: str, price_hint: float | None) -> float:
         """Calcula la cantidad a ordenar en función de la config (ORDER_QTY/ORDER_USD/ORDER_PCT).
 
-        Nota: SOLO en futuros (market=="linear"), si se usa ORDER_PCT, el capital
-        asignado se multiplica por el apalancamiento configurado (futures_leverage).
-        Esto permite que, por ejemplo, con balance=1000 USDT y ORDER_PCT=0.10 y
-        leverage=10x, el notional utilizado sea 100 USDT * 10 = 1000 USDT.
+        Cambios:
+        - Si execute_orders=False y use_fake_capital_when_dry=True, se usará fake_capital_usdt
+          como capital total para el cálculo por porcentaje.
+        - En futuros (market=="linear"), si se usa ORDER_PCT, se multiplica por el leverage.
         """
         try:
             # Prioridad 1: cantidad fija
             if self.cfg.order_qty and self.cfg.order_qty > 0:
                 return float(self.cfg.order_qty)
+
             price = float(price_hint or 0) or float(self.last_prices.get(symbol.upper()) or 0)
             if price <= 0:
                 return 0.0
+
             # Prioridad 2: USD fijo
             usd = float(self.cfg.order_usd or 0)
             if usd > 0:
                 return max(0.0, usd / price)
+
             # Prioridad 3: Porcentaje del capital total
             pct = float(getattr(self.cfg, 'order_pct', 0.0) or 0.0)
             if pct > 0:
-                try:
-                    total_usd = float((getattr(self, '_wallet_cache', None) or {}).get('total', 0.0))
-                except Exception:
-                    total_usd = 0.0
+                # Elegir fuente de capital: ficticio si no ejecutamos órdenes y está habilitado
+                use_fake = (not bool(getattr(self.cfg, 'execute_orders', False))) and \
+                           bool(getattr(self.cfg, 'use_fake_capital_when_dry', True))
+                if use_fake:
+                    total_usd = float(getattr(self.cfg, 'fake_capital_usdt', 0.0) or 0.0)
+                else:
+                    try:
+                        total_usd = float((getattr(self, '_wallet_cache', None) or {}).get('total', 0.0))
+                    except Exception:
+                        total_usd = 0.0
+
                 if total_usd > 0:
                     notional = max(0.0, pct * total_usd)
                     # SOLO en futuros (linear) aplicar leverage sobre el % usado
@@ -2544,6 +2786,34 @@ class App:
                 "price": float(price), "closed_at": int(t),
             }
             await self._validate_and_place(sym, to_send)
+            # Generar evento lógico de cierre, aplicar contabilidad paper y notificar
+            try:
+                iv = sig.get("interval")
+            except Exception:
+                iv = None
+            for cid, pmu in list(self.pm_by_user.items()):
+                try:
+                    close_ev = pmu.close(sym.upper(), iv, exit_price=float(price), closed_at=int(t))
+                except Exception:
+                    close_ev = None
+                if close_ev:
+                    # Aplicar capital ficticio si procede
+                    with contextlib.suppress(Exception):
+                        self._paper_apply_for_event(close_ev)
+                    # Notificar cierre en su hilo
+                    msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
+                    try:
+                        op_id = (close_ev.get('meta') or {}).get('entry_at')
+                    except Exception:
+                        op_id = None
+                    thread_key = f"TRADE:{sym.upper()}:{iv}:{op_id}" if op_id is not None else f"TRADE:{sym.upper()}:{iv}"
+                    with contextlib.suppress(Exception):
+                        if hasattr(self.notifier, 'send_to_chat_thread'):
+                            await self.notifier.send_to_chat_thread(cid, thread_key, msg)
+                        elif hasattr(self.notifier, 'send_to_chat'):
+                            await self.notifier.send_to_chat(cid, msg)
+                        else:
+                            await self.notifier.send_text(msg)
             return sig
 
         # BOTH + linear: cerrar opuesta y abrir inmediata
@@ -2558,6 +2828,35 @@ class App:
                     sym, {"symbol": sym, "interval": sig.get("interval"),
                           "type": "CLOSE", "price": float(price), "closed_at": int(t)}
                 )
+                # Generar evento de cierre lógico para TODAS las posiciones de usuarios y notificar
+                try:
+                    iv = sig.get("interval")
+                except Exception:
+                    iv = None
+                for cid, pmu in list(self.pm_by_user.items()):
+                    try:
+                        close_ev = pmu.close(sym.upper(), iv, exit_price=float(price), closed_at=int(t))
+                    except Exception:
+                        close_ev = None
+                    if close_ev:
+                        # Aplicar capital ficticio si procede
+                        with contextlib.suppress(Exception):
+                            self._paper_apply_for_event(close_ev)
+                        # Notificar el cierre en su hilo
+                        msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
+                        try:
+                            op_id = (close_ev.get('meta') or {}).get('entry_at')
+                        except Exception:
+                            op_id = None
+                        thread_key = f"TRADE:{sym.upper()}:{iv}:{op_id}" if op_id is not None else f"TRADE:{sym.upper()}:{iv}"
+                        with contextlib.suppress(Exception):
+                            if hasattr(self.notifier, 'send_to_chat_thread'):
+                                await self.notifier.send_to_chat_thread(cid, thread_key, msg)
+                            elif hasattr(self.notifier, 'send_to_chat'):
+                                await self.notifier.send_to_chat(cid, msg)
+                            else:
+                                await self.notifier.send_text(msg)
+                # Abrir la nueva dirección después de cerrar
                 order_details = await self._validate_and_place(sym, sig)
                 if isinstance(order_details, dict) and order_details.get("reason") != "locked_wait_close":
                     sig["order"] = await self._build_order_msg_with_wait(order_details)
@@ -2583,7 +2882,11 @@ class App:
 
     async def _handle_no_signal_close(self, sym: str, tf: str, price: float, t: int,
                                       mode: str, market: str, strat, pos_info: dict | None):
-        """Cierra posiciones cuando sólo existen flags de cierre sin señal explícita."""
+        """Cierra posiciones cuando sólo existen flags de cierre sin señal explícita.
+
+        Además de enviar la orden de cierre, genera el evento lógico de cierre,
+        aplica contabilidad "paper" si corresponde y notifica el cierre.
+        """
         if mode != 'BOTH' or market != 'linear':
             return
         cur_side = None
@@ -2591,12 +2894,62 @@ class App:
             cur_side = (pos_info or {}).get('side')
         except Exception:
             cur_side = None
+
+        async def _do_close_and_notify():
+            # Ejecutar orden de cierre (real u offline)
+            await self._validate_and_place(sym, {"symbol": sym, "interval": tf, "type": "CLOSE",
+                                                 "price": float(price), "closed_at": int(t)})
+            # Generar evento de cierre lógico desde PositionManager y notificar
+            for cid, pmu in list(self.pm_by_user.items()):
+                close_ev = pmu.close(sym.upper(), tf, exit_price=float(price), closed_at=int(t))
+                if close_ev:
+                    # Marcar motivo según contexto
+                    try:
+                        if cur_side == 'BUY':
+                            close_ev['reason'] = 'CLOSE_CONDITION' if getattr(strat, 'close_long', False) else 'OPPOSITE_CONDITION'
+                        elif cur_side == 'SELL':
+                            close_ev['reason'] = 'CLOSE_CONDITION' if getattr(strat, 'close_short', False) else 'OPPOSITE_CONDITION'
+                    except Exception:
+                        pass
+                    # Aplicar capital ficticio si procede
+                    with contextlib.suppress(Exception):
+                        self._paper_apply_for_event(close_ev)
+                    # Notificar cierre (fallback a texto si no hay soporte gráfico)
+                    msg = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(close_ev)
+                    try:
+                        op_id = (close_ev.get('meta') or {}).get('entry_at')
+                    except Exception:
+                        op_id = None
+                    thread_key = f"TRADE:{sym.upper()}:{tf}:{op_id}" if op_id is not None else f"TRADE:{sym.upper()}:{tf}"
+                    try:
+                        if hasattr(self.notifier, 'create_and_send_close_album'):
+                            await self.notifier.create_and_send_close_album(cid, close_ev, thread_key, caption=msg)
+                            with contextlib.suppress(Exception):
+                                if hasattr(self.notifier, 'record_trade'):
+                                    self.notifier.record_trade(cid, close_ev)
+                        elif hasattr(self.notifier, 'create_and_send_trade_card') and hasattr(self.notifier, 'create_and_send_candle_chart'):
+                            await self.notifier.create_and_send_candle_chart(cid, close_ev, thread_key, caption=msg)
+                            await self.notifier.create_and_send_trade_card(cid, close_ev, thread_key, caption=None)
+                            with contextlib.suppress(Exception):
+                                if hasattr(self.notifier, 'record_trade'):
+                                    self.notifier.record_trade(cid, close_ev)
+                        else:
+                            if hasattr(self.notifier, 'send_to_chat_thread'):
+                                await self.notifier.send_to_chat_thread(cid, thread_key, msg)
+                            elif hasattr(self.notifier, 'send_to_chat'):
+                                await self.notifier.send_to_chat(cid, msg)
+                            else:
+                                await self.notifier.send_text(msg)
+                            with contextlib.suppress(Exception):
+                                if hasattr(self.notifier, 'record_trade'):
+                                    self.notifier.record_trade(cid, close_ev)
+                    except Exception:
+                        pass
+
         if cur_side == 'BUY' and bool(getattr(strat, 'close_long', False)):
-            await self._validate_and_place(sym, {"symbol": sym, "interval": tf, "type": "CLOSE",
-                                                 "price": float(price), "closed_at": int(t)})
+            await _do_close_and_notify()
         elif cur_side == 'SELL' and bool(getattr(strat, 'close_short', False)):
-            await self._validate_and_place(sym, {"symbol": sym, "interval": tf, "type": "CLOSE",
-                                                 "price": float(price), "closed_at": int(t)})
+            await _do_close_and_notify()
 
     async def _notify_signal_to_users(self, sym: str, tf: str, sig: dict, target_ids: list, strat):
         """Envía la señal generada a los chats suscritos respetando sus modos."""
@@ -2738,6 +3091,14 @@ class App:
                     try:
                         if market == "linear" and meta_open.get("leverage") is None:
                             meta_open["leverage"] = int(getattr(self.cfg, 'futures_leverage', 1) or 1)
+                    except Exception:
+                        pass
+                    # En modo dry-run, si no tenemos qty de la orden, calcularla con el sizing configurado
+                    try:
+                        if (meta_open.get("qty") is None or float(meta_open.get("qty") or 0.0) <= 0.0) and self._paper_active():
+                            q_calc = float(self._compute_order_qty(sym, price_hint=price) or 0.0)
+                            if q_calc > 0:
+                                meta_open["qty"] = float(q_calc)
                     except Exception:
                         pass
                     # Persistir cantidad inicial y margen inicial para ROE correcto en CLOSE
@@ -3039,9 +3400,14 @@ class App:
                     with contextlib.suppress(Exception):
                         pos_info = await asyncio.to_thread(trader.get_position, sym)
 
-                # Oportunidad para limpiar guardas de reentrada si hay pullback a EMA55 + señal
+                # Actualizar guardas de reentrada: marcar toque a EMA55 y, si aplica, limpiar por continuación
                 try:
-                    self._maybe_clear_reentry_guard(sym, tf, strat, c, bool(getattr(strat, 'last_cond_long', False)),
+                    self._update_reentry_guard_touch(sym, tf, strat, h, l, t)
+                except Exception:
+                    pass
+                try:
+                    self._maybe_clear_reentry_guard(sym, tf, strat, c,
+                                                    bool(getattr(strat, 'last_cond_long', False)),
                                                     bool(getattr(strat, 'last_cond_short', False)))
                 except Exception:
                     pass
@@ -3210,11 +3576,19 @@ class App:
                 q.task_done()
 
     def _set_reentry_guard(self, sym: str, tf: str, dir_key: str):
-        """Activa la protección de reentrada para símbolo, timeframe y dirección."""
+        """Activa la protección de reentrada para símbolo, timeframe y dirección.
+
+        Guarda además un flag 'touched' que indica si ya hubo un pullback real (toque) a la EMA55
+        después del cierre. Solo se liberará la reentrada cuando haya:
+          1) Toque a EMA55 (según lado), y
+          2) Señal de continuación en la misma dirección.
+        """
         try:
             self._reentry_block = getattr(self, '_reentry_block', {})
             self._reentry_block[(sym.upper(), str(tf), str(dir_key).upper())] = {
-                'since': int(time.time())
+                'since': int(time.time()),
+                'touched': False,
+                'touched_at': None,
             }
         except Exception:
             pass
@@ -3279,22 +3653,61 @@ class App:
         except Exception:
             return False
 
-    def _maybe_clear_reentry_guard(self, sym: str, tf: str, strat, price: float, cond_long: bool, cond_short: bool):
-        """Retira bloqueos de reentrada cuando el precio re-testea zonas claves."""
+    def _update_reentry_guard_touch(self, sym: str, tf: str, strat, high: float, low: float, closed_at: int):
+        """Marca 'touched' en la guarda de reentrada cuando la vela toca la EMA55.
+
+        - Para BUY bloqueado: toca si low <= EMA55.
+        - Para SELL bloqueado: toca si high >= EMA55.
+        """
         try:
-            # Permitir reentrada cuando el precio re-testea EMA55 (zona de valor) y hay señal de continuación
+            blk = getattr(self, '_reentry_block', {})
+            if not blk:
+                return
             cond = getattr(strat, 'last_condition', {}) or {}
             ema55 = float(cond.get('ema_slow') or 0.0)
             if ema55 <= 0:
                 return
-            near = abs(float(price) - ema55) / ema55 <= 0.01  # 1% de tolerancia
-            if not near:
+            key_buy = (sym.upper(), str(tf), 'BUY')
+            key_sell = (sym.upper(), str(tf), 'SELL')
+            # BUY side
+            node = blk.get(key_buy)
+            if isinstance(node, dict) and not bool(node.get('touched')):
+                if float(low) <= ema55:
+                    node['touched'] = True
+                    node['touched_at'] = int(closed_at)
+                    blk[key_buy] = node
+            # SELL side
+            node = blk.get(key_sell)
+            if isinstance(node, dict) and not bool(node.get('touched')):
+                if float(high) >= ema55:
+                    node['touched'] = True
+                    node['touched_at'] = int(closed_at)
+                    blk[key_sell] = node
+            self._reentry_block = blk
+        except Exception:
+            pass
+
+    def _maybe_clear_reentry_guard(self, sym: str, tf: str, strat, price: float, cond_long: bool, cond_short: bool):
+        """Retira bloqueos de reentrada cuando hubo toque a EMA55 y hay continuación."""
+        try:
+            blk = getattr(self, '_reentry_block', {})
+            if not blk:
                 return
-            # Si hay señal de continuación, remover bloqueos para la dirección respectiva
-            if cond_long:
-                self._reentry_block.pop((sym.upper(), str(tf), 'BUY'), None)
-            if cond_short:
-                self._reentry_block.pop((sym.upper(), str(tf), 'SELL'), None)
+            # Se requiere EMA55 válida para consistencia (aunque el toque ya se computa aparte)
+            cond = getattr(strat, 'last_condition', {}) or {}
+            ema55 = float(cond.get('ema_slow') or 0.0)
+            if ema55 <= 0:
+                return
+            key_buy = (sym.upper(), str(tf), 'BUY')
+            key_sell = (sym.upper(), str(tf), 'SELL')
+            # Liberar sólo si hubo toque previo y hay continuación en esa dirección
+            node_buy = blk.get(key_buy)
+            if isinstance(node_buy, dict) and bool(node_buy.get('touched')) and cond_long:
+                blk.pop(key_buy, None)
+            node_sell = blk.get(key_sell)
+            if isinstance(node_sell, dict) and bool(node_sell.get('touched')) and cond_short:
+                blk.pop(key_sell, None)
+            self._reentry_block = blk
         except Exception:
             pass
 

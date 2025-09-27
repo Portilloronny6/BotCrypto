@@ -216,7 +216,7 @@ PROFILE_INTRADAY = {
 
 # Perfil swing: entradas en 4h validadas por 12h y 1d; 1d por 1w
 PROFILE_SWING = {
-    '4h': ['12h', '1d'],
+    '4h': ['12h'],
     '1d': ['1w'],
 }
 
