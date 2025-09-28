@@ -495,11 +495,11 @@ class TelegramNotifier:
         order = ev.get('order') or {}
         order_close = ev.get('order_close') or {}
         lev = (
-            self._safe_float((order or {}).get('leverage'))
-            or self._safe_float((order_close or {}).get('leverage'))
-            or self._safe_float(ev.get('leverage'))
-            or self._safe_float(meta.get('leverage'))
-            or self._safe_float(meta.get('lev'))
+                self._safe_float((order or {}).get('leverage'))
+                or self._safe_float((order_close or {}).get('leverage'))
+                or self._safe_float(ev.get('leverage'))
+                or self._safe_float(meta.get('leverage'))
+                or self._safe_float(meta.get('lev'))
         )
         if lev and lev > 0:
             return float(lev)
@@ -612,7 +612,8 @@ class TelegramNotifier:
             # Intentar ROE por margen inicial si está disponible
             roe_from_margin = None
             try:
-                margin0 = float(meta_obj.get('margin_initial_usdt')) if meta_obj.get('margin_initial_usdt') is not None else None
+                margin0 = float(meta_obj.get('margin_initial_usdt')) if meta_obj.get(
+                    'margin_initial_usdt') is not None else None
             except Exception:
                 margin0 = None
             if margin0 and margin0 > 0 and (pnl_net_total is not None):
@@ -1838,7 +1839,8 @@ class TelegramNotifier:
                                 rows.append(
                                     [InlineKeyboardButton(text=f"❌ Cerrar {sym}", callback_data=f"pos:bybitcls:{sym}")])
                             # Botón global de cierre
-                            rows.append([InlineKeyboardButton(text="❌ Cerrar TODO (Bybit)", callback_data="pos:bybitall:cfm")])
+                            rows.append(
+                                [InlineKeyboardButton(text="❌ Cerrar TODO (Bybit)", callback_data="pos:bybitall:cfm")])
                     # 2) Botones de Trade Card y Chart SOLO para posiciones abiertas por el bot (PM del usuario)
                     try:
                         chat_id = msg.chat.id
@@ -6221,14 +6223,14 @@ class TelegramNotifier:
                     try:
                         pdv = float(pd)
                         sign = '+' if pdv >= 0 else ''
-                        lines.append(f"• Paper Δ: <b>{sign}{_num(pdv)}</b> USDT")
+                        lines.append(f"• Δ: <b>{sign}{_num(pdv)}</b> USDT")
                     except Exception:
-                        lines.append(f"• Paper Δ: <b>{pd}</b> USDT")
+                        lines.append(f"• Δ: <b>{pd}</b> USDT")
                 if pb is not None:
                     try:
-                        lines.append(f"• Capital ficticio: <b>{_num(float(pb))}</b> USDT")
+                        lines.append(f"• Capital: <b>{_num(float(pb))}</b> USDT")
                     except Exception:
-                        lines.append(f"• Capital ficticio: <b>{pb}</b> USDT")
+                        lines.append(f"• Capital: <b>{pb}</b> USDT")
             except Exception:
                 pass
 
@@ -6267,14 +6269,14 @@ class TelegramNotifier:
                     try:
                         pdv = float(pd)
                         sign = '+' if pdv >= 0 else ''
-                        lines.append(f"• Paper Δ: <b>{sign}{_fmt_num(pdv)}</b> USDT")
+                        lines.append(f"• Δ: <b>{sign}{_fmt_num(pdv)}</b> USDT")
                     except Exception:
-                        lines.append(f"• Paper Δ: <b>{pd}</b> USDT")
+                        lines.append(f"• Δ: <b>{pd}</b> USDT")
                 if pb is not None:
                     try:
-                        lines.append(f"• Capital ficticio: <b>{_fmt_num(float(pb))}</b> USDT")
+                        lines.append(f"• Capital: <b>{_fmt_num(float(pb))}</b> USDT")
                     except Exception:
-                        lines.append(f"• Capital ficticio: <b>{pb}</b> USDT")
+                        lines.append(f"• Capital: <b>{pb}</b> USDT")
             except Exception:
                 pass
             return "\n".join(lines)
@@ -7008,14 +7010,14 @@ class TelegramNotifier:
                 try:
                     pdv = float(pd)
                     sign = '+' if pdv >= 0 else ''
-                    lines.append(f"• Paper Δ: <b>{sign}{_fmt_num(pdv)}</b> USDT")
+                    lines.append(f"• Δ: <b>{sign}{_fmt_num(pdv)}</b> USDT")
                 except Exception:
-                    lines.append(f"• Paper Δ: <b>{pd}</b> USDT")
+                    lines.append(f"• Δ: <b>{pd}</b> USDT")
             if pb is not None:
                 try:
-                    lines.append(f"• Capital ficticio: <b>{_fmt_num(float(pb))}</b> USDT")
+                    lines.append(f"• Capital: <b>{_fmt_num(float(pb))}</b> USDT")
                 except Exception:
-                    lines.append(f"• Capital ficticio: <b>{pb}</b> USDT")
+                    lines.append(f"• Capital: <b>{pb}</b> USDT")
         except Exception:
             pass
         # Rendimiento neto ponderado (por cantidades). En futuros mostrar ROE (multiplicado por leverage).
@@ -7023,7 +7025,8 @@ class TelegramNotifier:
         meta_obj = (ev.get('meta') or {})
         # Preferir ROE directo usando margen inicial si está disponible
         try:
-            margin0 = float(meta_obj.get('margin_initial_usdt')) if meta_obj.get('margin_initial_usdt') is not None else None
+            margin0 = float(meta_obj.get('margin_initial_usdt')) if meta_obj.get(
+                'margin_initial_usdt') is not None else None
         except Exception:
             margin0 = None
         roe_from_margin = None
