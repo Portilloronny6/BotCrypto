@@ -143,7 +143,7 @@ class Config:
 
     # Capital ficticio para modo dry-run (backtesting en tiempo real)
     # Se usa SOLO cuando execute_orders=False y use_fake_capital_when_dry=True
-    fake_capital_usdt: float = float(os.getenv("FAKE_CAPITAL_USDT", 1005.29))
+    fake_capital_usdt: float = float(os.getenv("FAKE_CAPITAL_USDT", 1008.30))
     use_fake_capital_when_dry: bool = os.getenv("USE_FAKE_CAPITAL_WHEN_DRY", "1") == "1"
 
     # Futuros lineales
@@ -170,8 +170,8 @@ class Config:
     # TP parciales
     tp1_pct: float = float(os.getenv("TP1_PCT", 0.003))
     tp2_pct: float = float(os.getenv("TP2_PCT", 0.005))
-    tp1_frac: float = float(os.getenv("TP1_FRAC", 0.80))
-    tp2_frac: float = float(os.getenv("TP2_FRAC", 0.10))
+    tp1_frac: float = float(os.getenv("TP1_FRAC", 0.60))
+    tp2_frac: float = float(os.getenv("TP2_FRAC", 0.20))
 
     # Entorno
     app_env: str = os.getenv("BOT_ENV", os.getenv("APP_ENV", os.getenv("ENV", "dev")))

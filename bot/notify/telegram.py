@@ -6861,11 +6861,7 @@ class TelegramNotifier:
         return "\n".join(lines)
 
     def fmt_close(self, ev: dict) -> str:
-        """Formatea el cierre de una posición (HTML).
-
-        Añade, si está disponible, un bloque de "Ejecución" similar al de apertura,
-        mostrando estado, lado, cantidad, precio de cierre/orden, apalancamiento y margen.
-        """
+        """Formatea el mensaje de CLOSE con el layout solicitado."""
         meta = ev.get('meta') or {}
         interval = meta.get('interval') if isinstance(meta, dict) else None
         outcome = ev.get('outcome')
@@ -6875,8 +6871,47 @@ class TelegramNotifier:
             "EVEN": "➖",
         }.get(str(outcome).upper(), "ℹ️")
 
-        # Encabezado base con info principal
-        # Incluimos PnL bruto y, si está disponible, PnL neto y tarifas
+        # Mercado y lado para encabezado
+        try:
+            category = str((meta or {}).get('category') or '').lower()
+        except Exception:
+            category = ''
+        is_futures = (category == 'linear')
+        side_raw = str(ev.get('side') or '').upper()
+        side_disp = side_raw if is_futures and side_raw in ('LONG', 'SHORT') else 'SPOT'
+
+        # Reason (motivo) humano
+        reason_h = None
+        try:
+            reason_key = str((ev.get('reason') or '')).upper()
+            reason_h = {
+                'TRAIL_STOP': 'Trailing stop',
+                'OPPOSITE_CONDITION': 'Condición contraria',
+                'CLOSE_CONDITION': 'Condición de cierre',
+            }.get(reason_key)
+            if not reason_h:
+                side_ev = str(ev.get('side') or '').lower()
+                if side_ev == 'long':
+                    if bool(ev.get('cond_short')):
+                        reason_h = 'Condición contraria'
+                    elif bool(ev.get('close_long')):
+                        reason_h = 'Condición de cierre'
+                elif side_ev == 'short':
+                    if bool(ev.get('cond_long')):
+                        reason_h = 'Condición contraria'
+                    elif bool(ev.get('close_short')):
+                        reason_h = 'Condición de cierre'
+        except Exception:
+            reason_h = None
+
+        # Duración (texto usado en trade cards)
+        dur_text = None
+        try:
+            dur_text = self._compute_duration_text(ev)
+        except Exception:
+            dur_text = None
+
+        # Fees y PnL
         fees_total = None
         pnl_net = None
         try:
@@ -6894,115 +6929,19 @@ class TelegramNotifier:
         except Exception:
             pnl_net = None
 
-        # Encabezado según mercado
-        try:
-            category = str((meta or {}).get('category') or '').lower()
-        except Exception:
-            category = ''
-        is_futures = (category == 'linear')
-        side_raw = str(ev.get('side') or '').upper()
-        side_disp = side_raw if is_futures and side_raw in ('LONG', 'SHORT') else 'SPOT'
-        lines = [
-            f"{icon} CLOSE — {ev.get('symbol')} ({side_disp})"
-        ]
-        # Motivo de cierre (si está disponible), antes del TF
-        try:
-            reason_key = str((ev.get('reason') or '')).upper()
-            reason_h = {
-                'TRAIL_STOP': 'Trailing stop',
-                'OPPOSITE_CONDITION': 'Condición contraria',
-                'CLOSE_CONDITION': 'Condición de cierre',
-            }.get(reason_key)
-            # Fallback: inferir si no viene
-            if not reason_h:
-                side_ev = str(ev.get('side') or '').lower()
-                if side_ev == 'long':
-                    if bool(ev.get('cond_short')):
-                        reason_h = 'Condición contraria'
-                    elif bool(ev.get('close_long')):
-                        reason_h = 'Condición de cierre'
-                elif side_ev == 'short':
-                    if bool(ev.get('cond_long')):
-                        reason_h = 'Condición contraria'
-                    elif bool(ev.get('close_short')):
-                        reason_h = 'Condición de cierre'
-            if reason_h:
-                lines.append(f"🔖 Motivo: {reason_h}")
-        except Exception:
-            pass
-        if interval:
-            lines.append(f"⏱ TF: {interval}")
-        # Duración (mismo formato que la trade card)
-        try:
-            dur_text = self._compute_duration_text(ev)
-            if dur_text:
-                lines.append(f"• Duración: <b>{dur_text}</b>")
-        except Exception:
-            pass
-        # Cuerpo principal
+        # PnL acumulado (neto calculado si aplica)
         entry_v = ev.get('entry')
         exit_v = ev.get('exit')
         pnl_v = ev.get('pnl')
         gross_pnl, pnl_net_calc = self._compute_accumulated_pnl(ev)
         pnl_disp_val = gross_pnl if gross_pnl is not None else self._safe_float(pnl_v)
-        if pnl_disp_val is not None:
-            pnl_disp = _fmt_num(pnl_disp_val)
-        elif pnl_v is not None:
-            pnl_disp = str(pnl_v)
-        else:
-            pnl_disp = "?"
-        lines.append(f"\n💰 Entrada: {entry_v} → Salida: {exit_v}")
-        lines.append(f"📊 PnL (bruto): {pnl_disp}")
-        # Resultado humano con icono
-        try:
-            out_up = str(outcome).upper()
-            human_out = {'POS': 'Positivo', 'NEG': 'Negativo', 'EVEN': 'Neutro'}.get(out_up, str(outcome))
-            out_icon = '🟢' if out_up == 'POS' else ('🔴' if out_up == 'NEG' else '⚪️')
-            lines.append(f"{out_icon} Trade: {human_out}")
-        except Exception:
-            pass
-        # Tarifas: desglosar si están disponibles (omitidas si modo offline)
-        is_offline = bool(ev.get('offline') or (isinstance(meta, dict) and meta.get('offline')))
-        fees_open = None
-        fees_close = None
-        if not is_offline:
-            try:
-                if isinstance(meta, dict):
-                    if meta.get('fees_open') is not None:
-                        fees_open = float(meta.get('fees_open'))
-                    if meta.get('fees_close') is not None:
-                        fees_close = float(meta.get('fees_close'))
-            except Exception:
-                pass
-            if (fees_open is not None) or (fees_close is not None) or (fees_total is not None):
-                fo = f"{fees_open:.6f}" if fees_open is not None else "?"
-                fc = f"{fees_close:.6f}" if fees_close is not None else "?"
-                ft = f"{fees_total:.6f}" if fees_total is not None else "?"
-                lines.append("\n💸 Tarifas:")
-                lines.append(f"   • Apertura: {fo} USDT")
-                lines.append(f"   • Cierre: {fc} USDT")
-                lines.append(f"   • Total: {ft} USDT")
-        # Funding (si existe)
-        funding = None
-        try:
-            fv = ev.get('funding')
-            if fv is None and isinstance(meta, dict):
-                fv = meta.get('funding_usdt')
-            if fv is not None:
-                funding = float(fv)
-        except Exception:
-            funding = None
+        pnl_disp = _fmt_num(pnl_disp_val) if (pnl_disp_val is not None) else (str(pnl_v) if pnl_v is not None else "?")
         if pnl_net_calc is not None:
             pnl_net = pnl_net_calc
-        if (funding is not None) and (funding > 0):
-            # Mostrar sólo si es > 0 como se solicitó
-            lines.append(f"\n🏦 Funding: +{funding:.6f} USDT (pagado)")
-        if pnl_net is not None:
-            if (funding is not None) and (funding > 0):
-                lines.append(f"\n📈 PnL neto (después de tarifas y funding): {pnl_net:.6f} USDT")
-            else:
-                lines.append(f"\n📈 PnL neto (después de tarifas): {pnl_net:.6f} USDT")
-        # Cambios en capital ficticio si están disponibles
+
+        # Cambios en capital ficticio
+        pd_line = None
+        pb_line = None
         try:
             pd = (meta or {}).get('paper_delta')
             pb = (meta or {}).get('paper_balance')
@@ -7010,74 +6949,63 @@ class TelegramNotifier:
                 try:
                     pdv = float(pd)
                     sign = '+' if pdv >= 0 else ''
-                    lines.append(f"• Δ: <b>{sign}{_fmt_num(pdv)}</b> USDT")
+                    pd_line = f"• Δ: {sign}{_fmt_num(pdv)} USDT"
                 except Exception:
-                    lines.append(f"• Δ: <b>{pd}</b> USDT")
+                    pd_line = f"• Δ: {pd} USDT"
             if pb is not None:
                 try:
-                    lines.append(f"• Capital: <b>{_fmt_num(float(pb))}</b> USDT")
+                    pb_line = f"• Capital: {_fmt_num(float(pb))} USDT"
                 except Exception:
-                    lines.append(f"• Capital: <b>{pb}</b> USDT")
+                    pb_line = f"• Capital: {pb} USDT"
         except Exception:
             pass
-        # Rendimiento neto ponderado (por cantidades). En futuros mostrar ROE (multiplicado por leverage).
+
+        # % ponderado / ROE
         gross_pct, net_pct = self._compute_realized_return_pct(ev)
         meta_obj = (ev.get('meta') or {})
-        # Preferir ROE directo usando margen inicial si está disponible
         try:
-            margin0 = float(meta_obj.get('margin_initial_usdt')) if meta_obj.get(
-                'margin_initial_usdt') is not None else None
+            margin0 = float(meta_obj.get('margin_initial_usdt')) if meta_obj.get('margin_initial_usdt') is not None else None
         except Exception:
             margin0 = None
         roe_from_margin = None
         if margin0 and margin0 > 0:
             try:
-                # Reutilizamos PnL neto acumulado calculado antes
-                pnl_net_calc = None
-                try:
-                    # localizar variable calculada arriba en este contexto
-                    pnl_net_calc = pnl_net
-                except Exception:
-                    pnl_net_calc = None
-                if pnl_net_calc is None:
-                    try:
-                        _, pnl_net_calc = self._compute_accumulated_pnl(ev)
-                    except Exception:
-                        pnl_net_calc = None
-                if pnl_net_calc is not None:
-                    roe_from_margin = (float(pnl_net_calc) / float(margin0)) * 100.0
+                pnl_net_for_roe = pnl_net
+                if pnl_net_for_roe is None:
+                    _, pnl_net_for_roe = self._compute_accumulated_pnl(ev)
+                if pnl_net_for_roe is not None:
+                    roe_from_margin = (float(pnl_net_for_roe) / float(margin0)) * 100.0
             except Exception:
                 roe_from_margin = None
+        roe_line = None
         if roe_from_margin is not None:
-            lines.append(f"📏 % ponderado: {roe_from_margin:+.2f}% neto (ROE)")
+            roe_line = f"• % ponderado (ROE): {roe_from_margin:+.2f}% neto"
         elif net_pct is not None:
             try:
-                category = str(meta_obj.get('category') or '').lower()
+                category2 = str(meta_obj.get('category') or '').lower()
             except Exception:
-                category = ''
+                category2 = ''
             lev = self._get_leverage(ev)
-            if category == 'linear' and lev and lev > 1:
+            if category2 == 'linear' and lev and lev > 1:
                 roe_pct = net_pct * lev
-                lines.append(f"📏 % ponderado: {roe_pct:+.2f}% neto (ROE)")
+                roe_line = f"• % ponderado (ROE): {roe_pct:+.2f}% neto"
             else:
-                lines.append(f"📏 % ponderado: {net_pct:+.2f}% neto")
-        # A partir de aquí, la Auditoría permanece igual
+                roe_line = f"• % ponderado: {net_pct:+.2f}% neto"
 
-        # Bloque de auditoría: flags de cierre y snapshot de indicadores
+        # Auditoría (preparar, se añadirá al final)
+        audit_lines = []
         try:
             side_ev = str(ev.get('side') or '').lower()
-            # Flags de cierre/condición según el lado de la posición
             if side_ev == 'long':
                 cl = ev.get('close_long')
                 cs = ev.get('cond_short')
-                lines.append("\n🔍 <b>Auditoría</b>")
-                lines.append(f"• Flags: close_long={bool(cl)} · cond_short={bool(cs)}")
+                audit_lines.append("🔍 Auditoría")
+                audit_lines.append(f"• Flags → close_long={bool(cl)} · cond_short={bool(cs)}")
             elif side_ev == 'short':
                 cs = ev.get('close_short')
                 cl = ev.get('cond_long')
-                lines.append("\n🔍 <b>Auditoría</b>")
-                lines.append(f"• Flags: close_short={bool(cs)} · cond_long={bool(cl)}")
-            # Indicadores si están disponibles
+                audit_lines.append("🔍 Auditoría")
+                audit_lines.append(f"• Flags → close_short={bool(cs)} · cond_long={bool(cl)}")
             adx = ev.get('adx')
             if adx is not None:
                 trend = ev.get('adx_trend')
@@ -7086,7 +7014,7 @@ class TelegramNotifier:
                     adx_s = f"{float(adx):.2f}"
                 except Exception:
                     adx_s = str(adx)
-                lines.append(f"• ADX={adx_s}{paren}")
+                audit_lines.append(f"• ADX={adx_s}{paren}")
             lb = ev.get('lazybear')
             if lb is not None:
                 try:
@@ -7095,9 +7023,9 @@ class TelegramNotifier:
                     lb_s = str(lb)
                 lb_color = ev.get('lb_color')
                 if lb_color:
-                    lines.append(f"• LB={lb_s} ({lb_color})")
+                    audit_lines.append(f"• LB={lb_s} ({lb_color})")
                 else:
-                    lines.append(f"• LB={lb_s}")
+                    audit_lines.append(f"• LB={lb_s}")
             emaf = ev.get('ema_fast')
             emas = ev.get('ema_slow')
             if (emaf is not None) or (emas is not None):
@@ -7107,11 +7035,11 @@ class TelegramNotifier:
                 except Exception:
                     ef = str(emaf)
                     es = str(emas)
-                lines.append(f"• EMAf/EMAs: {ef}/{es}")
+                audit_lines.append(f"• EMAf/EMAs: {ef}/{es}")
         except Exception:
             pass
 
-        # Intentar obtener detalles de ejecución desde ev['order'] o equivalentes
+        # Bloque de ejecución (se añadirá antes de auditoría)
         od = None
         try:
             if isinstance(ev.get('order'), dict):
@@ -7122,13 +7050,8 @@ class TelegramNotifier:
                 od = meta.get('order_close')
         except Exception:
             od = None
-
-        # Construir bloque de ejecución
-        exec_lines = ["\n⚙️ <b>Ejecución</b>"]
+        exec_lines = ["⚙️ Ejecución"]
         action = 'CLOSE'
-        side = ev.get('side')
-        reason = None
-
         if isinstance(od, dict):
             executed = od.get('executed')
             action = od.get('action') or action
@@ -7136,35 +7059,28 @@ class TelegramNotifier:
             price = od.get('price')
             lev = od.get('leverage')
             margin = od.get('margin')
-            reason = od.get('reason')
+            reason_exec = od.get('reason')
         else:
-            # Fallbacks desde el propio evento/meta
-            # No asumir ejecución real si no hay detalles de orden
             executed = None
-            # Preferir cantidad del evento si está disponible
             qty = ev.get('qty') or ev.get('qty_closed') or (meta or {}).get('qty_closed') or (meta or {}).get('qty')
             price = ev.get('exit')
             lev = (meta or {}).get('leverage') or (meta or {}).get('lev')
             margin = (meta or {}).get('margin') or (meta or {}).get('tradeMode')
-
-        # Estado
+            reason_exec = None
         try:
             exec_lines.append(f"• Estado: {'EJECUTADA' if executed else 'ENVIADA'} ({action})")
         except Exception:
             exec_lines.append(f"• Estado: ({action})")
-        # Cantidad
         if qty is not None:
             try:
                 exec_lines.append(f"• Cantidad: {float(qty):.8f}")
             except Exception:
                 exec_lines.append(f"• Cantidad: {qty}")
-        # Precio de cierre/orden
         if price is not None:
             try:
                 exec_lines.append(f"• Precio cierre: {float(price)}")
             except Exception:
                 exec_lines.append(f"• Precio cierre: {price}")
-        # Leverage y margen
         if lev is not None:
             exec_lines.append(f"• Leverage: x{lev}")
         if margin is not None:
@@ -7172,9 +7088,8 @@ class TelegramNotifier:
                 exec_lines.append(f"• Margen: {str(margin).upper()}")
             except Exception:
                 exec_lines.append(f"• Margen: {margin}")
-        # Tipo maker/taker si disponible
         try:
-            liq = od.get('liquidity')
+            liq = od.get('liquidity') if isinstance(od, dict) else None
         except Exception:
             liq = None
         if liq:
@@ -7182,10 +7097,69 @@ class TelegramNotifier:
                 exec_lines.append(f"• Tipo: {str(liq).upper()}")
             except Exception:
                 exec_lines.append(f"• Tipo: {liq}")
-        # Motivo si no se ejecutó
-        if (executed is False) and reason:
-            exec_lines.append(f"• Motivo: {reason}")
+        if (executed is False) and reason_exec:
+            exec_lines.append(f"• Motivo: {reason_exec}")
 
-        # Unir everything
+        # Ensamblar mensaje en el orden solicitado
+        lines = []
+        lines.append(f"{icon} CLOSE — {ev.get('symbol')} ({side_disp})")
+        if interval or dur_text:
+            tf_line = []
+            if interval:
+                tf_line.append(f"TF: {interval}")
+            if dur_text:
+                tf_line.append(f"Duración: {dur_text}")
+            lines.append("⏱ " + " · ".join(tf_line))
+        if reason_h:
+            lines.append(f"🔖 Motivo: {reason_h}")
+
+        lines.append("\n⸻\n")
+
+        # Bloque principal (entradas/salidas/pnl)
+        lines.append(f"💰 Entrada: {entry_v}")
+        lines.append(f"🔻 Salida: {exit_v}")
+        lines.append(f"📊 PnL bruto: {pnl_disp} USDT")
+        # Tarifas (una sola línea si hay total)
+        is_offline = bool(ev.get('offline') or (isinstance(meta, dict) and meta.get('offline')))
+        if not is_offline and (fees_total is not None):
+            lines.append(f"💸 Tarifas: {fees_total:.6f} USDT")
+        # Funding (si > 0)
+        try:
+            fv = ev.get('funding')
+            if fv is None and isinstance(meta, dict):
+                fv = meta.get('funding_usdt')
+            if fv is not None and float(fv) > 0:
+                lines.append(f"🏦 Funding: +{float(fv):.6f} USDT (pagado)")
+        except Exception:
+            pass
+        if pnl_net is not None:
+            lines.append(f"📈 PnL neto: {pnl_net:.6f} USDT")
+
+        lines.append("\n⸻\n")
+
+        # Resultado
+        try:
+            out_up = str(outcome).upper()
+            human_out = {'POS': 'Positivo', 'NEG': 'Negativo', 'EVEN': 'Neutro'}.get(out_up, str(outcome))
+            out_icon = '🟢' if out_up == 'POS' else ('🔴' if out_up == 'NEG' else '⚪️')
+            lines.append(f"{out_icon} Resultado: {human_out}")
+        except Exception:
+            pass
+        if pd_line:
+            lines.append(pd_line)
+        if pb_line:
+            lines.append(pb_line)
+        if roe_line:
+            lines.append(roe_line)
+
+        lines.append("\n⸻\n")
+
+        # Ejecución
         lines.extend(exec_lines)
+
+        lines.append("\n⸻\n")
+
+        # Auditoría
+        lines.extend(audit_lines)
+
         return "\n".join(lines)
