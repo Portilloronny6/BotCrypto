@@ -6959,6 +6959,18 @@ class TelegramNotifier:
                     pb_line = f"• Capital: {pb} USDT"
         except Exception:
             pass
+        # Fallback visual: si no hay paper_delta pero sí hay PnL neto, mostrar Δ derivado
+        if pd_line is None:
+            try:
+                dv = pnl_net
+                if dv is None:
+                    _, dv = self._compute_accumulated_pnl(ev)
+                if dv is not None:
+                    dvf = float(dv)
+                    sign = '+' if dvf >= 0 else ''
+                    pd_line = f"• Δ: {sign}{_fmt_num(dvf)} USDT"
+            except Exception:
+                pass
 
         # % ponderado / ROE
         gross_pct, net_pct = self._compute_realized_return_pct(ev)

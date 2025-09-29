@@ -789,7 +789,8 @@ class App:
         """Aplica el impacto del evento sobre el capital ficticio (si está activo).
 
         - TP_PARTIAL: usa pnl_part_bruto y fees_part_total si existen.
-        - CLOSE: usa pnl_net si está, o bien pnl - fees + funding.
+        - CLOSE: usa pnl_net si está, o bien pnl - fees + funding. Si no hay datos,
+          intenta reconstruir PnL neto desde entry/exit/qty/side como fallback.
         Anota en meta: paper_delta y paper_balance.
         """
         try:
@@ -819,6 +820,35 @@ class App:
                         pnl_net_all = float(pnl - fees + funding)
                 except Exception:
                     pnl_net_all = None
+
+                # Fallback extra para backtesting: reconstruir desde entry/exit/qty/side
+                if pnl_net_all is None:
+                    try:
+                        entry = float(ev.get('entry'))
+                        exit_ = float(ev.get('exit'))
+                        # elegir cantidad a cerrar
+                        qty_val = None
+                        for qc in [
+                            ev.get('qty'),
+                            ev.get('qty_closed'),
+                            (meta or {}).get('qty_closed'),
+                            (meta or {}).get('qty'),
+                        ]:
+                            try:
+                                if qc is not None:
+                                    qty_val = float(qc)
+                                    break
+                            except Exception:
+                                continue
+                        if qty_val is None:
+                            qty_val = 0.0
+                        side = str(ev.get('side') or 'long').lower()
+                        gross = (exit_ - entry) * qty_val if side == 'long' else (entry - exit_) * qty_val
+                        fees = float(ev.get('fees') or 0.0)
+                        funding = float(ev.get('funding') or 0.0)
+                        pnl_net_all = float(gross - fees + funding)
+                    except Exception:
+                        pnl_net_all = None
 
                 if pnl_net_all is None:
                     delta = None
