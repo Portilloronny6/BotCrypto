@@ -7125,7 +7125,7 @@ class TelegramNotifier:
         if reason_h:
             lines.append(f"🔖 Motivo: {reason_h}")
 
-        lines.append("\n⸻\n")
+        lines.append("⸻\n")
 
         # Bloque principal (entradas/salidas/pnl)
         lines.append(f"💰 Entrada: {entry_v}")
@@ -7147,7 +7147,7 @@ class TelegramNotifier:
         if pnl_net is not None:
             lines.append(f"📈 PnL neto: {pnl_net:.6f} USDT")
 
-        lines.append("\n⸻\n")
+        lines.append("⸻\n")
 
         # Resultado
         try:
@@ -7164,12 +7164,12 @@ class TelegramNotifier:
         if roe_line:
             lines.append(roe_line)
 
-        lines.append("\n⸻\n")
+        lines.append("⸻\n")
 
         # Ejecución
         lines.extend(exec_lines)
 
-        lines.append("\n⸻\n")
+        lines.append("⸻\n")
 
         # Auditoría
         lines.extend(audit_lines)

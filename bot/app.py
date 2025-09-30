@@ -3292,6 +3292,10 @@ class App:
                         except Exception:
                             pass
 
+                        # Aplicar capital ficticio si procede
+                        with contextlib.suppress(Exception):
+                            self._paper_apply_for_event(close_ev)
+
                         msg_close = self.notifier.fmt_close(close_ev) if hasattr(self.notifier, 'fmt_close') else str(
                             close_ev)
                         # Thread por operación (usar entry_at si está disponible)

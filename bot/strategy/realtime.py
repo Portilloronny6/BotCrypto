@@ -57,6 +57,10 @@ class StrategyRT:
         # Estado
         self.prev_close: Optional[float] = None
         self._lb_prev: Optional[float] = None  # para colores lazybear
+        self._lb_greens_since_flip: int = 0
+        self._lb_armed_by_darkred: bool = False
+        self._lb_reds_since_flip: int = 0
+        self._lb_armed_by_darkgreen: bool = False
         self.refractory_seconds = refractory_seconds
         # Exponer condiciones de cierre por vela (para BUY/SELL)
         self.close_long: bool = False
@@ -347,26 +351,39 @@ class StrategyRT:
         adx_ok = (adx_value is not None) and (adx_value > 23)
 
         if self.strict_entry_lb:
-            # Modo ESTRICTO solo para el TF de ENTRADA (más pequeño):
-            # Long: solo darkred + pendiente ADX negativa.
-            # Short: solo darkgreen + pendiente ADX negativa.
-            cond_long = (
-                    price_above
-                    and (ema_fast > ema_slow)
-                    and adx_ok
-                    and (
-                            (lb_flags.get("darkred") and adx_neg_slope)
-                            or (lb_flags.get("green") and adx_pos_slope)
-                    )
+            # Modo ESTRICTO para el TF de ENTRADA:
+            # Long: darkred + pendiente ADX negativa, o green + pendiente ADX positiva,
+            #       pero si es green, solo si van <= 6 greens desde la última darkred.
+            # Short: darkgreen + pendiente ADX negativa, o red + pendiente ADX positiva,
+            #       pero si es red, solo si van <= 6 reds desde la última darkgreen.
+
+            green_branch = (
+                lb_flags.get("green")
+                and (self._lb_greens_since_flip <= 6)
             )
+            red_branch = (
+                lb_flags.get("red")
+                and (self._lb_reds_since_flip <= 6)
+            )
+
+            cond_long = (
+                price_above
+                and (ema_fast > ema_slow)
+                and adx_ok
+                and (
+                    (lb_flags.get("darkred") and adx_neg_slope)
+                    or green_branch
+                )
+            )
+
             cond_short = (
-                    price_below
-                    and (ema_fast < ema_slow)
-                    and adx_ok
-                    and (
-                            (lb_flags.get("darkgreen") and adx_neg_slope)
-                            or (lb_flags.get("red") and adx_pos_slope)
-                    )
+                price_below
+                and (ema_fast < ema_slow)
+                and adx_ok
+                and (
+                    (lb_flags.get("darkgreen") and adx_neg_slope)
+                    or red_branch
+                )
             )
         else:
             # Lógica estándar para TFs que solo VALIDAN (dependencias superiores)
@@ -446,10 +463,46 @@ class StrategyRT:
         if not self._has_valid_signal_inputs(snapshot):
             self._lb_prev = snapshot.lazybear
             self._reset_signal_flags()
+            # Resetear contadores LazyBear cuando aún no hay inputs válidos
+            self._lb_armed_by_darkred = False
+            self._lb_greens_since_flip = 0
+            self._lb_armed_by_darkgreen = False
+            self._lb_reds_since_flip = 0
             return None
 
         adx_pos_slope, adx_neg_slope = self._compute_adx_slopes()
         lb_flags = self._lazybear_flags(snapshot.lazybear)
+        # === NUEVO: mantener conteo de greens desde darkred y reds desde darkgreen ===
+        if lb_flags.get("darkred"):
+            # Arma ventana para tramo de greens
+            self._lb_armed_by_darkred = True
+            self._lb_greens_since_flip = 0
+        elif lb_flags.get("green"):
+            if self._lb_armed_by_darkred:
+                self._lb_greens_since_flip += 1
+            else:
+                self._lb_greens_since_flip = 0
+        else:
+            # Cualquier color diferente de green rompe el tramo de greens
+            if not lb_flags.get("darkred"):
+                self._lb_armed_by_darkred = False
+            self._lb_greens_since_flip = 0
+
+        if lb_flags.get("darkgreen"):
+            # Arma ventana para tramo de reds
+            self._lb_armed_by_darkgreen = True
+            self._lb_reds_since_flip = 0
+        elif lb_flags.get("red"):
+            if self._lb_armed_by_darkgreen:
+                self._lb_reds_since_flip += 1
+            else:
+                self._lb_reds_since_flip = 0
+        else:
+            # Cualquier color diferente de red rompe el tramo de reds
+            if not lb_flags.get("darkgreen"):
+                self._lb_armed_by_darkgreen = False
+            self._lb_reds_since_flip = 0
+        # === FIN NUEVO ===
         self.last_condition = self._build_market_condition(
             price=c,
             ema_10=snapshot.ema_fast,
