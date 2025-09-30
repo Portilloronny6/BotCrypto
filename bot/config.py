@@ -143,7 +143,7 @@ class Config:
 
     # Capital ficticio para modo dry-run (backtesting en tiempo real)
     # Se usa SOLO cuando execute_orders=False y use_fake_capital_when_dry=True
-    fake_capital_usdt: float = float(os.getenv("FAKE_CAPITAL_USDT", 1006.8))
+    fake_capital_usdt: float = float(os.getenv("FAKE_CAPITAL_USDT", 1008.95))
     use_fake_capital_when_dry: bool = os.getenv("USE_FAKE_CAPITAL_WHEN_DRY", "1") == "1"
 
     # Futuros lineales

@@ -359,11 +359,11 @@ class StrategyRT:
 
             green_branch = (
                 lb_flags.get("green")
-                and (self._lb_greens_since_flip <= 4)
+                and (self._lb_greens_since_flip <= 6)
             )
             red_branch = (
                 lb_flags.get("red")
-                and (self._lb_reds_since_flip <= 4)
+                and (self._lb_reds_since_flip <= 6)
             )
 
             cond_long = (
@@ -486,7 +486,7 @@ class StrategyRT:
             # Cualquier color diferente de green rompe el tramo de greens
             if not lb_flags.get("darkred"):
                 self._lb_armed_by_darkred = False
-            self._lb_greens_since_flip = 0
+                self._lb_greens_since_flip = 0
 
         if lb_flags.get("darkgreen"):
             # Arma ventana para tramo de reds
@@ -501,7 +501,7 @@ class StrategyRT:
             # Cualquier color diferente de red rompe el tramo de reds
             if not lb_flags.get("darkgreen"):
                 self._lb_armed_by_darkgreen = False
-            self._lb_reds_since_flip = 0
+                self._lb_reds_since_flip = 0
         # === FIN NUEVO ===
         self.last_condition = self._build_market_condition(
             price=c,
