@@ -358,32 +358,32 @@ class StrategyRT:
             #       pero si es red, solo si van <= 6 reds desde la última darkgreen.
 
             green_branch = (
-                lb_flags.get("green")
-                and (self._lb_greens_since_flip <= 4)
+                    lb_flags.get("green")
+                    and (self._lb_greens_since_flip <= 3)
             )
             red_branch = (
-                lb_flags.get("red")
-                and (self._lb_reds_since_flip <= 4)
+                    lb_flags.get("red")
+                    and (self._lb_reds_since_flip <= 3)
             )
 
             cond_long = (
-                price_above
-                and (ema_fast > ema_slow)
-                and adx_ok
-                and (
-                    (lb_flags.get("darkred") and adx_neg_slope)
-                    or green_branch
-                )
+                    price_above
+                    and (ema_fast > ema_slow)
+                    and adx_ok
+                    and (
+                            (lb_flags.get("darkred") and adx_neg_slope)
+                            or green_branch
+                    )
             )
 
             cond_short = (
-                price_below
-                and (ema_fast < ema_slow)
-                and adx_ok
-                and (
-                    (lb_flags.get("darkgreen") and adx_neg_slope)
-                    or red_branch
-                )
+                    price_below
+                    and (ema_fast < ema_slow)
+                    and adx_ok
+                    and (
+                            (lb_flags.get("darkgreen") and adx_neg_slope)
+                            or red_branch
+                    )
             )
         else:
             # Lógica estándar para TFs que solo VALIDAN (dependencias superiores)
