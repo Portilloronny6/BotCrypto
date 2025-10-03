@@ -372,19 +372,16 @@ class StrategyRT:
                     and adx_ok
                     and (
                             (lb_flags.get("darkred") and adx_neg_slope)
-                            or (lb_flags.get("green") and adx_pos_slope)
-                            or green_branch
+                            or (lb_flags.get("green") and adx_pos_slope and green_branch)
                     )
             )
-
             cond_short = (
                     price_below
                     and (ema_fast < ema_slow)
                     and adx_ok
                     and (
                             (lb_flags.get("darkgreen") and adx_neg_slope)
-                            or (lb_flags.get("red") and adx_pos_slope)
-                            or red_branch
+                            or (lb_flags.get("red") and adx_pos_slope and red_branch)
                     )
             )
         else:
