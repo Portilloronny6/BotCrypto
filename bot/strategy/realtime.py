@@ -348,7 +348,7 @@ class StrategyRT:
         """
         # Umbral mínimo de fuerza de tendencia para habilitar entradas
         adx_value = self.adx_hist[-1] if len(self.adx_hist) > 0 else None
-        adx_ok = (adx_value is not None) and (23 < adx_value <= 30)
+        adx_ok = (adx_value is not None) and (23 < adx_value <= 34)
 
         if self.strict_entry_lb:
             # Modo ESTRICTO para el TF de ENTRADA:
@@ -359,11 +359,11 @@ class StrategyRT:
 
             green_branch = (
                     lb_flags.get("green")
-                    and (self._lb_greens_since_flip <= 6)
+                    and (self._lb_greens_since_flip <= 5)
             )
             red_branch = (
                     lb_flags.get("red")
-                    and (self._lb_reds_since_flip <= 6)
+                    and (self._lb_reds_since_flip <= 5)
             )
 
             cond_long = (
