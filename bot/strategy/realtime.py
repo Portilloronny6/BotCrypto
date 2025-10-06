@@ -359,11 +359,11 @@ class StrategyRT:
 
             green_branch = (
                     lb_flags.get("green")
-                    and (self._lb_greens_since_flip <= 4)
+                    and (self._lb_greens_since_flip <= 6)
             )
             red_branch = (
                     lb_flags.get("red")
-                    and (self._lb_reds_since_flip <= 4)
+                    and (self._lb_reds_since_flip <= 6)
             )
 
             cond_long = (
