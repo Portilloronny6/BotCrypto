@@ -198,6 +198,7 @@ class PositionManager:
                 except Exception:
                     clamp_pre = 0.0005
                 trail_stop = None
+                reached_tp1 = bool(tp1_done or had_tp1)
                 # Pre-TP1: TSL fijo desde EMA55 - ema_pre
                 if (not had_tp1) and (not tp1_done) and (ema55_entry is not None):
                     trail_stop = float(ema55_entry) * (1.0 - float(ema_pre))
@@ -224,8 +225,9 @@ class PositionManager:
                 if trail_stop is not None:
                     # Usar BID para evaluar stop en LONG cuando esté disponible (evita prints del last)
                     cmp_price = float(bid) if (bid is not None) else float(last)
+                    spot_pre_tp1 = (market != 'linear') and (not reached_tp1)
                     # STOP
-                    if cmp_price <= trail_stop:
+                    if (not spot_pre_tp1) and cmp_price <= trail_stop:
                         ev = {
                             "symbol": p.symbol,
                             "type": "TRAIL_STOP",
@@ -287,6 +289,7 @@ class PositionManager:
                 except Exception:
                     clamp_pre = 0.0005
                 trail_stop = None
+                reached_tp1 = bool(tp1_done or had_tp1)
                 if (not had_tp1) and (not tp1_done) and (ema55_entry is not None):
                     # Pre-TP1: TSL fijo desde EMA55 + ema_pre
                     trail_stop = float(ema55_entry) * (1.0 + float(ema_pre))
@@ -312,7 +315,8 @@ class PositionManager:
                 if trail_stop is not None:
                     # Usar ASK para evaluar stop en SHORT cuando esté disponible
                     cmp_price = float(ask) if (ask is not None) else float(last)
-                    if cmp_price >= trail_stop:
+                    spot_pre_tp1 = (market != 'linear') and (not reached_tp1)
+                    if (not spot_pre_tp1) and cmp_price >= trail_stop:
                         ev = {
                             "symbol": p.symbol,
                             "type": "TRAIL_STOP",

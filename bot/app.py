@@ -3246,6 +3246,15 @@ class App:
                 should_close = (p.side == 'long' and getattr(strat, 'close_long', False)) or \
                                (p.side == 'short' and getattr(strat, 'close_short', False))
                 if should_close:
+                    meta_pos = p.meta or {}
+                    try:
+                        market = str((meta_pos or {}).get('category') or 'spot').lower()
+                    except Exception:
+                        market = 'spot'
+                    tp1_reached = bool((meta_pos or {}).get('tp1_done'))
+                    if market != 'linear' and not tp1_reached:
+                        # En SPOT, no cerrar antes de que se ejecute al menos el TP1.
+                        continue
                     close_ev = pmu.close(sym, tf, exit_price=float(c), closed_at=int(t))
                     if close_ev:
                         try:

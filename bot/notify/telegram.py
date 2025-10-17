@@ -408,14 +408,19 @@ class TelegramNotifier:
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=btn_rows)
 
     @staticmethod
-    def _safe_float(value: Any) -> Optional[float]:
-        """Convierte a float best-effort, devolviendo None si no es posible."""
+    def _safe_float(value: Any, default: Optional[float] = None) -> Optional[float]:
+        """Convierte a float manejando strings vacíos y devolviendo un valor por defecto."""
         if value is None:
-            return None
+            return default
         try:
+            if isinstance(value, str):
+                val = value.strip()
+                if not val:
+                    return default
+                value = val
             return float(value)
         except (TypeError, ValueError):
-            return None
+            return default
 
     def _compute_accumulated_pnl(self, ev: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
         """Obtiene el PnL acumulado (bruto y neto) considerando parciales."""
@@ -4560,15 +4565,10 @@ class TelegramNotifier:
             side_disp = 'Long' if side_raw == 'long' else (
                 'Short' if side_raw == 'short' else str(ev.get('side') or ''))
             meta = ev.get('meta') or {}
-            entry = float(ev.get('entry')) if ev.get('entry') is not None else None
+            entry = self._safe_float(ev.get('entry'))
             _exit_or_price = ev.get('exit') if ev.get('exit') is not None else ev.get('price')
-            exitp = float(_exit_or_price) if _exit_or_price is not None else None
-            lev = None
-            try:
-                lv = (meta or {}).get('leverage')
-                lev = float(lv) if lv is not None else None
-            except Exception:
-                lev = None
+            exitp = self._safe_float(_exit_or_price)
+            lev = self._safe_float((meta or {}).get('leverage'))
             # detectar categoría del mercado (linear=futuros, spot otherwise)
             cat = None
             try:
@@ -4592,7 +4592,7 @@ class TelegramNotifier:
             # Ajustar ROI por leverage si es futuros (linear)
             try:
                 if cat == 'linear':
-                    l = float(lev) if lev is not None else 1.0
+                    l = lev if lev is not None else 1.0
                     if l < 1:
                         l = 1.0
                     roi = roi * l
@@ -4658,10 +4658,10 @@ class TelegramNotifier:
             path = generate_trade_card_with_icons(
                 symbol=str(sym),
                 side=side_disp or "",
-                leverage=float(lev) if lev is not None else 1.0,
+                leverage=lev if lev is not None and lev > 0 else 1.0,
                 roi_pct=float(roi),
-                entry_price=float(entry) if entry is not None else 0.0,
-                current_price=float(exitp) if exitp is not None else 0.0,
+                entry_price=entry if entry is not None else 0.0,
+                current_price=exitp if exitp is not None else 0.0,
                 timeframe=str(tf),
                 bot_msg=card_msg,
                 outfile=outfile,
@@ -4904,11 +4904,8 @@ class TelegramNotifier:
                     et = None
             else:
                 et = None
-            entry_price = ev.get('entry') if ev.get('entry') is not None else (meta or {}).get('entry')
-            try:
-                entry_price = float(entry_price) if entry_price is not None else None
-            except Exception:
-                entry_price = None
+            entry_price_raw = ev.get('entry') if ev.get('entry') is not None else (meta or {}).get('entry')
+            entry_price = self._safe_float(entry_price_raw)
             exit_ts = (meta or {}).get('exit_at') or ev.get('closed_at')
             if exit_ts is not None:
                 try:
@@ -4919,13 +4916,14 @@ class TelegramNotifier:
                     xt = None
             else:
                 xt = None
-            exit_price = ev.get('exit') or ev.get('price')
+            exit_price_raw = ev.get('exit') if ev.get('exit') is not None else ev.get('price')
+            exit_price = self._safe_float(exit_price_raw)
             side_raw = str(ev.get('side') or '').lower()
             if not side_raw and ev.get('type') in ('BUY', 'SELL'):
                 side_raw = 'long' if ev.get('type') == 'BUY' else 'short'
             side_for_label = 'spot' if (cat and cat != 'linear') else (side_raw or None)
-            entry_tuple = (et, float(entry_price)) if (et and entry_price) else None
-            exit_tuple = (int(xt), float(exit_price)) if (xt and exit_price) else None
+            entry_tuple = (et, entry_price) if (et and entry_price is not None) else None
+            exit_tuple = (int(xt), exit_price) if (xt and exit_price is not None) else None
             # Traer velas
             candles = None
             try:
@@ -4940,7 +4938,7 @@ class TelegramNotifier:
                 # Calcular niveles TP/Trailing si aplica
                 tp1_price = tp2_price = trail_price = None
                 try:
-                    ent = float(entry_price) if entry_price is not None else None
+                    ent = entry_price if entry_price is not None else None
                     if ent is not None and ent > 0:
                         side_l_s = str(side_raw or '').lower()
                         m = meta or {}
@@ -5029,12 +5027,7 @@ class TelegramNotifier:
                 side_raw2 = side_raw
                 side_disp = 'Long' if side_raw2 == 'long' else (
                     'Short' if side_raw2 == 'short' else str(ev.get('side') or ''))
-                lev = None
-                try:
-                    lv = (meta or {}).get('leverage')
-                    lev = float(lv) if lv is not None else None
-                except Exception:
-                    lev = None
+                lev = self._safe_float((meta or {}).get('leverage'))
                 cat2 = str(cat)
                 if cat2 and cat2 != 'linear':
                     side_disp = 'SPOT'
@@ -5042,10 +5035,8 @@ class TelegramNotifier:
                 # ROI
                 roi = 0.0
                 try:
-                    entp = float(entry_price) if entry_price is not None else None
-                    # Usar exit si existe; si no, usar price (TP parcial/updates)
-                    _exit_or_price = ev.get('exit') if ev.get('exit') is not None else ev.get('price')
-                    extp = float(_exit_or_price) if _exit_or_price is not None else None
+                    entp = entry_price if entry_price is not None else None
+                    extp = exit_price if exit_price is not None else None
                     if entp and extp and entp > 0 and extp > 0:
                         if side_raw2 == 'short':
                             roi = (entp - extp) / entp * 100.0
@@ -5055,7 +5046,7 @@ class TelegramNotifier:
                     roi = 0.0
                 try:
                     if cat2 == 'linear':
-                        l = float(lev) if lev is not None else 1.0
+                        l = lev if lev is not None else 1.0
                         if l < 1:
                             l = 1.0
                         roi = roi * l
@@ -5118,11 +5109,10 @@ class TelegramNotifier:
                 card_path = generate_trade_card_with_icons(
                     symbol=str(sym2),
                     side=side_disp or "",
-                    leverage=float(lev) if lev is not None else 1.0,
+                    leverage=lev if lev is not None and lev > 0 else 1.0,
                     roi_pct=float(roi),
-                    entry_price=float(entry_price) if entry_price is not None else 0.0,
-                    current_price=float((ev.get('exit') if ev.get('exit') is not None else (
-                        ev.get('price') if ev.get('price') is not None else 0.0))),
+                    entry_price=entry_price if entry_price is not None else 0.0,
+                    current_price=exit_price if exit_price is not None else 0.0,
                     timeframe=str(tf2),
                     bot_msg=card_msg,
                     outfile=card_path,
