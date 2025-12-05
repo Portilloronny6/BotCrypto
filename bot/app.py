@@ -2406,9 +2406,37 @@ class App:
             if stype == "CLOSE":
                 return await self._place_bybit_order(sym, "CLOSE", 0.0, price)
 
-            # Si hay lock y no es CLOSE: ignorar sin tocar Bybit
+            # Si hay lock y no es CLOSE: intentar limpiarlo si ya no hay posición, sino bloquear
             if self._x_lock.get(sym_u):
-                return {"executed": False, "reason": "locked_wait_close", "symbol": sym_u}
+                released = False
+                try:
+                    # Lock stale: si no hay posición real, eliminarlo
+                    if str(self.cfg.market).lower() == "linear" and getattr(self, 'trader', None):
+                        pos_now = await asyncio.to_thread(self.trader.get_position, sym)
+                        items = (pos_now or {}).get('result', {}).get('list') or (pos_now or {}).get('list') or []
+                        has_pos = False
+                        for it in items:
+                            try:
+                                sz = float(it.get('size') or it.get('positionQty') or it.get('qty') or 0.0)
+                            except Exception:
+                                sz = 0.0
+                            if sz and sz > 0:
+                                has_pos = True
+                                break
+                        if not has_pos:
+                            self._x_lock.pop(sym_u, None)
+                            released = True
+                except Exception:
+                    pass
+                # Fallback: limpiar locks demasiado antiguos (p.ej. spot o errores)
+                try:
+                    if (not released) and (time.time() - float(self._x_lock.get(sym_u, {}).get("since") or 0)) > 15:
+                        self._x_lock.pop(sym_u, None)
+                        released = True
+                except Exception:
+                    pass
+                if self._x_lock.get(sym_u):
+                    return {"executed": False, "reason": "locked_wait_close", "symbol": sym_u}
 
             # Calcular qty y validar mínimos solo si no hay lock
             qty = self._compute_order_qty(sym, price_hint=price)
@@ -2900,12 +2928,18 @@ class App:
 
         # Otros mercados o misma dirección
         order_details = await self._validate_and_place(sym, sig)
-        if isinstance(order_details, dict) and order_details.get("reason") != "locked_wait_close":
-            sig["order"] = await self._build_order_msg_with_wait(order_details)
-        # Set lock after successful open to prevent re-entries from other TFs
+        exec_on = bool(getattr(self.cfg, 'execute_orders', False))
+        if isinstance(order_details, dict):
+            if order_details.get("reason") != "locked_wait_close":
+                sig["order"] = await self._build_order_msg_with_wait(order_details)
+            else:
+                sig["order"] = self._build_order_msg(order_details)
+        # Set lock solo si la apertura fue efectiva (o en modo paper)
         try:
             if stype in ('BUY', 'SELL'):
-                self._set_symbol_entry_lock(sym, stype)
+                should_lock = (not exec_on) or (isinstance(order_details, dict) and bool(order_details.get("executed")))
+                if should_lock:
+                    self._set_symbol_entry_lock(sym, stype)
         except Exception:
             pass
         return sig
@@ -3005,8 +3039,10 @@ class App:
                 op_id = int(time.time())
                 # Enviar usando hilo por operación (SYM+TF+op_id) si está disponible
                 thread_key = f"TRADE:{sym}:{tf}:{op_id}"
-                # Auto-apertura de posición si está habilitado
                 sig_for_msg = dict(sig)
+                od = sig.get("order") if isinstance(sig, dict) else None
+                exec_enabled = bool(getattr(self.cfg, 'execute_orders', False))
+                # Auto-apertura de posición si está habilitado
                 meta_open = None
                 if self.cfg.auto_open_positions:
                     price = float(sig.get('price'))
@@ -3099,7 +3135,6 @@ class App:
                             meta_open["fee_rate"] = float(getattr(self.cfg, "fee_rate_spot", 0.0) or 0.0)
                     except Exception:
                         meta_open["fee_rate"] = 0.0
-                    od = sig.get("order") if isinstance(sig, dict) else None
                     # Si hay detalles de orden, sincronizar con meta
                     if isinstance(od, dict):
                         if od.get("qty") is not None:
@@ -3155,9 +3190,11 @@ class App:
                             except Exception:
                                 pass
                     # Añadir a PM solo si la orden fue ejecutada (evitar listar trades fallidos)
-                    can_add_pm = True
+                    can_add_pm = not exec_enabled
                     if isinstance(od, dict):
                         can_add_pm = bool(od.get("executed")) and float(od.get("qty") or 0.0) > 0
+                    elif exec_enabled:
+                        can_add_pm = False
                     if can_add_pm:
                         with contextlib.suppress(Exception):
                             self.pm_by_user[cid].add(symbol=sym, side=side, tp=None, sl=None, meta=meta_open)
@@ -3168,20 +3205,23 @@ class App:
                             'price': price,
                             'meta': meta_open,
                         }
-                # Validar si debemos notificar apertura: solo si la orden de OPEN fue realmente ejecutada
+                # Validar si debemos notificar apertura: si la ejecución real está activa, exigir éxito
                 send_open_msg = True
                 fail_reason = None
-                if isinstance(od, dict):
+                if exec_enabled:
                     try:
-                        act = str(od.get("action") or "").upper()
-                        if act == "OPEN" and not bool(od.get("executed")):
+                        act = str((od or {}).get("action") or "OPEN").upper()
+                        if (not isinstance(od, dict)) or (act == "OPEN" and not bool(od.get("executed"))):
                             send_open_msg = False
                             try:
-                                details_list = od.get('details')
+                                details_list = od.get('details') if isinstance(od, dict) else None
                             except Exception:
                                 details_list = None
-                            fail_reason = od.get('reason') or (
-                                "; ".join(details_list) if details_list else None) or "no ejecutada"
+                            if isinstance(od, dict):
+                                fail_reason = od.get('reason') or (
+                                    "; ".join(details_list) if details_list else None)
+                            if not fail_reason:
+                                fail_reason = "orden no ejecutada (lock pendiente o error)"
                     except Exception:
                         pass
                 if not send_open_msg:
