@@ -1,107 +1,159 @@
-# Bot Criptomonedas
+# BotCrypto
 
-Bot de trading con streaming en tiempo real para Bybit (spot y futuros), notificaciones por Telegram y visualización de
-señales/condiciones de mercado.
+Bot en Python para seguir mercados de Bybit V5, evaluar señales al cierre de cada vela y llevar posiciones simuladas. Funciona en consola o con un bot de Telegram. La ejecución de órdenes es opcional.
 
-Este commit realiza una pasada de documentación y pequeñas mejoras internas de estructura SIN cambiar el comportamiento
-actual. Se agregaron docstrings, comentarios y este README para facilitar el mantenimiento.
+## Volver a arrancar
 
-## Características
+Usa Python 3.12 a 3.15. El proyecto incluye `uv.lock` y una exportación para pip. Ejecuta los comandos desde la carpeta que contiene este archivo.
 
-- Estrategia en tiempo real basada en EMA(10/55) + ADX(14) + LazyBear.
-- Conexiones WebSocket para velas (kline), ticker y trades.
-- Notificador por Telegram (aiogram) con menú interactivo y publicación de señales.
-- Gráficos: tarjetas de trades e imágenes de velas con indicadores.
-- Integración REST para traer velas e información de instrumentos (Bybit v5 API pública).
+Si ya tienes un `.env`, **consérvalo**. Revisa especialmente `EXECUTE_ORDERS`, `BYBIT_TESTNET`, `AUTO_OPEN_POSITIONS`, `TG_ADMIN_CHAT_ID` y las credenciales antes del arranque normal. Para empezar con un archivo nuevo puedes usar `cp -n .env.example .env` en macOS o Linux.
 
-## Requisitos
+### Con uv
 
-- Python 3.10 o superior.
-- Dependencias listadas en `requirements.txt`.
+Instala [uv](https://docs.astral.sh/uv/getting-started/installation/) si aún no lo tienes.
 
-Instalación de dependencias:
-
+```bash
+uv sync --locked --python 3.14
+uv run --locked python -m bot --check
+uv run --locked python -m bot --paper
 ```
-pip install -r requirements.txt
+
+En PyCharm selecciona el intérprete `.venv/bin/python` o `.venv\Scripts\python.exe` en Windows. Configura la ejecución por **nombre de módulo** con `bot`, el directorio raíz del proyecto y el parámetro `--paper`.
+
+### Con pip
+
+```bash
+python3.14 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip check
+python -m bot --check
+python -m bot --paper
 ```
+
+En PowerShell puedes crear el entorno con `py -3.14 -m venv .venv` y activarlo con `.venv\Scripts\Activate.ps1`.
+
+### Qué hace cada arranque
+
+| Comando | Comportamiento |
+| --- | --- |
+| `python -m bot --check` | Valida configuración y versiones, y procesa 200 velas sintéticas. No abre conexiones ni comprueba si las claves son válidas. |
+| `python -m bot --paper` | Usa datos públicos. Fuerza consola, deshabilita órdenes, claves privadas y Telegram para ese proceso. Respeta la red indicada por `BYBIT_TESTNET`. |
+| `python -m bot` | Utiliza la configuración completa. Con token inicia Telegram bajo demanda. Sin token sigue los símbolos configurados en consola. Puede enviar órdenes si las habilitaste. |
+
+Los puntos de entrada anteriores `python -m bot.main` y `python -m bot.app` conservan las mismas opciones. Usa `Ctrl+C` para detener el proceso. Las variables del proceso tienen prioridad sobre el archivo `.env` de la raíz.
+
+Para observar un cierre rápido en testnet y también cargar los intervalos del perfil Light, usa este ejemplo en macOS o Linux.
+
+```bash
+BYBIT_TESTNET=1 BOT_ENV=dev MARKET=spot SYMBOLS=BTCUSDT TIMEFRAMES=1m,15m,1h \
+  DEPENDENCY_PROFILE=Light AUTO_OPEN_POSITIONS=1 uv run --locked python -m bot --paper
+```
+
+Verás mensajes de carga del histórico y precios. Los mensajes `[MARKET]` aparecen al cierre de una vela. Una entrada depende de las condiciones de la estrategia y puede tardar. El intervalo de 1 minuto de este ejemplo sirve para comprobar la recepción de datos.
 
 ## Configuración
 
-La configuración principal vive en `bot/config.py` y variables de entorno `.env`.
+Consulta [el ejemplo de entorno](.env.example) y [la configuración](bot/config.py). El ejemplo usa dos símbolos, testnet y ejecución desactivada. Sin archivo de configuración, la aplicación utiliza datos públicos de la red principal y mantiene las órdenes apagadas.
 
-Variables típicas:
+| Variable | Uso |
+| --- | --- |
+| `MARKET` | `spot`, `linear` o `inverse`. En inversos solo se reciben datos y se simulan señales. Usa símbolos como `BTCUSD` para inversos. |
+| `SYMBOLS`, `TIMEFRAMES` | Listas separadas por comas. Distingue `1m` de `1M`. En consola determinan las suscripciones iniciales. |
+| `BYBIT_TESTNET` | `1` selecciona testnet para REST y WebSocket. `0` selecciona la red principal. Es independiente del permiso de operar. |
+| `WARMUP_ENABLED`, `WARMUP_LIMIT` | Carga de velas cerradas y recuperación de huecos por REST. El límite admite de 1 a 1000. El ejemplo usa 200. |
+| `TRADE_DIRECTION` | `BUY`, `SELL` o `BOTH`. Las entradas automáticas en spot requieren `BUY`. |
+| `AUTO_OPEN_POSITIONS` | Registra las posiciones en el gestor local para parciales y seguimiento. El permiso de enviar órdenes lo controla `EXECUTE_ORDERS`. |
+| `USE_TRADES_FOR_TPSL` | Con `1` evalúa también precios de operaciones individuales, además del ticker. |
+| `USE_FAKE_CAPITAL_WHEN_DRY`, `FAKE_CAPITAL_USDT` | Activa el saldo ficticio y define su valor inicial. Los resultados de la simulación se guardan en memoria. |
+| `ORDER_QTY`, `ORDER_USD`, `ORDER_PCT` | El primer valor positivo en ese orden define la cantidad base, el importe fijo o la fracción del capital. `0.01` equivale al 1 %. En lineales solo el cálculo porcentual se multiplica por `FUTURES_LEVERAGE`. |
+| `FUTURES_LEVERAGE`, `FUTURES_MARGIN_MODE` | Preferencias para futuros. El apalancamiento admite enteros de 1 a 125 y el margen acepta `isolated` o `cross`. El arranque no modifica esos valores en Bybit. |
+| `TP1_PCT`, `TP2_PCT` | Distancias al precio de entrada como fracciones. `0.003` equivale al 0,3 %. |
+| `TP1_FRAC`, `TP2_FRAC` | Fracciones de la cantidad inicial. Su suma no debe superar 1. |
+| `TRAILING_TYPE`, `TRAIL_PCT`, `CHAND_K`, `CHAND_PERIOD` | Seguimiento porcentual o con `chandelier` basado en el ATR de entrada. El período predeterminado es 14. Los cambios se aplican a posiciones nuevas. En spot la estrategia espera a TP1 antes de activar la salida por seguimiento. |
+| `FEE_RATE_SPOT`, `FEE_RATE_LINEAR` | Comisiones estimadas para la simulación o cuando faltan datos de la ejecución. |
 
-- `BYBIT_API_KEY` y `BYBIT_API_SECRET`: credenciales si desea ejecutar órdenes.
-- `TELEGRAM_BOT_TOKEN`: token del bot (BotFather).
-- `LOG_LEVEL`: nivel de logging (INFO, DEBUG, etc.).
+Si retomas un `.env` antiguo, `ATR_TP_MULT`, `ATR_SL_MULT` y `REFRACTORY_SECONDS` se siguen leyendo por compatibilidad. La estrategia de este proyecto ya no los usaba. El diagnóstico los identifica para que puedas revisar tus ajustes de TP, seguimiento y reentrada.
 
-Puede copiar `.env` de ejemplo y ajustarlo a sus valores locales.
+El arranque consulta el catálogo del mercado para omitir símbolos que ya no están disponibles en esa red. Si el catálogo no responde, intenta las suscripciones configuradas y registra una advertencia. La lista predeterminada ya no incluye `TONUSDT`.
 
-## Estructura principal
+El histórico se carga progresivamente. Con todos los pares puede tardar varios segundos. Si Bybit limita las consultas, el bot espacia y reintenta las lecturas públicas. Si la carga inicial falla, intenta recuperar los datos al siguiente cierre de vela antes de evaluar una entrada. Consulta los [límites de Bybit V5](https://bybit-exchange.github.io/docs/v5/rate-limit).
 
-- `bot/app.py`: Orquestador. Crea workers de WS, estrategias, maneja notificaciones y ejecución (opcional) de órdenes.
-  Expone muchos métodos auxiliares usados por Telegram.
-- `bot/strategy/realtime.py`: Implementación de la estrategia RT (EMA(10/55)+ADX+LazyBear). Mantiene estado incremental
-  y expone `on_candle_close()`.
-- `bot/strategy/base.py`: Protocolo/contrato para estrategias.
-- `bot/notify/telegram.py`: Notificador basado en aiogram con comandos, menús y render de recursos.
-- `bot/utils/`: Utilidades de gráficos y helpers.
-- `bot/rest/`: Integraciones REST con Bybit (público v5).
-- `bot/ws/`: Workers WebSocket (kline/ticker/trade y privados de fills).
-- `bot/positions/`: Gestión de posiciones, TP/SL y modelos.
-- `bot/alerts/`: Alertas por precio y liquidaciones.
+### Perfiles de entrada
 
-## Cómo ejecutar
+La estrategia calcula EMA de 10 y 55 períodos, ADX, ATR y el oscilador LazyBear. Para cada entrada se exige que sus intervalos de confirmación estén activos y respalden la misma dirección. La carga inicial y la recuperación de velas perdidas actualizan los indicadores sin reproducir órdenes antiguas.
 
-Hay dos puntos de entrada posibles según su flujo:
+| `DEPENDENCY_PROFILE` | Entrada | Confirmación |
+| --- | --- | --- |
+| `Light` | 15m | 1h |
+| `Intraday` | 15m | 1h y 4h |
+| `Intraday` | 1h | 4h y 12h |
+| `Swing` | 4h | 12h |
+| `Swing` | 1d | 1w |
+| `Pruebas (no usar)` | 1m | Ninguna. Reservado para ensayos. |
 
-1) Iniciar el orquestador (recomendado si usará Telegram y streaming):
+Con `BOT_ENV=prod` se excluyen los intervalos inferiores a una hora. En ese entorno Light queda sin entrada. Para Intraday en consola puedes configurar `TIMEFRAMES=1h,4h,12h`. El diagnóstico avisa si los intervalos iniciales no completan ningún plan del perfil.
 
+## Telegram
+
+Para probar Telegram con operaciones simuladas, configura `TELEGRAM_BOT_TOKEN`, `TG_ADMIN_CHAT_ID` y `EXECUTE_ORDERS=0`. Ejecuta `python -m bot` y escribe `/start`. Desde **Operar** elige el símbolo, el perfil y, cuando corresponda, el intervalo de entrada. Se activarán las confirmaciones necesarias.
+
+- Con un ID de administrador positivo solo se aceptan mensajes y botones de ese usuario en su chat privado. Con `0`, la simulación queda abierta a otros usuarios del bot. Los ajustes de mercado y estrategia son compartidos.
+- `/ws` y `/ws_status` muestran las conexiones. `/cond` y `/cond_all` consultan indicadores. `/get_profile BTCUSDT` y `/set_profile BTCUSDT Light` consultan o cambian el perfil.
+- `/alerts` permite crear alertas de precios y suscribirse a liquidaciones. `/alerts_list`, `/stats`, `/wallet` y `/trades` muestran los datos disponibles según el modo.
+- **Trades** permite cerrar una simulación o la posición de un plan. Cada botón está vinculado a esa posición. En futuros, los botones de cierre por símbolo en Bybit pueden afectar también a posiciones manuales.
+- **Planes** permite cancelar suscripciones. Si hay una posición real asociada, la interfaz pide confirmar su cierre a mercado. **Trades** y `/closeall` incluyen operaciones de cierre sobre la cuenta. El cierre global abarca también posiciones lineales que se hayan abierto fuera del bot.
+- En futuros, **Ajustes** distingue el apalancamiento usado para calcular la cantidad y el modo de margen consultado en Bybit. Si hay ejecución activa, elegir el apalancamiento desde **Modo** intenta aplicarlo a todos los pares configurados. El cambio de margen en cuentas unificadas afecta a toda la cuenta y pide confirmación. Consulta los [tipos de cuenta](https://bybit-exchange.github.io/docs/v5/acct-mode) y el [cambio de margen](https://bybit-exchange.github.io/docs/v5/account/set-margin-mode).
+- `/stop` cancela el seguimiento, las alertas y las liquidaciones del chat. **Las posiciones en Bybit siguen abiertas.** Al detener el proceso también cesa la gestión de parciales y stops locales.
+- Para reflejar mensajes en un canal configura `TG_CHANNEL_ID` y activa `TG_MIRROR_ENABLED=1`. Revisa quién tiene acceso al canal. El espejo está desactivado por defecto.
+
+### Sentimiento e IA opcional
+
+`/fng_now` consulta los índices de CNN y Alternative.me. El envío diario se programa a las 05:00 UTC para los chats suscritos. Si falta un proveedor, se identifica como no disponible. El análisis opcional usa ambos índices y puede generar consumo facturable en la cuenta de OpenAI.
+
+Con uv usa `uv sync --locked --extra ai` y `uv run --locked --extra ai python -m bot`. Con pip puedes instalar el cliente mediante `python -m pip install "openai>=3.76.1,<4"`. Configura `OPENAI_API_KEY` y un modelo disponible en tu cuenta mediante `OPENAI_MODEL`. Sin el extra o sin la clave se omite la interpretación de IA.
+
+## Antes de habilitar una cuenta de Bybit
+
+1. Revisa la red, el mercado, el tamaño, el modo de margen y el apalancamiento. Para pruebas privadas usa credenciales de testnet y `BYBIT_TESTNET=1`. Testnet acepta órdenes de prueba. El modo `--paper` deshabilita cualquier orden.
+2. El proceso solo puede activar la ejecución si arrancó con `EXECUTE_ORDERS=1`, `BYBIT_API_KEY`, `BYBIT_API_SECRET` y un mercado compatible. Si hay Telegram también requiere el administrador privado. También comprueba la cartera y espera la confirmación del canal privado de ejecuciones. Si falta algún requisito, el arranque desactiva la ejecución. El interruptor de Telegram no puede conceder ese permiso inicial.
+3. Si pausas las órdenes, quedan en pausa las salidas automáticas de las posiciones reales. Para reanudar, cierra las simulaciones que sigan abiertas desde **Trades**. Los cierres automáticos se limitan a la cantidad registrada por el proceso. Un acuse de recepción no prueba que una orden se haya ejecutado. Si la ejecución queda sin confirmar, revisa directamente la posición y el historial antes de reintentar o reiniciar. [Órdenes V5](https://bybit-exchange.github.io/docs/v5/order/create-order) y [ejecuciones privadas](https://bybit-exchange.github.io/docs/v5/websocket/private/execution).
+4. **El estado no persiste entre reinicios.** Comprueba las posiciones abiertas en Bybit antes de retomar el bot. El gestor local no reconstruye automáticamente las posiciones previas, sus stops, las suscripciones, el saldo ficticio ni el historial de Telegram. Los resultados locales pueden incluir comisiones estimadas. Las pruebas de software no miden la rentabilidad.
+
+Mantén el archivo `.env` fuera del repositorio. Usa credenciales con los permisos mínimos necesarios y sin retiros. No compartas los registros sin revisar su contenido.
+
+## Desarrollo y comprobaciones
+
+```bash
+uv sync --locked
+uv pip check
+uv run --locked ruff check bot tests
+uv run --locked ruff format --check bot tests
+uv run --locked python -m pytest -q
 ```
-python -m bot.main
+
+Las pruebas usan mensajes sintéticos, un servidor WebSocket local y clientes simulados. Cubren la estrategia de referencia, el cierre y recuperación de velas, órdenes y parciales, permisos de Telegram y generación de PNG. La integración continua repite el diagnóstico y las pruebas en Python 3.12, 3.13, 3.14 y 3.15.
+
+Para verificar también los tipos de la integración opcional, instala el extra y usa Pyright. El siguiente ejemplo usa el intérprete de macOS o Linux.
+
+```bash
+uv sync --locked --extra ai
+uv tool run --from pyright==1.1.414 pyright --pythonpath .venv/bin/python --pythonversion 3.12 bot
 ```
 
-2) Iniciar solo la app con su propio ciclo de eventos:
+Edita las dependencias en `pyproject.toml`. Al actualizar, revisa el cambio en `uv.lock`, regenera `requirements.txt` y vuelve a ejecutar las comprobaciones.
 
+```bash
+uv lock --upgrade
+uv export --no-dev --no-emit-project --no-hashes -o requirements.txt
+uv tool run pip-audit --disable-pip --no-deps -r requirements.txt
 ```
-python -m bot.app
-```
 
-Asegúrese de haber configurado previamente `.env` y `bot/config.py`.
+La auditoría del 29 de diciembre de 2026 detectó CVE-2026-137940 en Pillow 13.0.0. El aviso afecta a operaciones de división y módulo de `ImageMath`. El bot no usa esas operaciones y limita los iconos a PNG. Revisa la disponibilidad de una versión corregida al actualizar. [Aviso de Pillow](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9).
 
-## Estrategia (resumen)
+### Dónde está cada parte
 
-La clase `StrategyRT` actualiza, en cada cierre de vela, los indicadores:
-
-- EMA(10) y EMA(55) sobre el cierre.
-- ATR(14), ADX(14) y oscilador LazyBear (positivo/negativo y pendiente).
-
-Construye una “condición de mercado” informativa (matriz precio vs EMAs, color LazyBear y pendiente ADX) y evalúa
-condiciones de entrada para BUY/SELL. También publica flags de cierre para posiciones abiertas. Se añade un análisis de
-“régimen” (UP/DOWN/RANGE/TRANSITION) con confianza para filtrar señales contra tendencia dominante. La lógica original
-no fue modificada.
-
-## Documentación agregada
-
-- Docstrings de módulo y funciones en:
-    - `bot/strategy/realtime.py`
-    - `bot/strategy/base.py`
-    - `bot/utils/generate_candle_chart.py`
-    - `bot/utils/generate_trade_cards.py`
-    - `bot/notify/telegram.py` (docstring de módulo)
-    - `bot/rest/bybit_rest.py` ya contaba con docstrings de funciones.
-- Comentarios adicionales aclarando decisiones y formatos.
-
-## Buenas prácticas y próximos pasos sugeridos
-
-- Mantener el contrato de la estrategia (`Strategy.on_candle_close`) para favorecer el intercambio de implementaciones.
-- Añadir tests unitarios para la estrategia y utilidades (por ejemplo, pruebas con series conocidas de
-  EMA/ADX/LazyBear).
-- Extraer patrones repetidos a pequeñas funciones puras (ya se añadieron algunos helpers en comentarios) cuando se
-  cuente con tests para resguardar el comportamiento.
-- Documentar de forma progresiva métodos específicos de `App` y `TelegramNotifier` (los más usados ya tienen docstrings
-  a nivel de módulo/clase; el archivo es grande y conviene documentar por secciones conforme se agreguen tests).
-
-## Licencia
-
-Uso interno/privado. Ajuste esta sección según corresponda.
+- [Entrada y diagnóstico](bot/main.py), [configuración](bot/config.py) y [orquestador](bot/app.py).
+- [Datos públicos REST](bot/rest/bybit_rest.py), [órdenes](bot/rest/bybit_trader.py), [ejecuciones](bot/rest/executions.py) y [WebSocket](bot/ws/).
+- [Estrategia](bot/strategy/realtime.py), [indicadores](bot/indicators/), [gestión de posiciones](bot/positions/manager.py) y [alertas](bot/alerts/).
+- [Telegram](bot/notify/telegram.py), [consola](bot/notify/console.py) y [gráficos en memoria](bot/notify/media.py).

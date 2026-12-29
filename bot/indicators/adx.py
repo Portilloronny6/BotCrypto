@@ -4,7 +4,6 @@ Mantiene ATR y EMAs de +DM/-DM para calcular +DI/-DI y DX, y suaviza a ADX.
 """
 
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass
@@ -26,10 +25,10 @@ class ADXState:
     atr: float = 0.0
     plus_dm_ema: float = 0.0
     minus_dm_ema: float = 0.0
-    adx: Optional[float] = None
-    prev_high: Optional[float] = None
-    prev_low: Optional[float] = None
-    prev_close: Optional[float] = None
+    adx: float | None = None
+    prev_high: float | None = None
+    prev_low: float | None = None
+    prev_close: float | None = None
 
     def update(self, high: float, low: float, close: float) -> float:
         """Actualiza el estado con una nueva vela y devuelve el ADX.
@@ -55,8 +54,8 @@ class ADXState:
         down = (self.prev_low - low) if self.prev_low is not None else 0.0
         plus_dm = up if (up > down and up > 0) else 0.0
         minus_dm = down if (down > up and down > 0) else 0.0
-        self.plus_dm_ema = (self.plus_dm_ema * (1 - a) + plus_dm * a)
-        self.minus_dm_ema = (self.minus_dm_ema * (1 - a) + minus_dm * a)
+        self.plus_dm_ema = self.plus_dm_ema * (1 - a) + plus_dm * a
+        self.minus_dm_ema = self.minus_dm_ema * (1 - a) + minus_dm * a
 
         plus_di = 100 * (self.plus_dm_ema / self.atr) if self.atr else 0.0
         minus_di = 100 * (self.minus_dm_ema / self.atr) if self.atr else 0.0

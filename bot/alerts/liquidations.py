@@ -1,11 +1,12 @@
 import asyncio
-from typing import Dict, Set, Callable, Awaitable, Optional, List, Any
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from bot.utils.helpers import _fmt_num
-from bot.ws.pybit_mux import get_mux
+from bot.ws.public import PublicMux
 
 SendToChat = Callable[[int, str], Awaitable[None]]
-FmtLiquidation = Callable[[Dict[str, Any]], str]
+FmtLiquidation = Callable[[dict[str, Any]], str]
 
 
 class LiquidationManager:
@@ -16,7 +17,14 @@ class LiquidationManager:
     - Despacha cada evento a los chats suscritos con un formato bonito (mediante callback de formateo).
     """
 
-    def __init__(self, allowed_symbols: List[str], send_to_chat: SendToChat, fmt_liq: Optional[FmtLiquidation] = None):
+    def __init__(
+        self,
+        allowed_symbols: list[str],
+        send_to_chat: SendToChat,
+        fmt_liq: FmtLiquidation | None = None,
+        *,
+        mux: PublicMux | None = None,
+    ):
         """Inicializa el manejador definiendo símbolos admitidos y callbacks.
 
         Args:
@@ -24,18 +32,17 @@ class LiquidationManager:
             send_to_chat: Coroutine que envía mensajes al chat correspondiente.
             fmt_liq: Callback opcional para formatear eventos de liquidación.
         """
-        self.allowed: Set[str] = set([str(s).upper() for s in (allowed_symbols or [])])
+        self.allowed: set[str] = {str(s).upper() for s in allowed_symbols}
         self._send_to_chat = send_to_chat
         self._fmt = fmt_liq
         # subscripciones por símbolo
-        self._subs: Dict[str, Set[int]] = {}
+        self._subs: dict[str, set[int]] = {}
         # callbacks por topic para desuscripción
-        self._callbacks: Dict[str, Callable] = {}
+        self._callbacks: dict[str, Callable] = {}
         self._lock = asyncio.Lock()
-        # mux de pybit (se asigna al crear la primera suscripción)
-        self._mux = None
+        self._mux = mux or PublicMux("linear")
 
-    def list_for_chat(self, chat_id: int) -> List[str]:
+    def list_for_chat(self, chat_id: int) -> list[str]:
         """Enumerar los símbolos a los que un chat está actualmente suscrito."""
         out = []
         for sym, subs in self._subs.items():
@@ -45,7 +52,7 @@ class LiquidationManager:
 
     async def subscribe(self, chat_id: int, symbol: str) -> bool:
         """Suscribe un chat a un símbolo. Devuelve True si quedó suscrito (idempotente)."""
-        sym = (symbol or '').upper()
+        sym = (symbol or "").upper()
         if self.allowed and sym not in self.allowed:
             raise ValueError(f"Símbolo no permitido: {sym}")
         async with self._lock:
@@ -58,7 +65,7 @@ class LiquidationManager:
 
     async def unsubscribe(self, chat_id: int, symbol: str) -> bool:
         """Cancela la suscripción de un chat a un símbolo específico."""
-        sym = (symbol or '').upper()
+        sym = (symbol or "").upper()
         async with self._lock:
             subs = self._subs.get(sym)
             if not subs or chat_id not in subs:
@@ -84,9 +91,6 @@ class LiquidationManager:
     async def _ensure_ws(self, sym: str):
         """Garantiza que exista una conexión WebSocket para el símbolo dado."""
         topic = f"allLiquidation.{sym}"
-        mux = await get_mux("linear")
-        # guardar referencia para consultar estado
-        self._mux = mux
 
         async def _cb(msg: dict):
             """Procesa mensajes WS y despacha liquidaciones formateadas a los chats."""
@@ -118,20 +122,17 @@ class LiquidationManager:
                 # swallow exceptions to keep WS callback robust
                 pass
 
-        await mux.subscribe(topic, _cb)
+        await self._mux.subscribe(topic, _cb)
         self._callbacks[topic] = _cb
 
     async def _stop_ws(self, sym: str):
         """Detiene la escucha del tópico WS asociado al símbolo proporcionado."""
         topic = f"allLiquidation.{sym}"
         cb = self._callbacks.pop(topic, None)
-        mux = await get_mux("linear")
-        try:
-            await mux.unsubscribe(topic, cb)
-        except Exception:
-            pass
+        if cb:
+            await self._mux.unsubscribe(topic, cb)
 
-    def _format_event(self, ev: Dict[str, Any]) -> str:
+    def _format_event(self, ev: dict[str, Any]) -> str:
         """Convierte un payload de liquidación de Bybit en texto legible."""
         if callable(self._fmt):
             try:
@@ -155,32 +156,9 @@ class LiquidationManager:
         if price is not None:
             lines.append(f"• Precio: <b>{_fmt_num(price)}</b>")
         if value is not None:
-            lines.append(f"• Valor: <b>{_fmt_num(value)} USDT</b>")
+            lines.append(f"• Cantidad: <b>{_fmt_num(value)}</b>")
         return "\n".join(lines)
 
-    def get_statuses(self) -> Dict[str, Any]:
-        """Devuelve estado por símbolo suscrito.
-
-        Estructura: {SYM: status_dict}
-        - status_dict proviene de PybitWSMux.get_topic_status("allLiquidation.SYM") cuando es posible.
-        - Si aún no hay mux o no hay métricas, se indica al menos connected=True si hay suscriptores.
-        """
-        out: Dict[str, Any] = {}
-        try:
-            mux = getattr(self, "_mux", None)
-        except Exception:
-            mux = None
-        for sym, subs in list(self._subs.items()):
-            if not subs:
-                continue
-            topic = f"allLiquidation.{sym}"
-            status: Dict[str, Any]
-            if mux and hasattr(mux, "get_topic_status"):
-                try:
-                    status = mux.get_topic_status(topic)
-                except Exception:
-                    status = {"connected": True, "topic": topic}
-            else:
-                status = {"connected": True, "topic": topic}
-            out[sym] = status
-        return out
+    def get_statuses(self) -> dict[str, Any]:
+        """Devuelve el estado de cada símbolo suscrito."""
+        return {sym: self._mux.get_topic_status(f"allLiquidation.{sym}") for sym, chats in self._subs.items() if chats}

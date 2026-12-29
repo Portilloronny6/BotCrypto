@@ -122,3 +122,6 @@ backups/
 # OS
 .DS_Store
 Thumbs.db
+.ruff_cache/
+.env.*
+!.env.example

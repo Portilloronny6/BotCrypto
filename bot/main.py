@@ -1,28 +1,116 @@
-"""Punto de entrada del bot.
+"""Entrada de consola y diagnóstico local de BotCrypto."""
 
-Ejecuta la aplicación principal en un bucle asyncio.
-"""
-
+import argparse
 import asyncio
+import contextlib
+import logging
+import os
+import signal
+import sys
+from importlib.metadata import version
+from importlib.util import find_spec
+from pathlib import Path
+
+from aiogram.utils.token import TokenValidationError, validate_token
+from dotenv import load_dotenv
 
 from bot.app import App
-from bot.config import Config
+from bot.config import Config, is_production_env, is_tf_ge_1h
+from bot.strategy.realtime import StrategyRT
+from bot.utils.helpers import DEPENDENCY_PROFILES
 
 
-async def amain():
-    """Crea e inicia la aplicación del bot."""
-    app = App(Config())
-    shutdown_msg = (
-        "🚧 El bot se está deteniendo en breve.\n"
-        "Cuando vuelva en línea, deberás enviar /start para suscribirte nuevamente.\n"
-        "Gracias por usar a BotPortillo."
+def check(cfg: Config) -> None:
+    """Comprueba dependencias, configuración y estrategia sin iniciar ningún cliente."""
+    print(f"Python {sys.version.split()[0]}")
+    for package in ("aiogram", "aiohttp", "pybit", "websockets", "numpy", "matplotlib", "pillow", "python-dotenv"):
+        print(f"  {package} {version(package)}")
+    if cfg.telegram_token:
+        try:
+            validate_token(cfg.telegram_token)
+        except TokenValidationError:
+            raise ValueError("Formato de TELEGRAM_BOT_TOKEN incorrecto") from None
+    enabled = [
+        {tf for tf in tfs if not is_production_env(cfg.app_env) or is_tf_ge_1h(tf)}
+        for tfs in cfg.symbols_by_tf.values()
+    ]
+    streams = sum(map(len, enabled))
+    if not streams:
+        raise ValueError("Ninguna temporalidad habilitada. En producción usa 1h o más")
+    print(
+        f"{cfg.market} | {'testnet' if cfg.bybit_testnet else 'red principal'} | "
+        f"{len(cfg.symbols_by_tf)} símbolos | {streams} combinaciones | perfil {cfg.dependency_profile}"
     )
+    legacy = [key for key in ("ATR_TP_MULT", "ATR_SL_MULT", "REFRACTORY_SECONDS") if key in os.environ]
+    if legacy:
+        print(f"AVISO: opciones antiguas sin efecto en esta estrategia: {', '.join(legacy)}.")
+    profile = DEPENDENCY_PROFILES[cfg.dependency_profile]
+    if not any({root, *deps} <= tfs for root, deps in profile.items() for tfs in enabled):
+        print(f"AVISO: las temporalidades iniciales no permiten entradas con el perfil {cfg.dependency_profile}.")
+    print("Telegram configurado" if cfg.telegram_token else "Modo consola")
+    if cfg.telegram_token and not cfg.tg_admin_chat_id:
+        print("AVISO: Telegram sin restricción de usuario. Configura TG_ADMIN_CHAT_ID para limitarlo.")
+    print("Extra de IA instalado" if find_spec("openai") else "Extra de IA opcional sin instalar")
+    if cfg.execute_orders:
+        problem = cfg.execution_blocker()
+        if problem:
+            print(f"AVISO: EXECUTE_ORDERS=1, ejecución bloqueada porque {problem}")
+        else:
+            print("AVISO: el arranque normal habilitará órdenes. Usa --paper para simular.")
+    else:
+        print("Órdenes desactivadas")
+    strategy = StrategyRT("BTCUSDT", "1m", chandelier_period=cfg.chandelier_period)
+    for n in range(200):
+        price = 100 + (n % 20)
+        strategy.on_candle_close(
+            {
+                "open": price,
+                "high": price + 1,
+                "low": price - 1,
+                "close": price,
+                "closed_at": (n + 1) * 60_000 - 1,
+            }
+        )
+    if not strategy.last_condition:
+        raise RuntimeError("La estrategia no generó un estado de mercado")
+    print("Diagnóstico local correcto. 200 velas simuladas, sin conexiones externas.")
+
+
+async def amain(cfg: Config | None = None) -> None:
+    app = App(cfg or Config())
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    if task:
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(signal.SIGTERM, task.cancel)
     try:
         await app.start()
     finally:
-        # Enviar aviso y apagar ordenadamente
-        await app.shutdown(broadcast_text=shutdown_msg)
+        await app.shutdown(
+            broadcast_text="🚧 El bot se está deteniendo. Cuando vuelva a estar en línea, envía /start para suscribirte."
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="BotCrypto para Bybit")
+    parser.add_argument("--check", action="store_true", help="Valida en local sin conectar a servicios externos")
+    parser.add_argument("--paper", action="store_true", help="Solo consola y datos públicos, sin órdenes ni Telegram")
+    args = parser.parse_args()
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+    try:
+        if args.paper:
+            cfg = Config(execute_orders=False, bybit_api_key="", bybit_api_secret="", telegram_token="")
+        else:
+            cfg = Config()
+        if args.check:
+            check(cfg)
+        else:
+            asyncio.run(amain(cfg))
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logging.info("Bot detenido")
+    except (ValueError, TokenValidationError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
-    asyncio.run(amain())
+    main()

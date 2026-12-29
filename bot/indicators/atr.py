@@ -4,10 +4,9 @@ Proporciona funciones auxiliares y estado incremental para calcular ATR.
 """
 
 from dataclasses import dataclass
-from typing import Optional
 
 
-def true_range(high: float, low: float, prev_close: Optional[float]) -> float:
+def true_range(high: float, low: float, prev_close: float | None) -> float:
     """Calcula el True Range para una vela.
 
     Args:
@@ -33,9 +32,9 @@ class ATRState:
     """
 
     period: int = 14
-    value: Optional[float] = None
+    value: float | None = None
 
-    def update(self, high: float, low: float, prev_close: Optional[float]) -> float:
+    def update(self, high: float, low: float, prev_close: float | None) -> float:
         """Actualiza el estado con una nueva vela y devuelve el ATR.
 
         Args:

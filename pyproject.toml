@@ -1,0 +1,41 @@
+[project]
+name = "botcrypto"
+version = "0.1.0"
+description = "Bot de señales y gestión de posiciones en Bybit con notificaciones de Telegram"
+readme = "README.md"
+requires-python = ">=3.12,<3.16"
+dependencies = [
+    "aiogram>=3.34.0,<4",
+    "aiohttp>=3.14.5,<4",
+    "certifi>=2026.11.20",
+    "matplotlib>=3.11.2,<4",
+    "numpy>=2.6.0,<3",
+    "pillow>=13.0.0,<14",
+    "pybit>=5.18.1,<6",
+    "python-dotenv>=1.2.5,<2",
+    "websockets>=17.4,<18",
+]
+
+[project.optional-dependencies]
+ai = ["openai>=3.76.1,<4"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2,<10",
+    "pytest-asyncio>=1.5,<2",
+    "ruff>=0.17.8,<0.18",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "DTZ", "RUF034"]

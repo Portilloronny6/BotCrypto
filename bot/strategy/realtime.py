@@ -11,7 +11,7 @@ Notas de diseño:
 from collections import deque
 from dataclasses import dataclass
 from statistics import mean
-from typing import Dict, Optional, Tuple
+from typing import TypeGuard
 
 from bot.indicators.adx import ADXState
 from bot.indicators.atr import ATRState
@@ -21,20 +21,28 @@ from bot.utils.helpers import adx_trend_char, price_section
 
 
 @dataclass(frozen=True)
-class IndicatorSnapshot:
+class IndicatorSnapshot[T: float | None]:
     """Instantánea de valores calculados por los indicadores incrementales."""
 
-    ema_fast: Optional[float]
-    ema_slow: Optional[float]
-    atr: Optional[float]
-    adx: Optional[float]
-    lazybear: Optional[float]
+    ema_fast: T
+    ema_slow: T
+    atr: float | None
+    adx: T
+    lazybear: T
 
 
 class StrategyRT:
     """EMA(10/55) + ADX(14) + LazyBear (en cierre de vela)."""
 
-    def __init__(self, symbol: str, interval: str, refractory_seconds: int = 300, *, strict_entry_lb: bool = False):
+    def __init__(
+        self,
+        symbol: str,
+        interval: str,
+        refractory_seconds: int = 300,
+        *,
+        strict_entry_lb: bool = False,
+        chandelier_period: int = 14,
+    ):
         """Prepara estado incremental, historiales y banderas de la estrategia."""
         self.symbol = symbol
         self.interval = interval
@@ -43,7 +51,7 @@ class StrategyRT:
         self.atr = ATRState(period=14)
         self.adx = ADXState(period=14)
         self.lb = LazyBearState()
-        self.last_signal_ts: Optional[int] = None
+        self.last_closed_at: int | None = None
         # Historial corto solo para pendiente ADX inmediata
         self.adx_hist = deque(maxlen=3)
         # Historias de 200 velas para análisis de régimen
@@ -55,8 +63,8 @@ class StrategyRT:
         self.atr_hist = deque(maxlen=200)
         self.adx_hist_long = deque(maxlen=200)
         # Estado
-        self.prev_close: Optional[float] = None
-        self._lb_prev: Optional[float] = None  # para colores lazybear
+        self.prev_close: float | None = None
+        self._lb_prev: float | None = None  # para colores lazybear
         self._lb_greens_since_flip: int = 0
         self._lb_armed_by_darkred: bool = False
         self._lb_reds_since_flip: int = 0
@@ -69,11 +77,29 @@ class StrategyRT:
         self.last_cond_long: bool = False
         self.last_cond_short: bool = False
         # Última condición de mercado calculada en cierre de vela
-        self.last_condition: Optional[dict] = None
+        self.last_condition: dict | None = None
         # Régimen (UP/DOWN/RANGE/TRANSITION)
-        self.regime: Optional[dict] = None
+        self.regime: dict | None = None
         # Modo estricto para TF de entrada (quita green/red en entrada)
         self.strict_entry_lb: bool = bool(strict_entry_lb)
+        self.chandelier_atr = self.atr
+        self.set_chandelier_period(chandelier_period)
+
+    def set_chandelier_period(self, period: int) -> None:
+        """Cambia solo el ATR de seguimiento. Conserva el ATR de 14 velas de la estrategia."""
+        if period < 1:
+            raise ValueError("CHAND_PERIOD debe ser positivo")
+        if self.chandelier_atr.period == period:
+            return
+        if period == self.atr.period:
+            self.chandelier_atr = self.atr
+            return
+        atr = ATRState(period=period)
+        previous = None
+        for high, low, close in zip(self.hist_high, self.hist_low, self.hist_close, strict=True):
+            atr.update(high, low, previous)
+            previous = close
+        self.chandelier_atr = atr
 
     def set_strict_entry_lb(self, v: bool):
         """Activa o desactiva el modo estricto LazyBear para este timeframe."""
@@ -97,11 +123,13 @@ class StrategyRT:
             return 0
         ph, pl = [], []
         for i in range(pivot, n - pivot):
-            if all(highs[i] > highs[i - k] for k in range(1, pivot + 1)) and \
-                    all(highs[i] > highs[i + k] for k in range(1, pivot + 1)):
+            if all(highs[i] > highs[i - k] for k in range(1, pivot + 1)) and all(
+                highs[i] > highs[i + k] for k in range(1, pivot + 1)
+            ):
                 ph.append(highs[i])
-            if all(lows[i] < lows[i - k] for k in range(1, pivot + 1)) and \
-                    all(lows[i] < lows[i + k] for k in range(1, pivot + 1)):
+            if all(lows[i] < lows[i - k] for k in range(1, pivot + 1)) and all(
+                lows[i] < lows[i + k] for k in range(1, pivot + 1)
+            ):
                 pl.append(lows[i])
         score = 0
         for arr in (ph, pl):
@@ -112,7 +140,7 @@ class StrategyRT:
                     score -= 1
         return score
 
-    def _analyze_regime(self) -> Optional[dict]:
+    def _analyze_regime(self) -> dict | None:
         """Clasifica el régimen de mercado (UP/DOWN/RANGE/TRANSITION)."""
         n = len(self.hist_close)
         if n < 100:
@@ -134,9 +162,11 @@ class StrategyRT:
             return sum(1 for i in range(n) if cond(i)) / n
 
         above_both = safe_ratio(
-            lambda i: i < len(ema10) and i < len(ema55) and closes[i] > ema10[i] and closes[i] > ema55[i])
+            lambda i: i < len(ema10) and i < len(ema55) and closes[i] > ema10[i] and closes[i] > ema55[i]
+        )
         below_both = safe_ratio(
-            lambda i: i < len(ema10) and i < len(ema55) and closes[i] < ema10[i] and closes[i] < ema55[i])
+            lambda i: i < len(ema10) and i < len(ema55) and closes[i] < ema10[i] and closes[i] < ema55[i]
+        )
         ema10_above_ema55 = safe_ratio(lambda i: i < len(ema10) and i < len(ema55) and ema10[i] > ema55[i])
         between_emas = max(0.0, 1.0 - (above_both + below_both))
 
@@ -147,10 +177,12 @@ class StrategyRT:
             ema55_slope_norm = 0.0
 
         adx_mean = mean(adx) if adx else 0.0
-        adx_up_ratio = sum(1 for i in range(2, len(adx)) if adx[i] > adx[i - 1] > adx[i - 2]) / max(1,
-                                                                                                    len(adx) - 2) if len(
-            adx) >= 3 else 0.0
-        atr_pct_mean = mean(a / c for a, c in zip(atr, closes) if c > 0) if atr else 0.0
+        adx_up_ratio = (
+            sum(1 for i in range(2, len(adx)) if adx[i] > adx[i - 1] > adx[i - 2]) / max(1, len(adx) - 2)
+            if len(adx) >= 3
+            else 0.0
+        )
+        atr_pct_mean = mean(a / c for a, c in zip(atr, closes, strict=False) if c > 0) if atr else 0.0
         hh_hl = self._hh_hl_score(highs, lows, pivot=2)
 
         up = down = rng = 0
@@ -240,11 +272,13 @@ class StrategyRT:
         self.last_cond_short = False
         self.last_condition = None
 
-    def _update_indicators(self, high: float, low: float, close: float) -> IndicatorSnapshot:
+    def _update_indicators(self, high: float, low: float, close: float) -> IndicatorSnapshot[float | None]:
         """Actualiza los indicadores incrementales y retorna sus valores."""
         ema_fast = self.ema_fast.update(close)
         ema_slow = self.ema_slow.update(close)
         atr_value = self.atr.update(high, low, self.prev_close)
+        if self.chandelier_atr is not self.atr:
+            self.chandelier_atr.update(high, low, self.prev_close)
         adx_value = self.adx.update(high, low, close)
         lb_value = self.lb.update(high, low, close)
         self.prev_close = close
@@ -256,8 +290,9 @@ class StrategyRT:
             lazybear=lb_value,
         )
 
-    def _update_price_histories(self, price: float, high: float, low: float,
-                                ema_fast: Optional[float], ema_slow: Optional[float]) -> None:
+    def _update_price_histories(
+        self, price: float, high: float, low: float, ema_fast: float | None, ema_slow: float | None
+    ) -> None:
         """Actualiza los deques de precios y EMAs para análisis posterior."""
         self.hist_close.append(price)
         self.hist_high.append(high)
@@ -265,12 +300,12 @@ class StrategyRT:
         self.ema10_hist.append(ema_fast)
         self.ema55_hist.append(ema_slow)
 
-    def _store_atr_history(self, atr_value: Optional[float]) -> None:
+    def _store_atr_history(self, atr_value: float | None) -> None:
         """Registra valores de ATR disponibles para cálculos de régimen."""
         if atr_value is not None:
             self.atr_hist.append(atr_value)
 
-    def _store_adx_histories(self, adx_value: Optional[float], allow_none_short: bool = False) -> None:
+    def _store_adx_histories(self, adx_value: float | None, allow_none_short: bool = False) -> None:
         """Guarda muestras recientes de ADX en buffers cortos y largos."""
         if adx_value is None:
             if allow_none_short:
@@ -284,21 +319,23 @@ class StrategyRT:
         if len(self.hist_close) >= 100:
             self.regime = self._analyze_regime()
 
-    def _has_valid_signal_inputs(self, snapshot: IndicatorSnapshot) -> bool:
+    def _has_valid_signal_inputs(
+        self, snapshot: IndicatorSnapshot[float | None]
+    ) -> TypeGuard[IndicatorSnapshot[float]]:
         """Comprueba si todos los indicadores clave están listos para generar señal."""
-        return all(
-            value is not None
-            for value in (snapshot.ema_fast, snapshot.ema_slow, snapshot.adx, snapshot.lazybear)
-        ) and len(self.adx_hist) >= 3
+        return (
+            all(value is not None for value in (snapshot.ema_fast, snapshot.ema_slow, snapshot.adx, snapshot.lazybear))
+            and len(self.adx_hist) >= 3
+        )
 
-    def _compute_adx_slopes(self) -> Tuple[bool, bool]:
+    def _compute_adx_slopes(self) -> tuple[bool, bool]:
         """Determina si el ADX muestra pendiente positiva o negativa sostenida."""
         a1, a2, a3 = self.adx_hist[-1], self.adx_hist[-2], self.adx_hist[-3]
         adx_pos_slope = a1 > a2 > a3
         adx_neg_slope = a1 < a2 < a3
         return adx_pos_slope, adx_neg_slope
 
-    def _lazybear_flags(self, lb_value: float) -> Dict[str, bool]:
+    def _lazybear_flags(self, lb_value: float) -> dict[str, bool]:
         """Marca el color del LazyBear respecto al valor previo para describir momentum."""
         darkgreen = green = red = darkred = False
         if self._lb_prev is not None:
@@ -318,29 +355,30 @@ class StrategyRT:
             "darkred": bool(darkred),
         }
 
-    def _price_position(self, price: float, ema_fast: float, ema_slow: float) -> Tuple[bool, bool]:
+    def _price_position(self, price: float, ema_fast: float, ema_slow: float) -> tuple[bool, bool]:
         """Indica si el precio está por encima o por debajo de ambas EMAs."""
         price_above = (price > ema_fast) and (price > ema_slow)
         price_below = (price < ema_fast) and (price < ema_slow)
         return price_above, price_below
 
-    def _base_close_flags(self, price_above: bool, price_below: bool,
-                          ema_fast: float, ema_slow: float) -> Tuple[bool, bool]:
+    def _base_close_flags(
+        self, price_above: bool, price_below: bool, ema_fast: float, ema_slow: float
+    ) -> tuple[bool, bool]:
         """Calcula cierres base cuando el precio cruza con sesgo contrario a las EMAs."""
         close_long = price_below and (ema_fast < ema_slow)
         close_short = price_above and (ema_fast > ema_slow)
         return bool(close_long), bool(close_short)
 
     def _entry_conditions(
-            self,
-            price_above: bool,
-            price_below: bool,
-            ema_fast: float,
-            ema_slow: float,
-            lb_flags: Dict[str, bool],
-            adx_pos_slope: bool,
-            adx_neg_slope: bool,
-    ) -> Tuple[bool, bool]:
+        self,
+        price_above: bool,
+        price_below: bool,
+        ema_fast: float,
+        ema_slow: float,
+        lb_flags: dict[str, bool],
+        adx_pos_slope: bool,
+        adx_neg_slope: bool,
+    ) -> tuple[bool, bool]:
         """Evalúa condiciones de entrada larga y corta usando EMAs, LazyBear y ADX.
 
         Requisito adicional: ADX debe estar por encima de 23 para habilitar entradas.
@@ -357,52 +395,40 @@ class StrategyRT:
             # Short: darkgreen + pendiente ADX negativa, o red + pendiente ADX positiva,
             #       pero si es red, solo si van <= 6 reds desde la última darkgreen.
 
-            green_branch = (
-                    lb_flags.get("green")
-                    and (self._lb_greens_since_flip <= 5)
-            )
-            red_branch = (
-                    lb_flags.get("red")
-                    and (self._lb_reds_since_flip <= 5)
-            )
+            green_branch = lb_flags.get("green") and (self._lb_greens_since_flip <= 5)
+            red_branch = lb_flags.get("red") and (self._lb_reds_since_flip <= 5)
 
             cond_long = (
-                    price_above
-                    and (ema_fast > ema_slow)
-                    and adx_ok
-                    and (
-                            (lb_flags.get("darkred") and adx_neg_slope)
-                            or (lb_flags.get("green") and adx_pos_slope and green_branch)
-                    )
+                price_above
+                and (ema_fast > ema_slow)
+                and adx_ok
+                and (
+                    (lb_flags.get("darkred") and adx_neg_slope)
+                    or (lb_flags.get("green") and adx_pos_slope and green_branch)
+                )
             )
             cond_short = (
-                    price_below
-                    and (ema_fast < ema_slow)
-                    and adx_ok
-                    and (
-                            (lb_flags.get("darkgreen") and adx_neg_slope)
-                            or (lb_flags.get("red") and adx_pos_slope and red_branch)
-                    )
+                price_below
+                and (ema_fast < ema_slow)
+                and adx_ok
+                and (
+                    (lb_flags.get("darkgreen") and adx_neg_slope)
+                    or (lb_flags.get("red") and adx_pos_slope and red_branch)
+                )
             )
         else:
             # Lógica estándar para TFs que solo VALIDAN (dependencias superiores)
             cond_long = (
-                    price_above
-                    and (ema_fast > ema_slow)
-                    and adx_ok
-                    and (
-                            (lb_flags.get("darkred") and adx_neg_slope)
-                            or (lb_flags.get("green") and adx_pos_slope)
-                    )
+                price_above
+                and (ema_fast > ema_slow)
+                and adx_ok
+                and ((lb_flags.get("darkred") and adx_neg_slope) or (lb_flags.get("green") and adx_pos_slope))
             )
             cond_short = (
-                    price_below
-                    and (ema_fast < ema_slow)
-                    and adx_ok
-                    and (
-                            (lb_flags.get("darkgreen") and adx_neg_slope)
-                            or (lb_flags.get("red") and adx_pos_slope)
-                    )
+                price_below
+                and (ema_fast < ema_slow)
+                and adx_ok
+                and ((lb_flags.get("darkgreen") and adx_neg_slope) or (lb_flags.get("red") and adx_pos_slope))
             )
         return bool(cond_long), bool(cond_short)
 
@@ -417,14 +443,14 @@ class StrategyRT:
         return True
 
     def _compose_signal(
-            self,
-            *,
-            price: float,
-            closed_at: int,
-            snapshot: IndicatorSnapshot,
-            adx_pos_slope: bool,
-            adx_neg_slope: bool,
-            cond_long: bool,
+        self,
+        *,
+        price: float,
+        closed_at: int,
+        snapshot: IndicatorSnapshot[float],
+        adx_pos_slope: bool,
+        adx_neg_slope: bool,
+        cond_long: bool,
     ) -> dict:
         """Construye el diccionario de señal listo para consumo aguas arriba."""
         signal_type = "BUY" if cond_long else "SELL"
@@ -444,20 +470,29 @@ class StrategyRT:
             "closed_at": closed_at,
         }
 
-    def on_candle_close(self, ohlc: dict) -> Optional[dict]:
+    def replay(self, candles: list[dict]) -> None:
+        """Recupera el estado completo sin publicar señales de velas históricas."""
+        for index, bar in enumerate(candles):
+            self.on_candle_close(bar, compute_regime=index == len(candles) - 1)
+
+    def on_candle_close(self, ohlc: dict, *, compute_regime: bool = True) -> dict | None:
         """Procesa el cierre de una vela y retorna señal BUY/SELL si corresponde.
 
         Espera llaves: 'open', 'high', 'low', 'close', 'closed_at'.
         Actualiza indicadores, historiales y régimen; expone flags de cierre y
         `last_condition` para auditoría. La lógica de señales se mantiene intacta.
         """
-        h, l, c, t = ohlc["high"], ohlc["low"], ohlc["close"], ohlc["closed_at"]
+        h, low, c, t = ohlc["high"], ohlc["low"], ohlc["close"], ohlc["closed_at"]
 
-        snapshot = self._update_indicators(h, l, c)
-        self._update_price_histories(c, h, l, snapshot.ema_fast, snapshot.ema_slow)
+        if self.last_closed_at is not None and t <= self.last_closed_at:
+            return None
+        self.last_closed_at = t
+        snapshot = self._update_indicators(h, low, c)
+        self._update_price_histories(c, h, low, snapshot.ema_fast, snapshot.ema_slow)
         self._store_atr_history(snapshot.atr)
         self._store_adx_histories(snapshot.adx)
-        self._maybe_update_regime()
+        if compute_regime:
+            self._maybe_update_regime()
 
         if not self._has_valid_signal_inputs(snapshot):
             self._lb_prev = snapshot.lazybear
@@ -549,7 +584,7 @@ class StrategyRT:
             cond_long=cond_long,
         )
 
-    def _lazybear_color(self, lb_flags: Dict[str, bool]) -> str:
+    def _lazybear_color(self, lb_flags: dict[str, bool]) -> str:
         """Traduce los flags del LazyBear a una etiqueta legible."""
         if lb_flags.get("green"):
             return "Verde claro"
@@ -561,9 +596,7 @@ class StrategyRT:
             return "Rojo oscuro"
         return "Neutro"
 
-    def _describe_market_condition(
-            self, section: str, lb_color: str, adx_trend: str, lb_flags: Dict[str, bool]
-    ) -> str:
+    def _describe_market_condition(self, section: str, lb_color: str, adx_trend: str, lb_flags: dict[str, bool]) -> str:
         """Devuelve una descripción en texto del contexto de mercado."""
         adx_key = "+" if adx_trend == "+" else "-"  # para mapeo (≈ trata como -)
         desc = ""
@@ -616,8 +649,18 @@ class StrategyRT:
                 desc = "Rango"
         return desc
 
-    def _build_market_condition(self, price: float, ema_10: float, ema_55: float, adx: float, lb: float,
-                                adx_pos_slope: bool, adx_neg_slope: bool, lb_flags: dict, closed_at: int) -> dict:
+    def _build_market_condition(
+        self,
+        price: float,
+        ema_10: float,
+        ema_55: float,
+        adx: float,
+        lb: float,
+        adx_pos_slope: bool,
+        adx_neg_slope: bool,
+        lb_flags: dict,
+        closed_at: int,
+    ) -> dict:
         """Construye un dict con la condición de mercado según la matriz provista."""
         section = price_section(price, ema_10, ema_55)
         lb_color = self._lazybear_color(lb_flags)
@@ -643,15 +686,21 @@ class StrategyRT:
             "description": description,
         }
 
-    def update_only(self, ohlc: dict) -> None:
+    def update_only(self, ohlc: dict, *, compute_regime: bool = True) -> None:
         """Actualiza todos los indicadores sin evaluar condiciones de señal."""
+        if "closed_at" in ohlc:
+            t = int(ohlc["closed_at"])
+            if self.last_closed_at is not None and t <= self.last_closed_at:
+                return
+            self.last_closed_at = t
         h = float(ohlc["high"])
-        l = float(ohlc["low"])
+        low = float(ohlc["low"])
         c = float(ohlc["close"])
 
-        snapshot = self._update_indicators(h, l, c)
-        self._update_price_histories(c, h, l, snapshot.ema_fast, snapshot.ema_slow)
+        snapshot = self._update_indicators(h, low, c)
+        self._update_price_histories(c, h, low, snapshot.ema_fast, snapshot.ema_slow)
         self._store_atr_history(snapshot.atr)
         self._store_adx_histories(snapshot.adx, allow_none_short=True)
         self._lb_prev = snapshot.lazybear
-        self._maybe_update_regime()
+        if compute_regime:
+            self._maybe_update_regime()

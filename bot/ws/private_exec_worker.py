@@ -1,172 +1,84 @@
+"""Ejecuciones privadas V5 sobre el mismo transporte asíncrono que los datos públicos."""
+
 import asyncio
+import hmac
+import json
 import logging
-from typing import Any, Callable, Dict, Optional
-from pybit.unified_trading import WebSocket
+import time
+from collections.abc import Awaitable, Callable
 
-log = logging.getLogger("ws.private_exec")
+from websockets.asyncio.client import ClientConnection
+
+from bot.ws.base import WSWorker
 
 
-class PrivateExecWorker:
-    """Bybit v5 private WebSocket worker for execution (fills) events.
+class PrivateExecWorker(WSWorker):
+    def __init__(
+        self,
+        api_key: str,
+        api_secret: str,
+        *,
+        testnet: bool = False,
+        on_message: Callable[[dict], Awaitable[None]] | None = None,
+        category: str | None = None,
+        ping_every: int = 20,
+        ping_timeout: int = 10,
+        heartbeat: int = 20,
+    ):
+        host = "stream-testnet.bybit.com" if testnet else "stream.bybit.com"
+        super().__init__(
+            f"wss://{host}/v5/private",
+            {"op": "subscribe", "args": ["execution"]},
+            ping_every,
+            ping_timeout,
+            heartbeat=heartbeat,
+        )
+        # El depurador de websockets imprime tramas completas, incluida la autenticación.
+        self._wire_logger = logging.Logger("bot.ws.private.frames", level=logging.WARNING)
+        self._api_key = api_key
+        self._api_secret = api_secret
+        self._callback = on_message
+        self.category = category
 
-    Subscribes to topic 'execution' or category-specific 'execution.{category}' and
-    dispatches raw messages to an async callback. Requires API key and secret.
-    """
+    async def set_category(self, category: str | None) -> str:
+        # El tópico global abarca todas las categorías. Solo cambia el filtro local.
+        self.category = category
+        return "execution"
 
-    def __init__(self, api_key: str, api_secret: str, *, testnet: bool = False,
-                 on_message: Optional[Callable[[Dict[str, Any]], asyncio.Future]] = None,
-                 category: Optional[str] = None):
-        """Guarda credenciales y opciones necesarias para conectarse al WS privado."""
-        self.api_key = str(api_key or "")
-        self.api_secret = str(api_secret or "")
-        self.testnet = bool(testnet)
-        self.on_message = on_message
-        self.category = (str(category).lower() if category else None)
-        self._stop = asyncio.Event()
-        self._ws = None
-        self._connected = False
-        self._last_msg_at: Optional[float] = None
-        self._subscribed_topic: Optional[str] = None
+    async def _expect_ack(self, ws: ClientConnection, operation: str) -> None:
+        async with asyncio.timeout(self.ping_timeout):
+            while True:
+                message = json.loads(await ws.recv())
+                if message.get("op") == operation:
+                    if message.get("success") is not True:
+                        raise PermissionError(f"Bybit rechazó {operation}")
+                    return
+                if operation == "subscribe":
+                    await self.on_message(message)
 
-    def _norm_category(self, cat: Optional[str]) -> Optional[str]:
-        """Normaliza la categoría recibida a los valores aceptados por Bybit."""
-        try:
-            c = str(cat).lower().strip()
-        except Exception:
-            return None
-        return c if c in {"spot", "linear", "inverse", "option"} else None
+    async def on_connect(self, ws: ClientConnection) -> None:
+        # Bybit V5 exige una firma nueva en cada reconexión. No se guarda en el estado.
+        expires = time.time_ns() // 1_000_000 + 10_000
+        payload = f"GET/realtime{expires}".encode()
+        signature = hmac.digest(self._api_secret.encode(), payload, "sha256").hex()
+        await ws.send(json.dumps({"op": "auth", "args": [self._api_key, expires, signature]}))
+        await self._expect_ack(ws, "auth")
+        await super().on_connect(ws)
+        await self._expect_ack(ws, "subscribe")
 
-    def _topic_for_cat(self) -> str:
-        """Compone el tópico de ejecución en función de la categoría vigente."""
-        c = self._norm_category(self.category)
-        return f"execution.{c}" if c else "execution"
-
-    async def set_category(self, category: Optional[str]) -> str:
-        """Change subscription topic according to category on-the-fly.
-        Returns the topic currently subscribed to.
-        """
-        new_cat = self._norm_category(category)
-        old_topic = self._subscribed_topic or self._topic_for_cat()
-        new_topic = f"execution.{new_cat}" if new_cat else "execution"
-        # If topic doesn't change, do nothing
-        if old_topic == new_topic:
-            self.category = new_cat
-            return new_topic
-        # Update stored category and resubscribe
-        self.category = new_cat
-        try:
-            if self._ws is not None:
-                self._unsubscribe(old_topic)
-                self._subscribe(new_topic)
-                self._subscribed_topic = new_topic
-                log.info("[private] resubscribed: %s -> %s", old_topic, new_topic)
-        except Exception:
-            # keep running even if resubscribe fails
-            pass
-        return new_topic
-
-    async def run(self):
-        """Inicia el WebSocket privado y mantiene la suscripción hasta detener."""
-        if WebSocket is None:
-            log.warning("pybit not available; PrivateExecWorker disabled")
+    async def on_message(self, message: dict) -> None:
+        if str(message.get("topic", "")).split(".", 1)[0] != "execution":
             return
-        try:
-            self._ws = WebSocket(
-                channel_type="private",
-                testnet=self.testnet,
-                api_key=self.api_key,
-                api_secret=self.api_secret,
-            )
-            # Subscribe to topic based on current category (fallback to All-In-One)
-            topic = self._topic_for_cat()
-            self._subscribe(topic)
-            self._subscribed_topic = topic
-            self._connected = True
-            log.info("[private] subscribed: %s", topic)
-        except Exception as e:
-            log.warning("Failed to init private WebSocket: %s", e)
+        rows = message.get("data") or []
+        if isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list):
             return
-        await self._stop.wait()
-        # Best-effort: no explicit close API exposed
+        rows = [
+            row for row in rows if isinstance(row, dict) and (not self.category or row.get("category") == self.category)
+        ]
+        if rows and self._callback is not None:
+            await self._callback({**message, "data": rows})
 
-    async def stop(self):
-        """Solicita el cierre del worker y da de baja la suscripción activa."""
-        self._connected = False
-        topic = self._subscribed_topic or self._topic_for_cat()
-        self._unsubscribe(topic)
-        self._stop.set()
-
-    def _subscribe(self, topic: str):
-        """Suscribe el tópico de ejecuciones usando la API disponible de pybit."""
-        ws = self._ws
-        if ws is None:
-            return
-        # Try dedicated method if pybit exposes one, else fall back to generic subscribe
-        try:
-            fn = getattr(ws, "execution_stream", None)
-            if callable(fn):
-                fn(callback=self._on_message)
-                return
-        except Exception:
-            pass
-        try:
-            sub = getattr(ws, "subscribe", None)
-            if callable(sub):
-                sub(topic=topic, callback=self._on_message)
-                return
-        except Exception:
-            pass
-        try:
-            # Alternate signature across pybit versions
-            self._ws.subscribe(self._on_message, topic)
-        except Exception:
-            raise
-
-    def _unsubscribe(self, topic: str):
-        """Intenta desuscribir el tópico de ejecuciones de manera segura."""
-        ws = self._ws
-        if ws is None:
-            return
-        try:
-            unsub = getattr(ws, "unsubscribe", None)
-            if callable(unsub):
-                unsub(topic=topic)
-        except Exception:
-            pass
-
-    def _on_message(self, msg: Dict[str, Any]):
-        """Recibe eventos de fills y los despacha al callback asíncrono."""
-        # Called from pybit's internal thread
-        try:
-            if not isinstance(msg, dict):
-                return
-            topic = str(msg.get("topic") or "")
-            if not topic.startswith("execution"):
-                return
-            self._last_msg_at = __import__("time").time()
-            cb = self.on_message
-            if cb is None:
-                return
-            loop = None
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop and not loop.is_closed():
-                loop.call_soon_threadsafe(asyncio.create_task, cb(msg))
-        except Exception:
-            # Never crash thread
-            pass
-
-    def get_status(self) -> Dict[str, Any]:
-        """Devuelve métricas básicas de conexión y frescura de mensajes."""
-        now = __import__("time").time()
-        last = self._last_msg_at
-        healthy = None if last is None else ((now - last) <= 40.0)
-        topic = self._subscribed_topic or self._topic_for_cat()
-        return {
-            "connected": bool(self._connected),
-            "healthy": healthy,
-            "topic": topic,
-            "last_message_ago": (round(now - last, 3) if last is not None else None),
-        }
+    def get_status(self) -> dict:
+        return {**super().get_status(), "topic": "execution", "category": self.category}

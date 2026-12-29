@@ -4,8 +4,9 @@ Calcula una señal basada en bandas (BB/KC aproximadas) y una regresión lineal
 sobre una ventana. Útil para detectar cambios de momento en cierre de vela.
 """
 
-import numpy as np
 from collections import deque
+
+import numpy as np
 
 
 class LazyBearState:
@@ -45,14 +46,9 @@ class LazyBearState:
         # BB
         c_arr = np.array(self.clong, dtype=float)
         m_avg = float(c_arr.mean())
-        m_std = float(c_arr.std(ddof=0)) * self.mult
-        # TR (para KC) aproximado con rango medio de la ventana KC
+        # El valor de momentum solo emplea la media de cierres y los extremos.
         h_arr = np.array(self.h, dtype=float)
         l_arr = np.array(self.l, dtype=float)
-        tr_range = (h_arr - l_arr).mean()
-        # KC no usa prev_close aquí por simplicidad (suficiente para señales de dirección)
-        upper_KC = m_avg + tr_range * self.mult_KC
-        lower_KC = m_avg - tr_range * self.mult_KC
         # media de (highest+lowest)/2 sobre ventana KC
         m1 = (h_arr.max() + l_arr.min()) / 2.0
         sqz = close - (m1 + m_avg) / 2.0

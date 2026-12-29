@@ -4,22 +4,20 @@
 - Config: dataclass con parámetros del bot leídos de variables de entorno y utilidades auxiliares.
 """
 
+import math
 import os
+import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
-
-from dotenv import load_dotenv
 
 from bot.constants import DEFAULT_SYMBOLS
-
-load_dotenv()
+from bot.utils.helpers import DEPENDENCY_PROFILES
 
 # ==========================
 #  Mapeos y helpers comunes
 # ==========================
 
 # Mapeo de TF humanos a códigos de Bybit v5
-INTERVAL_MAP: Dict[str, str] = {
+INTERVAL_MAP: dict[str, str] = {
     "1m": "1",
     "3m": "3",
     "5m": "5",
@@ -67,120 +65,167 @@ def _norm_margin_mode(val: str) -> str:
         return "isolated"
     if s in ("cross", "cruzado", "cruzada", "margen", "margin"):
         return "cross"
-    return "isolated"
+    raise ValueError("FUTURES_MARGIN_MODE debe ser isolated o cross")
 
 
-# ==========================
-#  Configuración principal
-# ==========================
+def _setting[T: str | int | float | bool](name: str, default: T, *, secret: bool = False) -> T:
+    """Lee el entorno al crear cada Config y nunca imprime credenciales."""
+
+    def read() -> T:
+        raw = os.getenv(name)
+        if raw is None:
+            return default
+        raw = raw.strip()
+        if not raw and name in {"TG_ADMIN_CHAT_ID", "TG_CHANNEL_ID"}:
+            return default
+        if isinstance(default, bool):
+            if raw.lower() in {"1", "true", "yes", "on"}:
+                return type(default)(True)
+            if raw.lower() in {"0", "false", "no", "off"}:
+                return type(default)(False)
+            raise ValueError(f"{name} debe ser 0 o 1")
+        try:
+            return type(default)(raw)
+        except ValueError:
+            raise ValueError(f"Valor inválido para {name}") from None
+
+    return field(default_factory=read, repr=not secret)
+
+
+def _csv(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return tuple(dict.fromkeys(item.strip() for item in raw.split(",") if item.strip()))
+
 
 @dataclass
 class Config:
-    """Parámetros de ejecución del bot.
+    """Configuración por instancia. El punto de entrada carga el archivo .env."""
 
-    Attributes:
-        market: Tipo de mercado en Bybit ("spot" | "linear" | "inverse").
-        tfs_template: Plantilla de timeframes por defecto.
-        symbols: Símbolos a monitorear; se combinan con `tfs_template` si no se pasa `symbols_by_tf`.
-        symbols_by_tf: Mapa símbolo -> lista de TF a monitorear.
-        telegram_token: Token del bot de Telegram (vacío para usar consola).
-        use_trades_for_tpsl: Si usar stream de trades para evaluar TP/SL.
-        queue_maxsize: Tamaño máximo de cada cola de klines.
-        refractory_seconds: Tiempo de enfriamiento entre señales por símbolo/TF.
-        auto_open_positions: Si auto-registra posiciones al recibir señales.
-        atr_tp_mult / atr_sl_mult: Multiplicadores ATR para TP/SL.
-        ws_ping_interval / ws_ping_timeout / bybit_ping_heartbeat: Parámetros WS.
-        trade_direction: Modo de operación ("BUY", "SELL" o "BOTH").
-        execute_orders: Si ejecutar órdenes reales en Bybit (0/1).
-        bybit_api_key / bybit_api_secret: Credenciales para endpoints privados.
-        bybit_testnet: Si usar el entorno de pruebas (0/1).
-        order_qty / order_usd / order_pct: Tamaño de órdenes.
-        futures_leverage / futures_margin_mode: Parámetros por defecto de futuros lineales.
-        fee_rate_spot / fee_rate_linear: Tasas estimadas (taker) para PnL neto.
-        trailing_type / trail_pct / chandelier_k / chandelier_period: Trailing/Chandelier.
-        tp1_pct / tp2_pct / tp1_frac / tp2_frac: TP parciales.
-        app_env: Entorno de ejecución (dev/stage/prod...).
-    """
+    market: str = _setting("MARKET", "spot")
+    tfs_template: tuple[str, ...] = field(
+        default_factory=lambda: _csv("TIMEFRAMES", ("1m", "15m", "1h", "4h", "1d", "1w", "1M"))
+    )
+    symbols: tuple[str, ...] | None = None
+    symbols_by_tf: dict[str, list[str]] = field(default_factory=dict)
 
-    market: str = os.getenv("MARKET", "spot")  # spot|linear|inverse
+    telegram_token: str = _setting("TELEGRAM_BOT_TOKEN", "", secret=True)
+    use_trades_for_tpsl: bool = _setting("USE_TRADES_FOR_TPSL", False)
+    queue_maxsize: int = _setting("QUEUE_MAXSIZE", 200)
+    refractory_seconds: int = _setting("REFRACTORY_SECONDS", 300)
+    auto_open_positions: bool = _setting("AUTO_OPEN_POSITIONS", False)
+    atr_tp_mult: float = _setting("ATR_TP_MULT", 3.0)
+    atr_sl_mult: float = _setting("ATR_SL_MULT", 3.0)
 
-    # Plantillas base
-    tfs_template: Tuple[str, ...] = ("1m", "15m", "1h", "4h", "1d", "1w", "1M")
-    symbols: Tuple[str, ...] = DEFAULT_SYMBOLS
+    ws_ping_interval: int = _setting("WS_PING_INTERVAL", 20)
+    ws_ping_timeout: int = _setting("WS_PING_TIMEOUT", 10)
+    bybit_ping_heartbeat: int = _setting("BYBIT_PING_HEARTBEAT", 20)
+    warmup_enabled: bool = _setting("WARMUP_ENABLED", True)
+    warmup_limit: int = _setting("WARMUP_LIMIT", 200)
+    trade_direction: str = _setting("TRADE_DIRECTION", "BUY")
 
-    # Se puede inyectar manualmente; si viene vacío, se genera desde `symbols` + `tfs_template`.
-    symbols_by_tf: Dict[str, List[str]] = field(default_factory=dict)
+    execute_orders: bool = _setting("EXECUTE_ORDERS", False)
+    bybit_api_key: str = _setting("BYBIT_API_KEY", "", secret=True)
+    bybit_api_secret: str = _setting("BYBIT_API_SECRET", "", secret=True)
+    bybit_testnet: bool = _setting("BYBIT_TESTNET", False)
+    order_qty: float = _setting("ORDER_QTY", 0.0)
+    order_usd: float = _setting("ORDER_USD", 0.0)
+    order_pct: float = _setting("ORDER_PCT", 0.01)
+    fake_capital_usdt: float = _setting("FAKE_CAPITAL_USDT", 1000.0)
+    use_fake_capital_when_dry: bool = _setting("USE_FAKE_CAPITAL_WHEN_DRY", True)
 
-    # Tokens / flags
-    telegram_token: str = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    use_trades_for_tpsl: bool = os.getenv("USE_TRADES_FOR_TPSL", "0") == "1"
-    queue_maxsize: int = int(os.getenv("QUEUE_MAXSIZE", 200))
-    refractory_seconds: int = int(os.getenv("REFRACTORY_SECONDS", 300))
+    futures_leverage: int = _setting("FUTURES_LEVERAGE", 10)
+    futures_margin_mode: str = _setting("FUTURES_MARGIN_MODE", "isolated")
+    fee_rate_spot: float = _setting("FEE_RATE_SPOT", 0.001)
+    fee_rate_linear: float = _setting("FEE_RATE_LINEAR", 0.0006)
+    trailing_type: str = _setting("TRAILING_TYPE", "percent")
+    trail_pct: float = _setting("TRAIL_PCT", 0.003)
+    chandelier_k: float = _setting("CHAND_K", 3.0)
+    chandelier_period: int = _setting("CHAND_PERIOD", 14)
+    ema55_trail_init_pct: float = _setting("EMA55_TRAIL_INIT_PCT", 0.01)
+    ema55_trail_pre_tp1_pct: float = _setting("EMA55_TRAIL_PRE_TP1_PCT", 0.01)
+    entry_clamp_pre_tp1_pct: float = _setting("ENTRY_CLAMP_PRE_TP1_PCT", 0.0005)
+    be_offset_pct: float = _setting("BE_OFFSET_PCT", 0.002)
+    tp1_pct: float = _setting("TP1_PCT", 0.003)
+    tp2_pct: float = _setting("TP2_PCT", 0.005)
+    tp1_frac: float = _setting("TP1_FRAC", 0.60)
+    tp2_frac: float = _setting("TP2_FRAC", 0.20)
+    app_env: str = field(default_factory=lambda: os.getenv("BOT_ENV", os.getenv("APP_ENV", os.getenv("ENV", "dev"))))
 
-    # Señales / gestión
-    auto_open_positions: bool = os.getenv("AUTO_OPEN_POSITIONS", "0") == "1"
-    atr_tp_mult: float = float(os.getenv("ATR_TP_MULT", 3))
-    atr_sl_mult: float = float(os.getenv("ATR_SL_MULT", 3))
-
-    # WebSocket
-    ws_ping_interval: int = 20
-    ws_ping_timeout: int = 10
-    bybit_ping_heartbeat: int = 20
-    warmup_enabled: bool = os.getenv("WARMUP_ENABLED", "1") == "1"
-    warmup_limit: int = int(os.getenv("WARMUP_LIMIT", 200))
-    trade_direction: str = os.getenv("TRADE_DIRECTION", "BUY").upper()
-
-    # Ejecución real
-    execute_orders: bool = os.getenv("EXECUTE_ORDERS", "0") == "1"
-    bybit_api_key: str = os.getenv("BYBIT_API_KEY", "")
-    bybit_api_secret: str = os.getenv("BYBIT_API_SECRET", "")
-    bybit_testnet: bool = os.getenv("BYBIT_TESTNET", "0") == "1"
-
-    # Tamaño de órdenes
-    order_qty: float = float(os.getenv("ORDER_QTY", 0))
-    order_usd: float = float(os.getenv("ORDER_USD", 0))
-    order_pct: float = float(os.getenv("ORDER_PCT", 0.01))  # 1% por defecto
-
-    # Capital ficticio para modo dry-run (backtesting en tiempo real)
-    # Se usa SOLO cuando execute_orders=False y use_fake_capital_when_dry=True
-    fake_capital_usdt: float = float(os.getenv("FAKE_CAPITAL_USDT", 1000))
-    use_fake_capital_when_dry: bool = os.getenv("USE_FAKE_CAPITAL_WHEN_DRY", "1") == "1"
-
-    # Futuros lineales
-    futures_leverage: int = int(os.getenv("FUTURES_LEVERAGE", 10))
-    # Modo de margen para futuros lineales: "isolated" | "cross"
-    futures_margin_mode: str = _norm_margin_mode(os.getenv("FUTURES_MARGIN_MODE", "isolated"))
-
-    # Tasas estimadas (taker)
-    fee_rate_spot: float = float(os.getenv("FEE_RATE_SPOT", 0.001))
-    fee_rate_linear: float = float(os.getenv("FEE_RATE_LINEAR", 0.0006))
-
-    # Trailing / Chandelier
-    trailing_type: str = os.getenv("TRAILING_TYPE", "percent").lower()
-    trail_pct: float = float(os.getenv("TRAIL_PCT", 0.003))  # 1.5% por defecto
-    chandelier_k: float = float(os.getenv("CHAND_K", 3.0))
-    chandelier_period: int = int(os.getenv("CHAND_PERIOD", 14))
-
-    # Offsets TSL/BE basados en EMA55 y entrada (configurables)
-    ema55_trail_init_pct: float = float(os.getenv("EMA55_TRAIL_INIT_PCT", 0.01))  # 1.5%
-    ema55_trail_pre_tp1_pct: float = float(os.getenv("EMA55_TRAIL_PRE_TP1_PCT", 0.01))  # 0.5%
-    entry_clamp_pre_tp1_pct: float = float(os.getenv("ENTRY_CLAMP_PRE_TP1_PCT", 0.0005))  # 0.05%
-    be_offset_pct: float = float(os.getenv("BE_OFFSET_PCT", 0.002))  # 0.2%
-
-    # TP parciales
-    tp1_pct: float = float(os.getenv("TP1_PCT", 0.003))
-    tp2_pct: float = float(os.getenv("TP2_PCT", 0.005))
-    tp1_frac: float = float(os.getenv("TP1_FRAC", 0.60))
-    tp2_frac: float = float(os.getenv("TP2_FRAC", 0.20))
-
-    # Entorno
-    app_env: str = os.getenv("BOT_ENV", os.getenv("APP_ENV", os.getenv("ENV", "dev")))
+    dependency_profile: str = _setting("DEPENDENCY_PROFILE", "Light")
+    tg_admin_chat_id: int = _setting("TG_ADMIN_CHAT_ID", 0)
+    tg_channel_id: int = _setting("TG_CHANNEL_ID", 0)
+    tg_mirror_enabled: bool = _setting("TG_MIRROR_ENABLED", False)
 
     def __post_init__(self) -> None:
-        """Autogenera `symbols_by_tf` si no se proporciona."""
+        profiles = {name.lower(): name for name in DEPENDENCY_PROFILES}
+        if self.dependency_profile.lower() not in profiles:
+            raise ValueError(f"DEPENDENCY_PROFILE debe ser uno de {', '.join(DEPENDENCY_PROFILES)}")
+        self.dependency_profile = profiles[self.dependency_profile.lower()]
+        self.market = self.market.strip().lower()
+        self.trade_direction = self.trade_direction.strip().upper()
+        self.futures_margin_mode = _norm_margin_mode(self.futures_margin_mode)
+        self.trailing_type = self.trailing_type.lower()
+        if self.tg_admin_chat_id < 0:
+            raise ValueError("TG_ADMIN_CHAT_ID debe ser 0 o el ID positivo de un chat privado")
+        if self.trailing_type not in {"percent", "chandelier"}:
+            raise ValueError("TRAILING_TYPE debe ser percent o chandelier")
+        if self.market not in {"spot", "linear", "inverse"}:
+            raise ValueError("MARKET debe ser spot, linear o inverse")
+        if self.trade_direction not in {"BUY", "SELL", "BOTH"}:
+            raise ValueError("TRADE_DIRECTION debe ser BUY, SELL o BOTH")
+        if self.chandelier_period < 1:
+            raise ValueError("CHAND_PERIOD debe ser positivo")
+        if self.refractory_seconds < 0:
+            raise ValueError("REFRACTORY_SECONDS no puede ser negativo")
+        if not 1 <= self.warmup_limit <= 1000:
+            raise ValueError("WARMUP_LIMIT debe estar entre 1 y 1000")
+        for name in (
+            "queue_maxsize",
+            "ws_ping_interval",
+            "ws_ping_timeout",
+            "bybit_ping_heartbeat",
+            "futures_leverage",
+        ):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name.upper()} debe ser positivo")
+        for name, value in vars(self).items():
+            if isinstance(value, float) and (not math.isfinite(value) or value < 0):
+                raise ValueError(f"{name.upper()} debe ser finito y no negativo")
+        if self.futures_leverage > 125:
+            raise ValueError("FUTURES_LEVERAGE no puede superar 125")
+        if not 0 <= self.order_pct <= 1:
+            raise ValueError("ORDER_PCT debe estar entre 0 y 1")
+        if not 0 <= self.tp1_frac <= 1 or not 0 <= self.tp2_frac <= 1 or self.tp1_frac + self.tp2_frac > 1:
+            raise ValueError("TP1_FRAC y TP2_FRAC deben ser fracciones cuya suma no supere 1")
+        if self.symbols is None:
+            defaults = ("BTCUSD", "ETHUSD") if self.market == "inverse" else DEFAULT_SYMBOLS
+            self.symbols = _csv("SYMBOLS", defaults)
+        source = self.symbols_by_tf or {sym: list(self.tfs_template) for sym in self.symbols}
+        self.symbols_by_tf = {}
+        for sym, tfs in source.items():
+            sym = sym.strip().upper()
+            if not re.fullmatch(r"[A-Z0-9_-]+", sym):
+                raise ValueError("Símbolo inválido en SYMBOLS")
+            if not tfs or any(tf not in INTERVAL_MAP for tf in tfs):
+                raise ValueError(f"TIMEFRAMES debe contener intervalos de {', '.join(INTERVAL_MAP)}")
+            self.symbols_by_tf[sym] = list(dict.fromkeys(tfs))
         if not self.symbols_by_tf:
-            tfs = list(self.tfs_template)
-            self.symbols_by_tf = {sym: tfs[:] for sym in self.symbols}
+            raise ValueError("SYMBOLS requiere al menos un símbolo")
+        self.symbols = tuple(self.symbols_by_tf)
+
+    def execution_blocker(self) -> str | None:
+        """Explica qué falta para iniciar la ejecución privada solicitada."""
+        if not self.bybit_api_key.strip() or not self.bybit_api_secret.strip():
+            return "faltan BYBIT_API_KEY y/o BYBIT_API_SECRET"
+        if self.market not in {"spot", "linear"}:
+            return "solo se admiten órdenes en spot y linear"
+        if self.market == "spot" and self.trade_direction != "BUY":
+            return "la ejecución automática spot requiere TRADE_DIRECTION=BUY"
+        if self.telegram_token and self.tg_admin_chat_id <= 0:
+            return "Telegram con ejecución requiere TG_ADMIN_CHAT_ID de un chat privado"
+        return None
 
 
 # ==========================
@@ -202,7 +247,8 @@ MARKET_CONDITION_DISCLAIMER_TEXT = (
 #  Utilidades de entorno
 # ==========================
 
-def is_production_env(app_env: Optional[str]) -> bool:
+
+def is_production_env(app_env: str | None) -> bool:
     """Devuelve True si `app_env` indica un entorno de producción."""
     try:
         s = str(app_env or "").strip().lower()
@@ -216,13 +262,13 @@ def is_production_env(app_env: Optional[str]) -> bool:
 # ==========================
 
 # Mapea símbolos internos a nombres amigables para UI
-SYMBOL_DISPLAY_MAP: Dict[str, str] = {}
+SYMBOL_DISPLAY_MAP: dict[str, str] = {}
 
 # Mapa inverso (minúsculas) para resolver entradas de usuario
-DISPLAY_TO_SYMBOL: Dict[str, str] = {v.lower(): k for k, v in SYMBOL_DISPLAY_MAP.items()}
+DISPLAY_TO_SYMBOL: dict[str, str] = {v.lower(): k for k, v in SYMBOL_DISPLAY_MAP.items()}
 
 
-def symbol_to_display(sym: Optional[str]) -> str:
+def symbol_to_display(sym: str | None) -> str:
     """Devuelve el nombre amigable configurado para un símbolo interno."""
     try:
         s = str(sym or "").upper()
@@ -231,7 +277,7 @@ def symbol_to_display(sym: Optional[str]) -> str:
     return SYMBOL_DISPLAY_MAP.get(s, s)
 
 
-def normalize_symbol(inp: Optional[str]) -> str:
+def normalize_symbol(inp: str | None) -> str:
     """Convierte entradas de usuario a símbolo interno si existe un alias definido.
     Si no se reconoce, devuelve el upper() de la cadena original.
     """

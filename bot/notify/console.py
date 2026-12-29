@@ -31,11 +31,12 @@ class ConsoleNotifier:
     def fmt_market_condition(cond: dict) -> str:
         """Formatea una condición de mercado a una cadena legible."""
         from bot.config import MARKET_CONDITION_DISCLAIMER_TEXT
+
         # No alterar estructura: adjuntar razones si existen para fácil lectura
-        waiting = cond.get('waiting_reasons') or []
+        waiting = cond.get("waiting_reasons") or []
         if waiting:
             cond = dict(cond)
-            cond['waiting_reasons'] = waiting
+            cond["waiting_reasons"] = waiting
         return "[MARKET] " + json.dumps(cond, ensure_ascii=False) + " | " + MARKET_CONDITION_DISCLAIMER_TEXT
 
     @staticmethod

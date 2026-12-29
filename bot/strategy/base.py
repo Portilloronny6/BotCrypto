@@ -5,7 +5,7 @@ para ser utilizada por el orquestador (App). Mantener este contrato ayuda a
 sustituir o agregar estrategias sin modificar el resto del sistema.
 """
 
-from typing import Optional, Protocol
+from typing import Protocol
 
 
 class Strategy(Protocol):
@@ -23,7 +23,7 @@ class Strategy(Protocol):
     symbol: str
     interval: str
 
-    def on_candle_close(self, ohlc: dict) -> Optional[dict]:
+    def on_candle_close(self, ohlc: dict) -> dict | None:
         """Actualiza el estado con una vela cerrada y retorna señal si aplica.
 
         Args:

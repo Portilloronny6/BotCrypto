@@ -5,9 +5,10 @@ resultado (ganancia/pérdida) y detalles como ROI, precios y timeframe. Pensado
 para compartir en Telegram.
 """
 
-from PIL import Image, ImageDraw, ImageFont
 import datetime
 import os
+
+from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1080, 1600
 BG1 = (8, 12, 16)
@@ -77,7 +78,7 @@ def draw_chip(draw, text, xy, fill=(24, 36, 48), fg=(180, 255, 200), pad=(24, 14
     f = try_font(font_size)
     # Measure text bounding box relative to (0,0)
     left, top, right, bottom = draw.textbbox((0, 0), text, font=f)
-    tw, th = right - left, bottom - top
+    tw, th = int(right - left), int(bottom - top)
     x, y = xy
     chip_w = tw + pad[0] * 2
     chip_h = th + pad[1] * 2
@@ -101,7 +102,8 @@ def paste_icon_center(bg, icon_path, center_xy, target_size=260):
     Returns:
         Bounding box (x0, y0, x1, y1) del ícono pegado.
     """
-    icon = Image.open(icon_path).convert("RGBA")
+    with Image.open(icon_path, formats=["PNG"]) as source:
+        icon = source.convert("RGBA")
     w, h = icon.size
     if w >= h:
         new_w = target_size
@@ -118,20 +120,20 @@ def paste_icon_center(bg, icon_path, center_xy, target_size=260):
 
 
 def generate_trade_card_with_icons(
-        symbol="BNBUSDT",
-        side="Long",
-        leverage=10.0,
-        roi_pct=16.34,
-        entry_price=857.51,
-        current_price=871.60,
-        timeframe="4h",
-        bot_msg="Trade 100% automatizado.",
-        pos_icon=None,
-        neg_icon=None,
-        icon_size=260,
-        icon_center_factor=0.72,
-        outfile=None,
-        duration_text=None
+    symbol="BNBUSDT",
+    side="Long",
+    leverage=10.0,
+    roi_pct=16.34,
+    entry_price=857.51,
+    current_price=871.60,
+    timeframe="4h",
+    bot_msg="Trade 100% automatizado.",
+    pos_icon=None,
+    neg_icon=None,
+    icon_size=260,
+    icon_center_factor=0.72,
+    outfile=None,
+    duration_text=None,
 ):
     """Genera una tarjeta PNG con datos de un trade y un ícono positivo/negativo.
 
@@ -231,7 +233,7 @@ def generate_trade_card_with_icons(
     draw.text((64, footer_top + 100), bot_msg, font=text_font, fill=(255, 255, 255))
     draw.text((64, footer_top + 160), "Ejecución sin intervención humana.", font=text_font, fill=(200, 210, 220))
 
-    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    ts = datetime.datetime.now(datetime.UTC).astimezone().strftime("%Y-%m-%d %H:%M")
     draw.text((W - 280, H - 70), ts, font=try_font(28), fill=(160, 170, 180))
 
     # Watermark: similar to the chart, large, centered, rotated and subtle
@@ -242,7 +244,7 @@ def generate_trade_card_with_icons(
         tmp_img = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
         tmp_draw = ImageDraw.Draw(tmp_img)
         left, top, right, bottom = tmp_draw.textbbox((0, 0), wm_text, font=wm_font)
-        tw, th = right - left, bottom - top
+        tw, th = int(right - left), int(bottom - top)
         text_layer = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
         text_draw = ImageDraw.Draw(text_layer)
         # Very low alpha like matplotlib example (alpha ~0.08)
@@ -255,5 +257,5 @@ def generate_trade_card_with_icons(
     except Exception:
         pass
 
-    bg.save(outfile, quality=95)
+    bg.save(outfile, format="PNG")
     return outfile

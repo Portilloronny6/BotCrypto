@@ -1,6 +1,11 @@
-from typing import Dict, List, Optional
+import math
 import time
+
 from .models import Position
+
+type Counters = dict[str, int | float]
+type SymbolStats = dict[str, dict[str, Counters]]
+type TradeStats = dict[str, SymbolStats]
 
 
 class PositionManager:
@@ -8,15 +13,14 @@ class PositionManager:
 
     def __init__(self):
         """Inicializa contenedores de posiciones abiertas y métricas agregadas."""
-        self.positions: Dict[str, List[Position]] = {}
+        self.positions: dict[str, list[Position]] = {}
         # Estadísticas: {symbol: {tf: {side: {pos, neg, even}}}}
         # side ∈ {"long","short"}; tf es la temporalidad (p.ej. "1m")
-        self.stats: Dict[str, Dict[str, Dict[str, Dict[str, int]]]] = {}
+        self.stats: TradeStats = {}
 
-    def add(self, symbol: str, side: str, tp: Optional[float], sl: Optional[float],
-            meta: Optional[dict] = None) -> Position:
+    def add(self, symbol: str, side: str, tp: float | None, sl: float | None, meta: dict | None = None) -> Position:
         """Crea y almacena una nueva posición abierta con metadatos opcionales."""
-        p = Position(symbol=symbol.upper(), side=side, tp=tp, sl=sl, meta=meta)
+        p = Position(symbol=symbol.upper(), side=side, tp=tp, sl=sl, meta=meta if meta is not None else {})
         self.positions.setdefault(p.symbol, []).append(p)
         return p
 
@@ -28,7 +32,7 @@ class PositionManager:
                 return True
         return False
 
-    def get_open(self, symbol: str, interval: str) -> Optional[Position]:
+    def get_open(self, symbol: str, interval: str) -> Position | None:
         """Recupera la posición abierta asociada al par y timeframe solicitados."""
         symbol = symbol.upper()
         for p in self.positions.get(symbol, []):
@@ -36,26 +40,41 @@ class PositionManager:
                 return p
         return None
 
-    def list_open(self, symbol: Optional[str] = None) -> List[Position]:
+    def list_open(self, symbol: str | None = None) -> list[Position]:
         """Devuelve una lista de posiciones abiertas, opcionalmente filtradas por símbolo."""
         if symbol is not None:
             symbol = symbol.upper()
             return [p for p in self.positions.get(symbol, []) if p.open]
         # todas
-        out: List[Position] = []
+        out: list[Position] = []
         for lst in self.positions.values():
             out.extend([p for p in lst if p.open])
         return out
 
     # Motor de TPs parciales y trailing. Devuelve eventos para actuar (parciales/close)
-    def on_price(self, symbol: str, last: float, bid: Optional[float] = None, ask: Optional[float] = None) -> List[dict]:
+    def on_price(
+        self,
+        symbol: str,
+        last: float,
+        bid: float | None = None,
+        ask: float | None = None,
+        *,
+        execution_enabled: bool | None = None,
+    ) -> list[dict]:
         """Actualiza trailing, parciales y genera eventos según el último precio."""
         symbol = symbol.upper()
-        events: List[dict] = []
+        events: list[dict] = []
+        if not math.isfinite(last) or last <= 0:
+            return events
         for p in list(self.positions.get(symbol, [])):
             if not p.open:
                 continue
-            meta = p.meta or {}
+            start_event = len(events)
+            meta = dict(p.meta or {})
+            if meta.get("execution_unconfirmed"):
+                continue
+            if execution_enabled is not None and bool(meta.get("live")) != execution_enabled:
+                continue
             side = p.side
             # Datos base
             try:
@@ -65,7 +84,7 @@ class PositionManager:
             if entry <= 0:
                 continue
             try:
-                qty_init = float((meta or {}).get("qty") or (meta or {}).get("qty_init") or 0.0)
+                qty_init = float(meta.get("qty_init") or meta.get("qty") or 0.0)
             except Exception:
                 qty_init = 0.0
             # Si no conocemos qty, igual podemos notificar, pero no ejecutaremos parciales reales
@@ -74,8 +93,8 @@ class PositionManager:
             # Config por posición (permitir overrides por meta; si no, defaults razonables)
             tp1_pct = float((meta or {}).get("tp1_pct") or (meta or {}).get("TP1_PCT") or 0.02)
             tp2_pct = float((meta or {}).get("tp2_pct") or (meta or {}).get("TP2_PCT") or 0.05)
-            tp1_frac = float((meta or {}).get("tp1_frac") or 0.5)
-            tp2_frac = float((meta or {}).get("tp2_frac") or 0.25)
+            tp1_frac = float(meta.get("tp1_frac", 0.5))
+            tp2_frac = float(meta.get("tp2_frac", 0.25))
             trailing_type = str((meta or {}).get("trailing_type") or "percent").lower()
             trail_pct = float((meta or {}).get("trail_pct") or 0.015)
             chand_k = float((meta or {}).get("chandelier_k") or 3.0)
@@ -94,82 +113,54 @@ class PositionManager:
             trough = float((meta or {}).get("trough", entry))  # para short
             # Calcular retorno relativo
             ret = (last - entry) / entry if entry > 0 else 0.0
-            # 1) Disparos de TP parciales
-            def _do_partial(frac: float, label: str):
-                """Registra la ejecución de un parcial y su impacto en métricas."""
-                nonlocal qty_remain
-                q = 0.0
-                if qty_init > 0:
-                    q = max(0.0, min(qty_remain, qty_init * float(frac)))
-                # Actualizar remanente lógico
-                qty_remain = max(0.0, qty_remain - q) if q > 0 else qty_remain
-                # Calcular PnL bruto del parcial y tarifas estimadas (si fee_rate está disponible)
-                try:
-                    if side == 'long':
-                        pnl_part_bruto = (float(last) - float(entry)) * float(q)
-                    else:
-                        pnl_part_bruto = (float(entry) - float(last)) * float(q)
-                except Exception:
-                    pnl_part_bruto = 0.0
-                # Estimar tarifas proporcionales (apertura/cierre) para este parcial
-                try:
-                    fee_rate_val = float((meta or {}).get("fee_rate") or 0.0)
-                except Exception:
-                    fee_rate_val = 0.0
-                fee_open_part = 0.0
-                fee_close_part = 0.0
-                if fee_rate_val and fee_rate_val > 0 and q > 0:
-                    try:
-                        fee_open_part = float(entry) * float(q) * float(fee_rate_val)
-                        fee_close_part = float(last) * float(q) * float(fee_rate_val)
-                    except Exception:
-                        fee_open_part = 0.0
-                        fee_close_part = 0.0
-                fees_part_total = float(fee_open_part + fee_close_part)
-                # Acumular en meta (best-effort)
-                try:
-                    meta["partial_pnl_bruto"] = float(meta.get("partial_pnl_bruto", 0.0) or 0.0) + float(pnl_part_bruto)
-                    meta["partial_fees_open"] = float(meta.get("partial_fees_open", 0.0) or 0.0) + float(fee_open_part)
-                    meta["partial_fees_close"] = float(meta.get("partial_fees_close", 0.0) or 0.0) + float(fee_close_part)
-                    meta["partial_fees_total"] = float(meta.get("partial_fees_total", 0.0) or 0.0) + float(fees_part_total)
-                    meta["partial_qty_filled"] = float(meta.get("partial_qty_filled", 0.0) or 0.0) + float(q)
-                    meta["partial_count"] = int(meta.get("partial_count", 0) or 0) + (1 if q > 0 else 0)
-                except Exception:
-                    pass
-                ev = {
-                    "symbol": p.symbol,
-                    "type": "TP_PARTIAL",
-                    "side": side,
-                    "label": label,
-                    "price": float(last),
-                    "qty": float(q),
-                    "qty_remain": float(qty_remain),
-                    "market": market,
-                    "meta": meta,
-                    "pnl_part_bruto": float(pnl_part_bruto),
-                    "fees_part_open": float(fee_open_part),
-                    "fees_part_close": float(fee_close_part),
-                    "fees_part_total": float(fees_part_total),
-                }
-                events.append(ev)
-
-            if side == 'long' and (not tp1_done) and ret >= tp1_pct:
+            # Si un salto alcanza los dos objetivos, cada uno toma su fracción del tamaño inicial.
+            progress = ret if side == "long" else -ret
+            targets = []
+            if not tp1_done and progress >= tp1_pct:
                 tp1_done = True
-                _do_partial(tp1_frac, "TP1")
-            if side == 'long' and tp1_done and (not tp2_done) and ret >= tp2_pct:
+                targets.append(("TP1", tp1_frac))
+            if tp1_done and not tp2_done and progress >= tp2_pct:
                 tp2_done = True
-                _do_partial(tp2_frac, "TP2")
-            if side == 'short' and (not tp1_done) and ret <= -tp1_pct:
-                tp1_done = True
-                _do_partial(tp1_frac, "TP1")
-            if side == 'short' and tp1_done and (not tp2_done) and ret <= -tp2_pct:
-                tp2_done = True
-                _do_partial(tp2_frac, "TP2")
+                targets.append(("TP2", tp2_frac))
+            for label, fraction in targets:
+                qty = min(qty_remain, qty_init * fraction) if qty_init > 0 else 0.0
+                if fraction <= 0 or (qty_init > 0 and qty <= 0):
+                    continue
+                qty_remain = max(0.0, qty_remain - qty)
+                gross = (last - entry) * qty * (1 if side == "long" else -1)
+                rate = max(0.0, float(meta.get("fee_rate") or 0.0))
+                opening, closing = entry * qty * rate, last * qty * rate
+                for key, amount in (
+                    ("partial_pnl_bruto", gross),
+                    ("partial_fees_open", opening),
+                    ("partial_fees_close", closing),
+                    ("partial_fees_total", opening + closing),
+                    ("partial_qty_filled", qty),
+                ):
+                    meta[key] = float(meta.get(key) or 0.0) + amount
+                meta["partial_count"] = int(meta.get("partial_count") or 0) + int(qty > 0)
+                events.append(
+                    {
+                        "symbol": p.symbol,
+                        "type": "TP_PARTIAL",
+                        "side": side,
+                        "label": label,
+                        "price": last,
+                        "qty": qty,
+                        "qty_remain": qty_remain,
+                        "market": market,
+                        "meta": meta,
+                        "pnl_part_bruto": gross,
+                        "fees_part_open": opening,
+                        "fees_part_close": closing,
+                        "fees_part_total": opening + closing,
+                    }
+                )
 
             # 2) Actualizar picos para trailing y calcular stop según régimen solicitado
             had_tp1 = bool((meta or {}).get("tp1_done", False))
             try:
-                prev_trail = float((meta or {}).get("trail_stop"))
+                prev_trail = float(meta["trail_stop"]) if meta.get("trail_stop") is not None else None
             except Exception:
                 prev_trail = None
             try:
@@ -181,7 +172,7 @@ class PositionManager:
             except Exception:
                 be_level = None
 
-            if side == 'long':
+            if side == "long":
                 if last > peak:
                     peak = last
                 # Leer parámetros configurables desde meta (con defaults)
@@ -204,10 +195,14 @@ class PositionManager:
                     trail_stop = float(ema55_entry) * (1.0 - float(ema_pre))
                 else:
                     # Post-TP1 (o sin ema55 disponible): usar trailing por % y anclar a BE
-                    be_lvl = float(entry) * (1.0 + float(be_off)) if tp1_done else (be_level if be_level is not None else None)
-                    if trailing_type == 'percent':
+                    be_lvl = (
+                        float(entry) * (1.0 + float(be_off))
+                        if tp1_done
+                        else (be_level if be_level is not None else None)
+                    )
+                    if trailing_type == "percent":
                         trail_stop = peak * (1.0 - float(trail_pct))
-                    elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
+                    elif trailing_type == "chandelier" and atr_entry is not None and atr_entry > 0:
                         trail_stop = peak - float(chand_k) * float(atr_entry)
                     # Clamp al BE para no aflojar
                     if be_lvl is not None:
@@ -225,7 +220,7 @@ class PositionManager:
                 if trail_stop is not None:
                     # Usar BID para evaluar stop en LONG cuando esté disponible (evita prints del last)
                     cmp_price = float(bid) if (bid is not None) else float(last)
-                    spot_pre_tp1 = (market != 'linear') and (not reached_tp1)
+                    spot_pre_tp1 = (market != "linear") and (not reached_tp1)
                     # STOP
                     if (not spot_pre_tp1) and cmp_price <= trail_stop:
                         ev = {
@@ -238,7 +233,6 @@ class PositionManager:
                             "market": market,
                             "meta": meta,
                         }
-                        qty_remain = 0.0
                         events.append(ev)
                     else:
                         eps = 1e-9
@@ -295,10 +289,14 @@ class PositionManager:
                     trail_stop = float(ema55_entry) * (1.0 + float(ema_pre))
                 else:
                     # Post-TP1: trailing % anclado a BE (no aflojar por encima de BE)
-                    be_lvl = float(entry) * (1.0 - float(be_off)) if tp1_done else (be_level if be_level is not None else None)
-                    if trailing_type == 'percent':
+                    be_lvl = (
+                        float(entry) * (1.0 - float(be_off))
+                        if tp1_done
+                        else (be_level if be_level is not None else None)
+                    )
+                    if trailing_type == "percent":
                         trail_stop = trough * (1.0 + float(trail_pct))
-                    elif trailing_type == 'chandelier' and atr_entry is not None and atr_entry > 0:
+                    elif trailing_type == "chandelier" and atr_entry is not None and atr_entry > 0:
                         trail_stop = trough + float(chand_k) * float(atr_entry)
                     # Para short, no permitir aflojar por encima de BE; mantener el mínimo con BE
                     if be_lvl is not None:
@@ -315,7 +313,7 @@ class PositionManager:
                 if trail_stop is not None:
                     # Usar ASK para evaluar stop en SHORT cuando esté disponible
                     cmp_price = float(ask) if (ask is not None) else float(last)
-                    spot_pre_tp1 = (market != 'linear') and (not reached_tp1)
+                    spot_pre_tp1 = (market != "linear") and (not reached_tp1)
                     if (not spot_pre_tp1) and cmp_price >= trail_stop:
                         ev = {
                             "symbol": p.symbol,
@@ -327,7 +325,6 @@ class PositionManager:
                             "market": market,
                             "meta": meta,
                         }
-                        qty_remain = 0.0
                         events.append(ev)
                     else:
                         eps = 1e-9
@@ -368,7 +365,7 @@ class PositionManager:
                         be_off = float((meta or {}).get("be_offset_pct", 0.002))
                     except Exception:
                         be_off = 0.002
-                    if side == 'long':
+                    if side == "long":
                         be_val = float(entry) * (1.0 + float(be_off))
                     else:
                         be_val = float(entry) * (1.0 - float(be_off))
@@ -392,16 +389,39 @@ class PositionManager:
                 # Mantener qty alineada al remanente para cálculos de fees/pnl en cierre
                 meta["qty"] = qty_remain
             p.meta = meta
-            # Ensure TP partial events carry freshest meta (e.g., updated trail_stop)
-            try:
-                for _ev in events:
-                    if (_ev.get("type") == "TP_PARTIAL") and (_ev.get("symbol") == p.symbol):
-                        _ev["meta"] = meta
-            except Exception:
-                pass
+            # No sobrescribir los eventos de otra temporalidad del mismo símbolo.
+            for event in events[start_event:]:
+                event["meta"] = meta
         return events
 
-    def close(self, symbol: str, interval: str, exit_price: float, closed_at: Optional[int] = None) -> Optional[dict]:
+    @staticmethod
+    def reconcile_partial(ev: dict) -> None:
+        """Ajusta el parcial proyectado al tamaño y precio realmente ejecutados."""
+        meta = ev["meta"]
+        order = ev.get("order") or {}
+        qty = float(order.get("qty") or 0) if order.get("executed") else 0.0
+        price = float(order.get("price") or ev["price"])
+        entry = float(meta["entry"])
+        rate = float(meta.get("fee_rate") or 0)
+        difference = ev["qty"] - qty
+        meta["qty_remain"] = meta["qty"] = max(0.0, meta["qty_remain"] + difference)
+        meta["partial_qty_filled"] -= difference
+        if not qty and ev["qty"] > 0:
+            meta["partial_count"] -= 1
+        gross = (price - entry) * qty * (1 if ev["side"] == "long" else -1)
+        opening = entry * qty * rate
+        closing = float(order["fee_close"]) if order.get("fee_close") is not None else price * qty * rate
+        for key, event_key, actual in (
+            ("partial_pnl_bruto", "pnl_part_bruto", gross),
+            ("partial_fees_open", "fees_part_open", opening),
+            ("partial_fees_close", "fees_part_close", closing),
+            ("partial_fees_total", "fees_part_total", opening + closing),
+        ):
+            meta[key] += actual - ev[event_key]
+            ev[event_key] = actual
+        ev.update(qty=qty, price=price, qty_remain=order.get("remaining", ev["qty_remain"] + difference))
+
+    def close(self, symbol: str, interval: str, exit_price: float, closed_at: int | None = None) -> dict | None:
         """Cierra la posición abierta para symbol+interval y retorna evento de cierre.
 
         Calcula PnL bruto y neto (descontando comisiones estimadas) y clasifica el resultado.
@@ -416,32 +436,17 @@ class PositionManager:
         entry = float(meta.get("entry") or 0.0)
         side = p.side
         # PnL bruto por unidad (precio)
-        if side == 'long':
+        if side == "long":
             pnl_bruto = float(exit_price) - entry
         else:
             pnl_bruto = entry - float(exit_price)
-        # Cantidades y comisiones
-        try:
-            qty = float((meta or {}).get("qty") or 0.0)
-        except Exception:
-            qty = 0.0
-        # Fallback seguro: usar qty_remain o qty_init si qty<=0
-        try:
-            qty_remain = float((meta or {}).get("qty_remain") or 0.0)
-        except Exception:
-            qty_remain = 0.0
-        try:
-            qty_init = float((meta or {}).get("qty_init") or 0.0)
-        except Exception:
-            qty_init = 0.0
-        # Guardar referencia del remanente previo al cierre para auditoría
-        qty_remain_before = qty_remain
-        qty_effective = qty if qty > 0 else (qty_remain if qty_remain > 0 else (qty_init if qty_init > 0 else 0.0))
-        # Offline fallback: si no hay qty conocida, asumir 1 unidad y no aplicar comisiones
-        offline = False
-        if qty_effective <= 0.0:
+        # El remanente cero es válido cuando los parciales cubrieron el 100%.
+        qty_init = float(meta.get("qty_init") or meta.get("qty") or 0)
+        qty_effective = float(meta.get("qty_remain", meta.get("qty", qty_init)) or 0)
+        qty_remain_before = qty_effective
+        offline = qty_effective <= 0 and qty_init <= 0
+        if offline:
             qty_effective = 1.0
-            offline = True
         try:
             fee_rate = float((meta or {}).get("fee_rate") or 0.0)
         except Exception:
@@ -465,8 +470,13 @@ class PositionManager:
             real_fee_close = 0.0
         est_open = float(entry * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
         est_close = float(float(exit_price) * qty_effective * fee_rate) if (qty_effective > 0 and fee_rate > 0) else 0.0
-        fee_open = real_fee_open if real_fee_open > 0 else est_open
-        fee_close = real_fee_close if real_fee_close > 0 else est_close
+        # La comisión real de apertura ya incluye la cantidad inicial completa.
+        fee_open = (
+            real_fee_open if meta.get("fees_open") is not None else est_open + float(meta.get("partial_fees_open") or 0)
+        )
+        fee_close = (real_fee_close if meta.get("fees_close") is not None else est_close) + float(
+            meta.get("partial_fees_close") or 0
+        )
         fees_total = float(fee_open + fee_close)
         # PnL bruto del último tramo (qty remanente)
         pnl_total_bruto = float(pnl_bruto * qty_effective)
@@ -479,11 +489,8 @@ class PositionManager:
         except Exception:
             partial_pnl_bruto = 0.0
         pnl_bruto_acumulado = float(pnl_total_bruto + partial_pnl_bruto)
-        # Si las tarifas de parciales fueron acumuladas explícitamente, no sumarlas aquí para evitar doble conteo;
-        # fees_total ya refleja el modelo anterior (fees_open + fees_close). Si en el futuro se usan partial_fees_total,
-        # deberían integrarse en fees_close o fees_open, no sumarse aparte aquí.
         pnl_ex_fees = float(pnl_bruto_acumulado - fees_total)
-        # Funding (futuros): positivo = gasto, negativo = rebaja
+        # Funding firmado según el flujo recibido de Bybit.
         funding = 0.0
         try:
             f = (meta or {}).get("funding_usdt")
@@ -495,8 +502,12 @@ class PositionManager:
         pnl_neto = float(pnl_ex_fees + funding)
         # actualizar estadísticas por símbolo/TF/lado (acumular neto para "número real")
         tf = str((meta or {}).get("interval") or interval or "ALL")
-        side_key = 'long' if side == 'long' else 'short'
-        bucket = self.stats.setdefault(symbol, {}).setdefault(tf, {}).setdefault(side_key, {"pos": 0, "neg": 0, "even": 0, "pnl": 0.0})
+        side_key = "long" if side == "long" else "short"
+        bucket = (
+            self.stats.setdefault(symbol, {})
+            .setdefault(tf, {})
+            .setdefault(side_key, {"pos": 0, "neg": 0, "even": 0, "pnl": 0.0})
+        )
         # Clasificar por PnL NETO final (con funding). Usa un epsilon para valores casi cero.
         eps = 1e-9
         if pnl_neto > eps:
@@ -557,17 +568,18 @@ class PositionManager:
         p.meta = meta
         return event
 
-    def get_stats(self, symbol: Optional[str] = None) -> Dict[str, Dict[str, Dict[str, Dict[str, int]]]]:
+    def get_stats(self, symbol: str | None = None) -> TradeStats:
         """Devuelve estadísticas de Pos/Neg/Even por símbolo, TF y lado.
 
         Estructura: {symbol: {tf: {side: {pos,neg,even}}}}
         - side ∈ {"long","short"}
         """
-        def _safe_bucket(d: Dict[str, Dict[str, Dict[str, int]]]) -> Dict[str, Dict[str, Dict[str, int]]]:
+
+        def _safe_bucket(d: SymbolStats) -> SymbolStats:
             """Limpia estructuras anidadas convirtiendo valores a tipos numéricos estándar."""
-            out: Dict[str, Dict[str, Dict[str, int]]] = {}
+            out: SymbolStats = {}
             for tf, sides in (d or {}).items():
-                tf_dict: Dict[str, Dict[str, int]] = {}
+                tf_dict: dict[str, Counters] = {}
                 if isinstance(sides, dict):
                     for side, vals in sides.items():
                         if not isinstance(vals, dict):

@@ -1,4 +1,6 @@
-from decimal import Decimal, ROUND_DOWN, ROUND_UP, InvalidOperation
+import time
+from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
+from typing import Any
 
 
 def _fmt_num(x):
@@ -41,10 +43,10 @@ def round_to_tick(value: float | str | Decimal, tick_size: float | str | Decimal
         step = Decimal(str(tick_size))
         if step <= 0:
             return float(v)
-        q = (v / step)
-        if mode == 'down':
+        q = v / step
+        if mode == "down":
             q = q.to_integral_value(rounding=ROUND_DOWN)
-        elif mode == 'up':
+        elif mode == "up":
             q = q.to_integral_value(rounding=ROUND_UP)
         else:  # nearest
             q = q.to_integral_value()  # bankers rounding; suficiente para presentación
@@ -62,12 +64,12 @@ def count_decimals_from_str(x: str | float | Decimal) -> int:
     """
     try:
         s = str(x)
-        if 'e' in s or 'E' in s:
+        if "e" in s or "E" in s:
             # normalizar notación científica
             d = Decimal(s).normalize()
-            s = format(d, 'f')
-        if '.' in s:
-            return len(s.split('.')[1].rstrip('0'))
+            s = format(d, "f")
+        if "." in s:
+            return len(s.split(".")[1].rstrip("0"))
         return 0
     except Exception:
         return 0
@@ -115,12 +117,7 @@ def normalize_ts_ms(ts: float | int | None) -> int | None:
     return t * 1000 if t < 10_000_000_000 else t
 
 
-# --- Helpers añadidos para reutilización en app.py y telegram.py ---
-import time
-from typing import Optional, Dict, Any
-
-
-def adx_trend_arrow(trend: str) -> str:
+def adx_trend_arrow(trend: str | None) -> str:
     """Mapea un carácter de tendencia ADX a una flecha usada en UI.
 
     '+' → ' ↗', '-' → ' ↘', '≈' → ' ➖', otro → '' (cadena vacía).
@@ -129,16 +126,16 @@ def adx_trend_arrow(trend: str) -> str:
     try:
         t = str(trend)
     except Exception:
-        t = ''
+        t = ""
     arrow_map = {
-        '+': ' ↗',
-        '-': ' ↘',
-        '≈': ' ➖',
+        "+": " ↗",
+        "-": " ↘",
+        "≈": " ➖",
     }
-    return arrow_map.get(t, '')
+    return arrow_map.get(t, "")
 
 
-def ts_to_str(ts: Optional[int]) -> Optional[str]:
+def ts_to_str(ts: int | None) -> str | None:
     """Convierte timestamp (s o ms) a string 'YYYY-MM-DD HH:MM' en hora local.
 
     Retorna None si no es convertible.
@@ -149,13 +146,15 @@ def ts_to_str(ts: Optional[int]) -> Optional[str]:
         t = int(ts)
         if t > 10_000_000_000:  # ms → s
             t //= 1000
-        return time.strftime('%Y-%m-%d %H:%M', time.localtime(t))
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
     except Exception:
         return None
 
 
-def fmt_duration(sec: Optional[int]) -> Optional[str]:
+def fmt_duration(sec: int | None) -> str | None:
     """Formatea una duración en segundos como 'Xd Yh Zm' / 'Yh Zm' / 'Zm'."""
+    if sec is None:
+        return None
     try:
         s = int(sec)
         if s < 0:
@@ -172,21 +171,21 @@ def fmt_duration(sec: Optional[int]) -> Optional[str]:
         return None
 
 
-def fmt_ws_status(d: Dict[str, Any]) -> str:
+def fmt_ws_status(d: dict[str, Any]) -> str:
     """Formatea un dict de estado WS a una cadena compacta.
 
     Replica el formato usado en App.get_ws_statuses_text().
     """
     if not isinstance(d, dict):
-        return '{}'
+        return "{}"
     parts: list[str] = []
     try:
-        conn = '✅' if d.get('connected') else '❌'
-        healthy = d.get('healthy')
-        hl = '🟢' if healthy else ('🟡' if healthy is None else '🔴')
-        rc = d.get('reconnects')
-        lm = d.get('last_message_ago')
-        lp = d.get('last_pong_ago')
+        conn = "✅" if d.get("connected") else "❌"
+        healthy = d.get("healthy")
+        hl = "🟢" if healthy else ("🟡" if healthy is None else "🔴")
+        rc = d.get("reconnects")
+        lm = d.get("last_message_ago")
+        lp = d.get("last_pong_ago")
         parts.append(f"conn={conn}")
         if healthy is not None:
             parts.append(f"health={hl}")
@@ -198,44 +197,42 @@ def fmt_ws_status(d: Dict[str, Any]) -> str:
             parts.append(f"pong_ago={lp}s")
     except Exception:
         pass
-    return ' '.join(parts) if parts else '{}'
+    return " ".join(parts) if parts else "{}"
 
 
 # Perfiles de dependencias MTF (solo perfiles; no hay dependencias legacy)
 
-# Perfil ligero: 15m depende de 1h y 4h
+# Perfil ligero: 15m depende de 1h
 PROFILE_LIGHT = {
-    '15m': ['1h'],
+    "15m": ["1h"],
 }
 
 # Perfil intradía: validaciones más estrictas con 12h y 1d
 PROFILE_INTRADAY = {
-    '15m': ['1h', '4h'],
-    '1h': ['4h', '12h'],
+    "15m": ["1h", "4h"],
+    "1h": ["4h", "12h"],
 }
 
 # Perfil swing: entradas en 4h validadas por 12h y 1d; 1d por 1w
 PROFILE_SWING = {
-    '4h': ['12h'],
-    '1d': ['1w'],
+    "4h": ["12h"],
+    "1d": ["1w"],
 }
 
-PROFILE_TEST = {
-    '1m': []
-}
+PROFILE_TEST = {"1m": []}
 
 # Catálogo de perfiles
 DEPENDENCY_PROFILES = {
-    'Light': PROFILE_LIGHT,
-    'Intraday': PROFILE_INTRADAY,
-    'Swing': PROFILE_SWING,
-    'Pruebas (no usar)': PROFILE_TEST,
+    "Light": PROFILE_LIGHT,
+    "Intraday": PROFILE_INTRADAY,
+    "Swing": PROFILE_SWING,
+    "Pruebas (no usar)": PROFILE_TEST,
 }
 
 # Etiquetas con íconos para mostrar en UI (no cambiar claves internas)
 DEPENDENCY_PROFILE_DISPLAY = {
-    'Light': '💡 Light',
-    'Intraday': '⚡️ Intraday',
-    'Swing': '🕰️ Swing',
-    'Pruebas (no usar)': '🧪 Pruebas (no usar)',
+    "Light": "💡 Light",
+    "Intraday": "⚡️ Intraday",
+    "Swing": "🕰️ Swing",
+    "Pruebas (no usar)": "🧪 Pruebas (no usar)",
 }

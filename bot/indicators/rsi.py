@@ -4,7 +4,6 @@ Mantiene promedios exponenciales de ganancias y pérdidas para calcular RSI.
 """
 
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass
@@ -20,10 +19,10 @@ class RSIWilderState:
     """
 
     period: int = 14
-    avg_gain: Optional[float] = None
-    avg_loss: Optional[float] = None
-    last_close: Optional[float] = None
-    value: Optional[float] = None
+    avg_gain: float | None = None
+    avg_loss: float | None = None
+    last_close: float | None = None
+    value: float | None = None
 
     def update(self, close: float) -> float:
         """Actualiza el RSI con un nuevo precio de cierre.
@@ -41,7 +40,7 @@ class RSIWilderState:
         gain = max(change, 0.0)
         loss = max(-change, 0.0)
         a = 1 / self.period
-        if self.avg_gain is None:
+        if self.avg_gain is None or self.avg_loss is None:
             self.avg_gain = gain
             self.avg_loss = loss
         else:

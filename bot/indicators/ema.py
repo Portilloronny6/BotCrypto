@@ -4,7 +4,6 @@ Mantiene el último valor de EMA y lo actualiza con cada nuevo precio.
 """
 
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass
@@ -16,7 +15,7 @@ class EMAState:
         period: Período de la EMA.
     """
 
-    value: Optional[float] = None
+    value: float | None = None
     period: int = 21
 
     def update(self, price: float) -> float:
