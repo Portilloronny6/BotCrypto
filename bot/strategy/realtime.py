@@ -4,20 +4,39 @@ Notas de diseño:
 - Estado incremental por indicador para minimizar uso de memoria y CPU.
 - Historiales circulares (deque) limitados a 200 velas para análisis de régimen.
 - Exposición de instantáneas (last_condition) para auditoría y telemetría.
-- Sin cambios funcionales respecto a la lógica original; solo mejoras de estructura
-  y documentación para mayor mantenibilidad.
+- Cálculo vectorizado del régimen a partir de 100 velas cerradas.
 """
 
 from collections import deque
 from dataclasses import dataclass
-from statistics import mean
 from typing import TypeGuard
+
+import numpy as np
+from numpy.typing import NDArray
 
 from bot.indicators.adx import ADXState
 from bot.indicators.atr import ATRState
 from bot.indicators.ema import EMAState
 from bot.indicators.lazybear import LazyBearState
 from bot.utils.helpers import adx_trend_char, price_section
+
+
+def _as_array(history: deque[float]) -> NDArray[np.float64]:
+    """Convierte la ventana directamente desde el deque, sin una lista intermedia."""
+    return np.fromiter(history, dtype=np.float64, count=len(history))
+
+
+def _ratio(mask: NDArray[np.bool_], total: int) -> float:
+    # Usar el redondeo de float de Python también en las proporciones, p. ej. 26/160.
+    return int(np.count_nonzero(mask)) / total
+
+
+def _window_mean(values: NDArray[np.float64]) -> float:
+    """Corrige el error de redondeo de la media cerca de los umbrales de régimen."""
+    if not values.size:
+        return 0.0
+    avg = float(values.mean())
+    return avg + float((values - avg).mean())
 
 
 @dataclass(frozen=True)
@@ -105,85 +124,60 @@ class StrategyRT:
         """Activa o desactiva el modo estricto LazyBear para este timeframe."""
         self.strict_entry_lb = bool(v)
 
-    def _linreg_slope(self, values):
-        """Calcula pendiente de regresión lineal para una serie de valores."""
-        n = len(values)
-        if n < 2:
-            return 0.0
-        x_mean = (n - 1) / 2
-        y_mean = mean(values)
-        num = sum((i - x_mean) * (v - y_mean) for i, v in enumerate(values))
-        den = sum((i - x_mean) ** 2 for i in range(n))
-        return 0.0 if den == 0 else num / den
-
     def _hh_hl_score(self, highs, lows, pivot: int = 2) -> int:
-        """Evalúa predominancia de Higher Highs/Higher Lows sobre la ventana."""
+        """Puntúa la evolución de máximos y mínimos estrictos entre sus vecinos."""
         n = len(highs)
         if n < pivot * 2 + 3:
             return 0
-        ph, pl = [], []
-        for i in range(pivot, n - pivot):
-            if all(highs[i] > highs[i - k] for k in range(1, pivot + 1)) and all(
-                highs[i] > highs[i + k] for k in range(1, pivot + 1)
-            ):
-                ph.append(highs[i])
-            if all(lows[i] < lows[i - k] for k in range(1, pivot + 1)) and all(
-                lows[i] < lows[i + k] for k in range(1, pivot + 1)
-            ):
-                pl.append(lows[i])
-        score = 0
-        for arr in (ph, pl):
-            for j in range(1, len(arr)):
-                if arr[j] > arr[j - 1]:
-                    score += 1
-                elif arr[j] < arr[j - 1]:
-                    score -= 1
-        return score
+
+        def score(history, compare) -> int:
+            values = _as_array(history)
+            center = values[pivot : n - pivot]
+            mask = np.ones(center.size, dtype=bool)
+            for offset in range(1, pivot + 1):
+                mask &= compare(center, values[pivot - offset : n - pivot - offset])
+                mask &= compare(center, values[pivot + offset : n - pivot + offset])
+            return int(np.sign(np.diff(center[mask])).sum())
+
+        return score(highs, np.greater) + score(lows, np.less)
 
     def _analyze_regime(self) -> dict | None:
         """Clasifica el régimen de mercado (UP/DOWN/RANGE/TRANSITION)."""
         n = len(self.hist_close)
         if n < 100:
             return None
-        closes = list(self.hist_close)
-        highs = list(self.hist_high)
-        lows = list(self.hist_low)
-        ema10 = list(self.ema10_hist)
-        ema55 = list(self.ema55_hist)
-        adx = list(self.adx_hist_long)
-        atr = list(self.atr_hist)
-
-        price_avg = mean(closes) if closes else 0.0
+        closes = _as_array(self.hist_close)
+        price_avg = _window_mean(closes)
         if price_avg == 0:
             return None
 
-        def safe_ratio(cond):
-            """Cuenta la fracción de elementos que cumplen la condición dada."""
-            return sum(1 for i in range(n) if cond(i)) / n
-
-        above_both = safe_ratio(
-            lambda i: i < len(ema10) and i < len(ema55) and closes[i] > ema10[i] and closes[i] > ema55[i]
-        )
-        below_both = safe_ratio(
-            lambda i: i < len(ema10) and i < len(ema55) and closes[i] < ema10[i] and closes[i] < ema55[i]
-        )
-        ema10_above_ema55 = safe_ratio(lambda i: i < len(ema10) and i < len(ema55) and ema10[i] > ema55[i])
+        ema10 = _as_array(self.ema10_hist)
+        ema55 = _as_array(self.ema55_hist)
+        # Si falta alguna muestra, el denominador sigue siendo la ventana completa.
+        common = min(n, ema10.size, ema55.size)
+        prices, fast, slow = closes[:common], ema10[:common], ema55[:common]
+        above_both = _ratio((prices > fast) & (prices > slow), n)
+        below_both = _ratio((prices < fast) & (prices < slow), n)
+        ema10_above_ema55 = _ratio(fast > slow, n)
         between_emas = max(0.0, 1.0 - (above_both + below_both))
 
-        lr_slope_norm = self._linreg_slope(closes) / price_avg
-        if len(ema55) >= 2:
-            ema55_slope_norm = mean(ema55[i] - ema55[i - 1] for i in range(1, len(ema55))) / price_avg
-        else:
-            ema55_slope_norm = 0.0
+        x = np.arange(n, dtype=np.float64) - (n - 1) / 2
+        # El signo decide la puntuación. La suma compensada de Python conserva el cero en series simétricas.
+        numerator = sum((x * (closes - price_avg)).tolist())
+        lr_slope_norm = numerator / float(x @ x) / price_avg
+        # La suma de los cambios consecutivos es la diferencia entre ambos extremos.
+        ema55_slope_norm = float(ema55[-1] - ema55[0]) / (ema55.size - 1) / price_avg if ema55.size > 1 else 0.0
 
-        adx_mean = mean(adx) if adx else 0.0
-        adx_up_ratio = (
-            sum(1 for i in range(2, len(adx)) if adx[i] > adx[i - 1] > adx[i - 2]) / max(1, len(adx) - 2)
-            if len(adx) >= 3
-            else 0.0
-        )
-        atr_pct_mean = mean(a / c for a, c in zip(atr, closes, strict=False) if c > 0) if atr else 0.0
-        hh_hl = self._hh_hl_score(highs, lows, pivot=2)
+        adx = _as_array(self.adx_hist_long)
+        adx_mean = _window_mean(adx)
+        rising = adx[1:] > adx[:-1]
+        adx_up_ratio = _ratio(rising[1:] & rising[:-1], max(1, adx.size - 2))
+
+        atr = _as_array(self.atr_hist)[:n]
+        atr_prices = closes[: atr.size]
+        valid = atr_prices > 0
+        atr_pct_mean = _window_mean(atr[valid] / atr_prices[valid])
+        hh_hl = self._hh_hl_score(self.hist_high, self.hist_low)
 
         up = down = rng = 0
         thr_ratio_main = 0.60

@@ -40,6 +40,7 @@ from bot.notify.media import render_png
 from bot.positions.manager import TradeStats
 from bot.positions.models import Position
 from bot.rest.bybit_rest import fetch_ohlcv, tls_context
+from bot.spot import DEFAULT_MIN_SALE_USDT, MIN_SPOT_ENTRY_USDT, entry_usdt
 from bot.utils.generate_candle_chart import generate_candle_chart
 from bot.utils.generate_trade_cards import generate_trade_card_with_icons
 from bot.utils.helpers import _fmt_num, adx_trend_arrow, fmt_duration, round_to_tick, ts_to_str
@@ -655,9 +656,11 @@ class TelegramNotifier:
                     else:
                         tp1_price = e * (1.0 + tp1_pct)
                         tp2_price = e * (1.0 + tp2_pct)
-                    lines.append(
-                        f"🎯 TP1: {_fmt_num(tp1_price)} {'✅' if tp1_done else '➖'}\n🎯 TP2: {_fmt_num(tp2_price)} {'✅' if tp2_done else '➖'}"
-                    )
+                    for label, price, done in (("TP1", tp1_price, tp1_done), ("TP2", tp2_price, tp2_done)):
+                        status = "✅" if done else "➖"
+                        if meta.get(f"{label.lower()}_held"):
+                            status = "alcanzado, sin venta por el mínimo"
+                        lines.append(f"🎯 {label}: {_fmt_num(price)} {status}")
                 trail_final = (meta or {}).get("trail_stop")
                 if trail_final is not None:
                     with contextlib.suppress(Exception):
@@ -763,18 +766,26 @@ class TelegramNotifier:
         lines.append(f"• Fuente de capital: <b>{source}</b>")
         qty = float(settings.get("order_qty", 0))
         usd = float(settings.get("order_usd", 0))
+        if mkt == "spot":
+            lines.append(f"• Entrada mínima en pares USDT: <b>{MIN_SPOT_ENTRY_USDT} USDT</b>")
         if qty > 0:
             lines.append(f"• Cantidad fija: <b>{qty:g} en moneda base</b>")
         elif usd > 0:
             lines.append(f"• Importe fijo: <b>{usd:g} USDT</b>")
+            if mkt == "spot" and usd < MIN_SPOT_ENTRY_USDT:
+                lines.append(f"• Compra ajustada al mínimo: <b>{MIN_SPOT_ENTRY_USDT} USDT</b>")
         else:
             notional = effective_total * pct * (lev if mkt == "linear" else 1)
+            if mkt == "spot" and notional > 0:
+                notional = float(entry_usdt(notional))
             lines.extend(
                 [
                     f"• Por operación: <b>{pct_label}</b>",
                     f"• Nocional estimado: <b>{notional:.4f} USDT</b>",
                 ]
             )
+        if mkt == "spot" and is_fake_active and fake_cap_cfg < MIN_SPOT_ENTRY_USDT:
+            lines.append("⚠️ Saldo ficticio insuficiente para abrir una posición spot en USDT.")
         lines.extend(
             [
                 f"• Mercado actual: <b>{market_name}</b>",
@@ -6257,6 +6268,15 @@ class TelegramNotifier:
         #     pass
         lines.append(f"• 🎯 TP1: al {sgn}{disp_tp1_pct * 100:.2f}% el {tp1_frac * 100:.0f}% → {tp1_txt}")
         lines.append(f"• 🎯 TP2: al {sgn}{disp_tp2_pct * 100:.2f}% el {tp2_frac * 100:.0f}% → {tp2_txt}")
+        if "spot_lot" in meta:
+            lot = meta["spot_lot"]
+            minimum = lot.get("minOrderAmt") or lot.get("minNotionalValue") or DEFAULT_MIN_SALE_USDT
+            if meta.get("quote_usdt"):
+                lines.append(f"• Importe solicitado: <b>{float(meta['quote_usdt']):g} USDT</b>")
+            lines.append(
+                f"• Si la venta o su remanente no alcanza {minimum} USDT, se conserva para el cierre. "
+                "TP1 activa el seguimiento aunque se omita el parcial."
+            )
         if trailing_type == "percent":
             lines.append(f"• 🏹 Trailing: Stop inicial {trail_txt}")
         else:

@@ -10,6 +10,8 @@ from uuid import uuid4
 from pybit.exceptions import InvalidRequestError
 from pybit.unified_trading import HTTP
 
+from bot.spot import entry_usdt, is_spot_usdt
+
 
 class BybitTrader:
     """Cliente REST de Bybit V5 para spot y contratos lineales de cuentas unificadas."""
@@ -832,11 +834,12 @@ class BybitTrader:
             "closed": len({leg["src_side"] for leg in legs}) if result["remaining"] == 0 else 0,
         }
 
-    def place_market_order(self, symbol: str, side: str, qty: float) -> dict:
+    def place_market_order(self, symbol: str, side: str, qty: float, *, quote_amount: Decimal | None = None) -> dict:
         """Crea una orden MARKET (apertura) respetando los pasos de cantidad por instrumento.
 
         - Para category=linear: usa qty en contratos/coin, ajustada a qtyStep/stepSize.
-        - Para category=spot: usa qty de la moneda base (marketUnit=baseCoin), ajustada a qtyStep.
+        - Las compras spot contra USDT requieren el presupuesto en moneda cotizada.
+        - Las ventas usan la cantidad base, sin el mínimo de compra.
         """
         side_u = str(side or "").upper()
         if side_u not in ("BUY", "SELL"):
@@ -846,6 +849,9 @@ class BybitTrader:
 
         cat = str(self.category).lower()
         sym = str(symbol or "").upper()
+        buy_usdt = side_u == "BUY" and is_spot_usdt(cat, sym)
+        if buy_usdt != (quote_amount is not None):
+            raise ValueError("El presupuesto en USDT solo corresponde a una compra spot contra USDT")
 
         lot = self._get_instrument_info(sym)["lotSizeFilter"]
         q_out = self.market_quantity(lot, qty)
@@ -873,6 +879,10 @@ class BybitTrader:
             self._log.debug("Bybit place_order MARKET resp: %s", resp)
             return resp
         elif cat == "spot":
+            if quote_amount is not None:
+                # Fijar exactamente el gasto pedido evita bajar de 10 USDT al
+                # redondear las unidades de BTC o al cambiar el precio de referencia.
+                q_out = entry_usdt(quote_amount, lot)
             req = {
                 "category": "spot",
                 "symbol": sym,
@@ -880,9 +890,10 @@ class BybitTrader:
                 "orderType": "Market",
                 "orderLinkId": uuid4().hex,
                 "qty": format(q_out, "f"),
-                "marketUnit": "baseCoin",
+                "marketUnit": "quoteCoin" if buy_usdt else "baseCoin",
+                "isLeverage": 0,
             }
-            self._log.info("Placing SPOT MARKET %s %s qty=%s (baseCoin)", sym, side_u, req["qty"])
+            self._log.info("Placing SPOT MARKET %s %s qty=%s (%s)", sym, side_u, req["qty"], req["marketUnit"])
             resp = self._call(self._http.place_order, **req)
             self._log.debug("SPOT MARKET place_order resp: %s", resp)
             return resp

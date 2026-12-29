@@ -34,6 +34,7 @@ from bot.rest.bybit_rest import (
 )
 from bot.rest.bybit_trader import BybitTrader
 from bot.rest.executions import liquidity, quote_fees, record_fill
+from bot.spot import MIN_SPOT_ENTRY_USDT, entry_usdt, is_spot_usdt
 from bot.strategy.realtime import StrategyRT
 from bot.utils.helpers import DEPENDENCY_PROFILE_DISPLAY, DEPENDENCY_PROFILES, count_decimals_from_str, fmt_ws_status
 from bot.utils.logging import setup_logging
@@ -899,6 +900,7 @@ class App:
             "futures_margin_actual": actual_margin,
             "order_qty": self.cfg.order_qty,
             "order_usd": self.cfg.order_usd,
+            "spot_entry_min_usdt": MIN_SPOT_ENTRY_USDT,
             "execute_orders": exec_on,
             # Capital ficticio (paper)
             "fake_capital_usdt": fake_cap,
@@ -1283,62 +1285,48 @@ class App:
             log.warning("No se pudo consultar el historial de Bybit (%s)", type(e).__name__)
             return "No se pudo consultar el historial de Bybit."
 
+    def _order_size(
+        self, symbol: str, price_hint: float | None, lot: dict | None = None
+    ) -> tuple[float, Decimal | None]:
+        """Devuelve cantidad base estimada e importe de compra si el par spot cotiza en USDT."""
+        cfg = self.cfg
+        spot = is_spot_usdt(cfg.market, symbol)
+        if cfg.order_qty > 0 and not spot:
+            return float(cfg.order_qty), None
+        price = float(price_hint or self.last_prices.get(symbol.upper()) or 0)
+        if not math.isfinite(price) or price <= 0:
+            return 0.0, None
+
+        if cfg.order_qty > 0:
+            target = Decimal(str(cfg.order_qty)) * Decimal(str(price))
+        elif cfg.order_usd > 0:
+            target = Decimal(str(cfg.order_usd))
+        elif cfg.order_pct > 0:
+            if self._paper_active():
+                total = self._paper_get_balance()
+            else:
+                total = float((self._wallet_cache or {}).get("total") or 0)
+            if not math.isfinite(total) or total <= 0:
+                return 0.0, None
+            target = Decimal(str(total)) * Decimal(str(cfg.order_pct))
+            if cfg.market == "linear":
+                target *= cfg.futures_leverage
+        else:
+            return 0.0, None
+
+        if spot:
+            amount = entry_usdt(target, lot)
+            if self._paper_active() and amount > Decimal(str(self._paper_get_balance())):
+                return 0.0, None
+            return float(amount / Decimal(str(price))), amount
+        return float(target) / price, None
+
     def _compute_order_qty(self, symbol: str, price_hint: float | None) -> float:
-        """Calcula la cantidad a ordenar en función de la config (ORDER_QTY/ORDER_USD/ORDER_PCT).
-
-        Cambios:
-        - Si execute_orders=False y use_fake_capital_when_dry=True, se usará fake_capital_usdt
-          como capital total para el cálculo por porcentaje.
-        - En futuros (market=="linear"), si se usa ORDER_PCT, se multiplica por el leverage.
-        """
+        """Calcula el tamaño para el gestor local sin enviar órdenes."""
         try:
-            # Prioridad 1: cantidad fija
-            if self.cfg.order_qty and self.cfg.order_qty > 0:
-                return float(self.cfg.order_qty)
-
-            price = float(price_hint or 0) or float(self.last_prices.get(symbol.upper()) or 0)
-            if price <= 0:
-                return 0.0
-
-            # Prioridad 2: USD fijo
-            usd = float(self.cfg.order_usd or 0)
-            if usd > 0:
-                return max(0.0, usd / price)
-
-            # Prioridad 3: Porcentaje del capital total
-            pct = float(getattr(self.cfg, "order_pct", 0.0) or 0.0)
-            if pct > 0:
-                # Elegir fuente de capital: ficticio si no ejecutamos órdenes y está habilitado
-                use_fake = (not bool(getattr(self.cfg, "execute_orders", False))) and bool(
-                    getattr(self.cfg, "use_fake_capital_when_dry", True)
-                )
-                if use_fake:
-                    total_usd = float(getattr(self.cfg, "fake_capital_usdt", 0.0) or 0.0)
-                else:
-                    try:
-                        total_usd = float((getattr(self, "_wallet_cache", None) or {}).get("total", 0.0))
-                    except Exception:
-                        total_usd = 0.0
-
-                if total_usd > 0:
-                    notional = max(0.0, pct * total_usd)
-                    # SOLO en futuros (linear) aplicar leverage sobre el % usado
-                    try:
-                        market = str(getattr(self.cfg, "market", "spot")).lower()
-                    except Exception:
-                        market = "spot"
-                    if market == "linear":
-                        try:
-                            lev = int(getattr(self.cfg, "futures_leverage", 10))
-                        except Exception:
-                            lev = 10
-                        if lev and lev > 1:
-                            notional = notional * float(lev)
-                    if notional > 0:
-                        return max(0.0, notional / price)
-        except Exception:
-            pass
-        return 0.0
+            return self._order_size(symbol, price_hint)[0]
+        except (ValueError, TypeError, ArithmeticError):
+            return 0.0
 
     def _release_entry(self, sym: str) -> None:
         self._x_lock.pop(sym.upper(), None)
@@ -1353,6 +1341,8 @@ class App:
         qty: float,
         market: str,
         action: str,
+        *,
+        quote_amount: Decimal | None = None,
     ) -> dict:
         """Un acuse V5 no acredita ejecución. Verifica los fills o el estado final."""
         details = {
@@ -1364,6 +1354,8 @@ class App:
             "orderType": "Market",
             "executed": False,
         }
+        if quote_amount is not None:
+            details["quote_usdt"] = float(quote_amount)
         if not response or response.get("retCode") not in (0, "0"):
             return {**details, "reason": "order_rejected"}
         oid = (response.get("result") or {}).get("orderId")
@@ -1375,11 +1367,15 @@ class App:
                 await asyncio.sleep(delay)
             record = self._fills_by_order.get(oid, {})
             filled = record.get("sum_qty", 0)
+            # Una compra por importe se confirma por el total cotizado. La estimación
+            # de unidades base puede alcanzarse antes de que termine la ejecución.
+            amount = record.get("sum_quote", 0) if quote_amount is not None else filled
+            requested = float(quote_amount) if quote_amount is not None else qty
             if (
                 record.get("symbol") == symbol
                 and record.get("category") in (market, None)
                 and filled > 0
-                and (filled >= qty or math.isclose(filled, qty))
+                and (amount >= requested or math.isclose(amount, requested))
             ):
                 price = record["sum_quote"] / filled
                 fee, base = record["sum_fee"], record["base_fee"]
@@ -1440,14 +1436,15 @@ class App:
                     return {**failure, "reason": "locked_wait_close"}
                 if not self.cfg.order_qty and not self.cfg.order_usd and self.cfg.order_pct:
                     self._wallet_cache = await asyncio.to_thread(trader.get_wallet_overview)
-                qty = self._compute_order_qty(sym, price)
-                if qty <= 0 or not math.isfinite(qty):
-                    return {**failure, "reason": "invalid_qty"}
                 filters = await asyncio.to_thread(trader.get_symbol_filters, sym)
                 lot = filters["lotSizeFilter"]
                 try:
-                    qty = float(BybitTrader.market_quantity(lot, qty, price))
-                except ValueError as exc:
+                    qty, quote = self._order_size(sym, price, lot)
+                    if qty <= 0 or not math.isfinite(qty):
+                        return {**failure, "reason": "invalid_qty"}
+                    # Bybit valida el importe cotizado exacto en compras spot por USDT.
+                    qty = float(BybitTrader.market_quantity(lot, qty, None if quote is not None else price))
+                except (ValueError, ArithmeticError) as exc:
                     return {**failure, "reason": "size_invalid", "details": [str(exc)]}
                 if (
                     self._closed
@@ -1458,8 +1455,9 @@ class App:
                     return {**failure, "reason": "EXEC_DISABLED"}
                 tracker = {"state": "pending", "side": side, "interval": sig.get("interval"), "market": market}
                 self._x_lock[sym] = tracker
-                response = await asyncio.to_thread(trader.place_market_order, sym, side, qty)
-                details = await self._market_result(response, sym, side, qty, market, "OPEN")
+                kwargs = {"quote_amount": quote} if quote is not None else {}
+                response = await asyncio.to_thread(trader.place_market_order, sym, side, qty, **kwargs)
+                details = await self._market_result(response, sym, side, qty, market, "OPEN", quote_amount=quote)
                 if details["executed"]:
                     available = Decimal(str(details["qty"])) - Decimal(str(details.get("base_fee", 0)))
                     step = Decimal(str(lot.get("qtyStep") or lot.get("basePrecision") or lot["stepSize"]))
@@ -1467,6 +1465,8 @@ class App:
                     tracker.update(state="open", qty=float(available), order_id=details["order_id"])
                     details["position_qty"] = float(available)
                     details["tick_size"] = (filters.get("priceFilter") or {}).get("tickSize")
+                    if quote is not None:
+                        details["spot_lot"] = dict(lot)
                     if market == "linear":
                         details.update(leverage=self.cfg.futures_leverage, margin=self.cfg.futures_margin_mode)
                 elif details["reason"] != "execution_unconfirmed":
@@ -1569,6 +1569,8 @@ class App:
             "fee_open",
             "fee_close",
             "position_qty",
+            "quote_usdt",
+            "spot_lot",
             "tick_size",
             "reason",
             "details",
@@ -1777,9 +1779,21 @@ class App:
             meta["margin"] = order["margin"]
         if market == "linear":
             meta["leverage"] = int(order.get("leverage") or cfg.futures_leverage)
+        if is_spot_usdt(market, sym):
+            meta["spot_lot"] = dict(order.get("spot_lot") or {})
+            if order.get("quote_usdt") is not None:
+                meta["quote_usdt"] = float(order["quote_usdt"])
         qty = float(order.get("position_qty", order.get("qty")) or 0)
         if not meta["live"] and self._paper_active():
-            qty = self._compute_order_qty(sym, price_hint=price)
+            if "spot_lot" in meta:
+                try:
+                    qty, amount = self._order_size(sym, price, meta["spot_lot"])
+                    if amount is not None:
+                        meta["quote_usdt"] = float(amount)
+                except (ValueError, ArithmeticError):
+                    qty = 0.0
+            else:
+                qty = self._compute_order_qty(sym, price_hint=price)
         if qty > 0:
             meta.update(qty=qty, qty_init=qty, qty_remain=qty)
             if market == "linear":
@@ -1800,6 +1814,10 @@ class App:
         thread = f"TRADE:{sym}:{tf}:{entry_at}"
         notifier = self.notifier
         recipients = []
+        tick = order.get("tick_size")
+        # La orden real ya contiene sus propios filtros. En simulación se toman
+        # una sola vez por señal, antes de que el gestor reciba el primer tick.
+        looked_up = False
         for cid in target_ids:
             mode = self.cfg.trade_direction
             if isinstance(notifier, TelegramNotifier):
@@ -1823,21 +1841,32 @@ class App:
                 continue
             meta = {}
             if self.cfg.auto_open_positions:
+                if not live and not looked_up:
+                    looked_up = True
+                    try:
+                        info = await fetch_instrument_info(
+                            self.cfg.market, sym, testnet=self.cfg.bybit_testnet, session=self._session
+                        )
+                        prices = (info or {}).get("priceFilter") or {}
+                        tick = prices.get("tickSize") or prices.get("tick_size")
+                        order = {"spot_lot": (info or {}).get("lotSizeFilter") or {}}
+                    except Exception as exc:
+                        log.warning("Filtros no disponibles en %s (%s)", sym, type(exc).__name__)
+                if not live and (self.cfg.execute_orders or manager.has_open(sym, tf)):
+                    continue
                 meta = self._entry_metadata(sym, tf, signal, order, condition, entry_at)
+                if not live and self._paper_active() and "spot_lot" in meta and not meta.get("qty_init"):
+                    text = (
+                        f"Señal {sym} ({tf}) sin apertura simulada. Revisa el tamaño y el saldo. "
+                        f"La entrada mínima spot es de {MIN_SPOT_ENTRY_USDT} USDT."
+                    )
+                    if isinstance(notifier, TelegramNotifier):
+                        await notifier.send_to_chat_thread(cid, thread, text)
+                    else:
+                        await notifier.send_text(text)
+                    continue
                 manager.add(symbol=sym, side=side, tp=None, sl=None, meta=meta)
             recipients.append((cid, meta))
-
-        # El tamaño mínimo de precio ya se obtuvo al validar la orden. En simulación se consulta una vez por señal.
-        tick = order.get("tick_size")
-        if recipients and self.cfg.auto_open_positions and not live:
-            try:
-                info = await fetch_instrument_info(
-                    self.cfg.market, sym, testnet=self.cfg.bybit_testnet, session=self._session
-                )
-                prices = (info or {}).get("priceFilter") or {}
-                tick = prices.get("tickSize") or prices.get("tick_size")
-            except Exception as exc:
-                log.warning("Precisión de precio no disponible en %s (%s)", sym, type(exc).__name__)
         for cid, meta in recipients:
             message = dict(signal)
             if meta:

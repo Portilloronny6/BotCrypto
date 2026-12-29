@@ -113,6 +113,8 @@ dmypy.json
 # Bot specific
 bot.log
 *.png
+!/profit.png
+!/lost.png
 *.jpg
 *.jpeg
 charts/
@@ -125,3 +127,6 @@ Thumbs.db
 .ruff_cache/
 .env.*
 !.env.example
+/tmp/pdfs/
+/output/backtest/
+/output/pdf/BotCrypto-Bybit*.pdf

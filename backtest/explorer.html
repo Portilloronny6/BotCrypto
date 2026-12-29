@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>BotCrypto · Resultados históricos de Bybit</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#122a3b;--muted:#496171;--line:#d5dfe5;--paper:#fff;--ground:#f3f6f7;--accent:#116359;--up:#00745b;--down:#ac382f;--blue:#255a9c;--alt:#ac560a;--sub:#e9f2ef;--quiet:#edf2f5;--soft:#fdf0eb;--nav:#112c3b;--on:#f5fbff;font-family:Inter,"Segoe UI",system-ui,sans-serif;line-height:1.55;font-size:15px}
+@media(prefers-color-scheme:dark){:root{--ink:#e4ecf1;--muted:#b0c1cc;--line:#374d59;--paper:#152731;--ground:#0e1c24;--accent:#6ddfc5;--up:#6ddfc5;--down:#ffab9e;--blue:#8dc5ff;--alt:#ffc17d;--sub:#203d39;--quiet:#1c333f;--soft:#422e2a;--nav:#091921;--on:#f5fbff}}
+body{background:var(--ground);color:var(--ink);margin:0;font-variant-numeric:tabular-nums}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(1.7rem,4vw,2.7rem);line-height:1.15;letter-spacing:-.04em;font-weight:650}
+h2{font-size:1.28rem;letter-spacing:-.023em;line-height:1.35}
+h3{font-size:1.02rem;line-height:1.4;margin:0 0 .45rem}
+button,select,input{font:inherit;color:inherit}
+button,select{cursor:pointer}
+details{margin-top:.75rem;border-top:1px solid var(--line)}
+summary{padding:.75rem 0;cursor:pointer;color:var(--accent);font-weight:600}
+button{background:none;border:0;text-align:left}
+input[type=range]{accent-color:var(--accent);width:100%;margin:1rem 0 0}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+header{background:var(--nav);color:var(--on);padding:2rem 0 2.2rem}
+.wrap{width:min(1190px,93%);margin:0 auto}
+.topline,nav,.legend,.flex{display:flex;align-items:center;flex-wrap:wrap;gap:.7rem 1.2rem}
+.topline{justify-content:space-between;margin-bottom:1.15rem;font-size:.81rem;letter-spacing:.075em;text-transform:uppercase}
+.topline strong{color:#8de2cc;letter-spacing:.14em}
+header p{margin:.65rem 0 0;color:#cee2ed;font-size:.96rem}
+section,.filters,.tile{border:1px solid var(--line);border-radius:13px;background:var(--paper);min-width:0}
+.filters{padding:1.05rem 1.35rem;margin:1.4rem 0 0;display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:1.1rem}
+label{display:grid;font-size:.83rem;color:var(--muted);gap:.3rem;min-width:0}
+select{font-size:1rem;min-height:44px;background:var(--paper);border:1px solid var(--line);border-radius:7px;padding:.5rem .7rem;width:100%;color:var(--ink);font-weight:550}
+nav{gap:0 1.05rem;margin:.9rem 0 1.3rem;border-bottom:1px solid var(--line)}
+nav button{padding:.75rem .25rem;font-weight:580;font-size:.94rem;color:var(--muted);border-bottom:3px solid transparent}
+nav button[aria-pressed=true]{color:var(--accent);border-bottom-color:currentColor}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem}
+.tile{padding:1.1rem 1.25rem}
+.tile>span,.legend,.note,.small,.muted,footer{color:var(--muted);font-size:.875rem}
+.tile>strong{display:block;font-size:clamp(1.45rem,3vw,2rem);line-height:1.35;letter-spacing:-.035em;font-weight:630;overflow-wrap:anywhere}
+.tile>small{font-size:.82rem;color:var(--muted)}
+.layout{display:grid;gap:1.1rem;margin-top:1.1rem;grid-template-columns:repeat(2,minmax(0,1fr))}
+.layout>.full{grid-column:1/-1}
+section{padding:1.35rem 1.45rem}
+section p{font-size:.92rem;color:var(--muted);margin:.55rem 0}
+section p:last-child{margin-bottom:0}
+.note{margin-top:1rem}
+.intro{margin:.45rem 0 1.4rem}
+.no-data{color:var(--muted);padding:1.1rem 0}
+.highlight{border-left:3px solid var(--accent);background:var(--sub);padding:.8rem 1.05rem;margin:1rem 0 0;border-radius:0 7px 7px 0;font-size:.92rem}
+.up{color:var(--up)}
+.down{color:var(--down)}
+.scroll{max-width:100%;overflow:auto;margin-top:1rem;padding-bottom:2px}
+table{border-collapse:collapse;width:100%;font-size:.9rem;line-height:1.36;white-space:nowrap}
+td,th{padding:.64rem .66rem;border-bottom:1px solid var(--line);font-weight:450;text-align:right}
+th{font-size:.8rem;font-weight:590;color:var(--muted);background:var(--quiet)}
+td:first-child,th:first-child{text-align:left}
+tbody td:first-child{font-weight:540}
+tr:last-child td{border-bottom:0}
+tbody tr:hover{background:var(--quiet)}
+tr.active{background:var(--sub)}
+td button{min-height:28px;display:block;width:100%;font-weight:610;color:var(--accent);text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px;padding:0}
+.legend{margin-top:.7rem;align-items:baseline}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.legend i{display:inline-block;width:20px;height:0;border-top:3px solid var(--blue)}
+.legend i.secondary{border-top:3px solid var(--alt)}
+.legend i.cash{border-top:2px dashed var(--muted)}
+.chart{position:relative;margin-top:1.15rem}
+canvas{display:block;width:100%;height:288px;touch-action:pan-y}
+.readout{display:flex;flex-wrap:wrap;align-items:baseline;gap:.25rem 1.4rem;background:var(--quiet);padding:.75rem 1rem;margin-top:.7rem;border-radius:7px;font-size:.9rem}
+.readout>strong{min-width:96px}
+.barrow{margin-top:.85rem}
+.barrow>div{display:flex;justify-content:space-between;align-items:baseline;gap:.7rem;font-size:.87rem}
+.barrow strong{white-space:nowrap}
+.rail{height:8px;background:var(--quiet);margin-top:.32rem;border-radius:1px}
+.rail>span{display:block;height:8px;background:var(--blue)}
+.heat td{padding:.2rem}
+.heat button{padding:.65rem .32rem;text-align:center;min-height:40px;font-size:.92rem;text-decoration:none;color:var(--ink);position:relative}
+.heat button[aria-pressed=true]{box-shadow:inset 0 0 0 2px var(--ink);font-weight:750}
+.heat tr:hover{background:initial}
+.heat th:first-child{text-align:right}
+.heat th{text-align:center}
+.tabtext{display:flex;justify-content:space-between;align-items:center;gap:.7rem;flex-wrap:wrap}
+.tabtext strong{font-size:1.1rem;font-weight:610}
+.micro{font-size:.81rem;color:var(--muted);margin-top:.55rem}
+footer{margin:1rem 0 2.5rem;padding:1rem 0;display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap}
+.yeargrid{display:grid;gap:.35rem;grid-template-columns:55px repeat(12,minmax(52px,1fr));min-width:780px;font-size:.78rem;line-height:1.4;align-items:center;text-align:center}
+.yeargrid>span{padding:.55rem .1rem}
+.yeargrid>strong{color:var(--muted);font-weight:600}
+@media(max-width:980px){.kpis{grid-template-columns:1fr 1fr}.layout{grid-template-columns:1fr}.filters{grid-template-columns:1fr 1fr}.filters label:first-child{grid-column:1/-1}}
+@media(max-width:610px){:root{font-size:14px}.wrap{width:94%}header{padding:1.3rem .35rem 1.45rem}.topline{margin-bottom:.8rem}.filters{grid-template-columns:1fr;gap:.65rem;padding:1rem}.kpis{gap:.65rem}.tile{padding:.8rem .85rem}.tile>strong{font-size:1.45rem}section{padding:1.05rem .95rem}.layout{gap:.75rem}nav{gap:.05rem .75rem;margin:.6rem 0 1rem}nav button{font-size:.91rem;min-height:44px;padding:.45rem .1rem}select{font-size:16px}td,th{padding:.56rem .54rem}canvas{height:237px}.readout{font-size:.82rem;display:grid;gap:.25rem;grid-template-columns:1fr 1fr}.legend{gap:.3rem .8rem}}
+@media(max-width:365px){.kpis{grid-template-columns:1fr}.readout{grid-template-columns:1fr}}
+@media(pointer:coarse){td button,.heat button{min-height:44px}}
+@media print{body,section,.tile{background:white;color:#111}.wrap{width:100%}nav,header,.filters,input[type=range]{display:none}.layout{display:block}section{break-inside:avoid;margin:1rem 0}table{font-size:9pt}.scroll{overflow:visible}.yeargrid{min-width:0;font-size:7pt;grid-template-columns:40px repeat(12,1fr)}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="topline"><strong>BotCrypto</strong><span>Bybit V5 · Estudio histórico</span></div>
+  <h1>Rentabilidad y filtro ADX</h1>
+  <p id="subtitle"></p>
+</div></header>
+<main class="wrap">
+  <div class="filters">
+    <label>Mercado y dirección<select id="market"></select></label>
+    <label>Período<select id="period"></select></label>
+    <label>Perfil y entrada<select id="plan"></select></label>
+  </div>
+  <nav aria-label="Vistas del estudio">
+    <button type="button" data-tab="results" aria-pressed="true">Resultados</button>
+    <button type="button" data-tab="adx" aria-pressed="false">Límites del ADX</button>
+    <button type="button" data-tab="grid" aria-pressed="false">42 rangos</button>
+    <button type="button" data-tab="risk" aria-pressed="false">Costes y riesgo</button>
+    <button type="button" data-tab="lots" aria-pressed="false">Lotes y mínimos</button>
+    <button type="button" data-tab="pairs" aria-pressed="false">Pares y fechas</button>
+    <button type="button" data-tab="methods" aria-pressed="false">Método</button>
+  </nav>
+  <div id="kpis" class="kpis" aria-live="polite"></div>
+  <div id="panel" class="layout"></div>
+  <footer><span>Datos históricos · UTC · Sin conexión a cuentas de trading</span><span>Las rentabilidades pasadas no garantizan resultados futuros.</span></footer>
+</main>
+<script id="data" type="application/json">__BOTCRYPTO__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const D=JSON.parse($("data").textContent);
+const state={market:"spot",period:"completo",plan:"Light-15m",tab:"results",threshold:"actual"};
+const fcache=new Map();
+function number(x,n=2){
+  if(x==null || !Number.isFinite(x))return "s/d";
+  if(!fcache.has(n))fcache.set(n,new Intl.NumberFormat("es-ES",{useGrouping:"always",minimumFractionDigits:n,maximumFractionDigits:n}));
+  return fcache.get(n).format(Math.abs(x)<.5*Math.pow(10,-n)?0:x);
+}
+const int=x=>number(x,0);
+const units=(x,one,many)=>int(x)+" "+(x===1?one:many);
+const signed=(x,n=2)=>x==null?"s/d":(x>0&&x>=.5*Math.pow(10,-n)?"+":"")+number(x,n);
+const pct=(x,n=2)=>x==null?"s/d":number(x*100,n)+" %";
+const percent=(x,n=2)=>x==null?"s/d":signed(x*100,n)+" %";
+const color=x=>x>.0000001?"up":x<-.0000001?"down":"";
+const money=(x,n=2)=>'<span class="'+color(x)+'">'+signed(x,n)+'</span>';
+const fmtPct=(x,n=2)=>'<span class="'+color(x)+'">'+percent(x,n)+'</span>';
+const when=(h)=>h==null?"s/d":(h>48?number(h/24,1)+" d":h<1?number(h*60,0)+" min":number(h,1)+" h");
+const key=(name)=>D.rules[name]||name;
+function section(title,caption,html,wide=false){
+ return '<section class="'+(wide?'full':'')+'"><h2>'+title+'</h2>'+(caption?'<p>'+caption+'</p>':'')+html+'</section>';
+}
+function table(head,rows,active=-1){
+ if(!rows.length)return '<p class="no-data">Sin observaciones en esta selección.</p>';
+ return '<div class="scroll"><table><thead><tr>'+head.map(c=>'<th scope="col">'+c+'</th>').join("")+'</tr></thead><tbody>'+
+  rows.map((r,i)=>'<tr class="'+(i===active?'active':'')+'">'+r.map(c=>'<td>'+c+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>';
+}
+function bar(label,n,total,tone="blue"){
+ return '<div class="barrow"><div><span>'+label+'</span><strong>'+int(n)+(total?' · '+pct(n/total,1):'')+'</strong></div><div class="rail"><span style="width:'+(total?100*n/total:0)+'%;background:var(--'+tone+')"></span></div></div>';
+}
+const tip=text=>'<div class="highlight">'+text+'</div>';
+const metrics=(title,val,label)=>'<div class="tile"><span>'+title+'</span><strong>'+val+'</strong><small>'+label+'</small></div>';
+const choices=(el,items)=>{$(el).innerHTML=Object.entries(items).map(([k,l])=>'<option value="'+k+'">'+l+'</option>').join("");$(el).value=state[el]};
+choices("market",D.categories);choices("plan",D.plans);choices("period",Object.fromEntries(Object.entries(D.periods).map(([k,v])=>[k,v.title])));
+const panel=()=>D.panels[state.market][state.plan];
+const view=()=>panel()[state.period];
+const win=()=>D.periods[state.period];
+const modes=()=>Object.entries(D.panels[state.market]);
+let chartIndex=0;
+const dateAt=i=>i===0?"Inicio":new Date(Date.parse(win().start+"T00:00:00Z")+86400000*(i-1)).toISOString().slice(0,10);
+function draw(){
+ const c=$("chart");if(!c)return;
+ const ctx=c.getContext("2d"),box=c.getBoundingClientRect(),width=Math.round(box.width),height=Math.round(box.height);
+ if(width<100||height<100)return;
+ const scale=window.devicePixelRatio||1;
+ c.width=width*scale;c.height=height*scale;ctx.scale(scale,scale);
+ const palette=getComputedStyle(document.documentElement);
+ const ink=x=>palette.getPropertyValue("--"+x).trim();
+ const info=view();
+ const curves=[[0,...info.equity.actual],[0,...info.equity.sin_rango],[0,...info.realized]];
+ const n=curves[0].length-1;
+ const low=Math.min(0,...curves.flat()),high=Math.max(0,...curves.flat());
+ const margin=Math.max(.002,(high-low)*.085);
+ const a=low-margin,b=high+margin;
+ const pad={left:width<450?60:76,right:12,top:11,bottom:29};
+ const span=width-pad.left-pad.right;
+ const px=i=>pad.left+span*i/n;
+ const py=y=>pad.top+(b-y)/(b-a)*(height-pad.top-pad.bottom);
+ const line=(x,y,x2,y2,stroke,w)=>{ctx.beginPath();ctx.setLineDash([]);ctx.moveTo(x,y);ctx.lineTo(x2,y2);ctx.strokeStyle=stroke;ctx.lineWidth=w;ctx.stroke()};
+ ctx.font="11px system-ui";ctx.textAlign="right";ctx.textBaseline="middle";
+ const steps=(b-a)/4,order=Math.pow(10,Math.floor(Math.log10(steps))),inc=([1,2,2.5,5,10].find(v=>v*order>=steps)||10)*order;
+ for(let i=Math.ceil(a/inc);i<=Math.floor(b/inc);i++){
+   const y=py(i*inc);line(pad.left,y,width-pad.right,y,ink(i===0?"muted":"line"),i===0?1.2:1);
+   ctx.fillStyle=ink("muted");ctx.fillText(number(i*inc,inc>=1?1:inc>=.025?2:3),pad.left-8,y);
+ }
+ const ticks=width<400?2:width<720?4:6;
+ for(let j=0;j<=ticks;j++){
+   const i=Math.round(j*n/ticks);ctx.textAlign=j===0?"left":j===ticks?"right":"center";
+   ctx.fillStyle=ink("muted");const d=dateAt(Math.max(1,i));ctx.fillText(d.slice(5,7)+"/"+d.slice(2,4),px(i),height-9);
+ }
+ const paletteSeries=["blue","alt","muted"];
+ for(const j of [2,1,0]){
+   ctx.beginPath();ctx.strokeStyle=ink(paletteSeries[j]);ctx.lineWidth=j===0?2.1:1.55;ctx.setLineDash(j===2?[5,4]:[]);
+   curves[j].forEach((v,i)=>{if(!i)ctx.moveTo(px(i),py(v));else ctx.lineTo(px(i),py(v))});ctx.stroke();
+ }
+ chartIndex=Math.min(chartIndex,n);
+ line(px(chartIndex),pad.top,px(chartIndex),height-pad.bottom,ink("muted"),.8);
+ for(const j of [2,1,0]){
+   ctx.beginPath();ctx.arc(px(chartIndex),py(curves[j][chartIndex]),3.55,0,Math.PI*2);ctx.fillStyle=ink(paletteSeries[j]);ctx.fill();
+ }
+ $("readout").innerHTML="<strong>"+dateAt(chartIndex)+"</strong><span>Actual "+money(curves[0][chartIndex])+"</span><span>Sin rango "+money(curves[1][chartIndex])+"</span><span>Realizado "+money(curves[2][chartIndex])+"</span>";
+ $("day").value=chartIndex;
+ $("day").setAttribute("aria-valuetext",dateAt(chartIndex)+" · "+$("readout").innerText.replaceAll(String.fromCharCode(10)," "));
+ c.onpointermove=ev=>{if(ev.pointerType==="mouse")choose(ev)};
+ c.onpointerdown=choose;
+ function choose(ev){const k=Math.max(0,Math.min(n,Math.round((ev.clientX-box.left-pad.left)*n/span)));if(k!==chartIndex){chartIndex=k;draw()}}
+}
+function results(v,a,b){
+ let html="";
+ const plans=modes().map(([plan,d])=>{
+    const r=d[state.period],x=r.results.actual,y=r.results.sin_rango;
+    return ['<button type="button" data-plan="'+plan+'" aria-pressed="'+(plan===state.plan)+'">'+D.plans[plan]+'</button>',int(x.entradas),int(x.abiertas),money(x.neto),fmtPct(x.retorno,3),pct(x.dd,3),pct(r.filters.rechazo_rango,1),int(y.entradas),money(y.neto),money(y.neto-x.neto)];
+ });
+ html+=section("Comparación de los seis planes","Cada fila parte de "+int(D.initial)+" USDT y se evalúa por separado. Sin rango conserva las pendientes del ADX. La diferencia es el neto sin rango menos el actual.",
+ table(["Entrada","Operaciones","Abiertas","Neto USDT","Retorno","Caída máx.","Filtro excluye","Entr. sin rango","Neto sin rango","Diferencia"],plans,Object.keys(D.plans).indexOf(state.plan))+
+ '<p class="micro">Los porcentajes se calculan sobre el capital completo. «Pruebas» es el control técnico de un minuto.</p>'+
+ (v.contracts.length?tip('Perpetuos a 1x con fracciones ideales. En '+D.plans[state.plan]+', '+int(a.entradas_fuera_minimo)+' de '+int(a.entradas)+' entradas no alcanzan los mínimos actuales. Consulta «Lotes y mínimos» para ver el cálculo por contratos enteros.'):""),true);
+ html+=section("Resultado acumulado en USDT","Al cierre de cada día se descuentan también los costes de una salida hipotética de las posiciones pendientes.",
+ '<div class="legend"><span><i></i>Actual a mercado</span><span><i class="secondary"></i>Sin rango a mercado</span><span><i class="cash"></i>Actual realizado</span></div>'+
+ '<div class="chart"><canvas id="chart" role="img" aria-label="Beneficio y pérdida acumulados de la cartera. Consulta el día con el selector inferior."></canvas></div><input id="day" type="range" min="0" max="'+v.equity.actual.length+'" aria-label="Día del estudio"><div id="readout" class="readout"></div>',true);
+ const portfolio=[["Cartera",a,b],...Object.entries(v.subset).map(([name,x])=>[name==="BTC"?"Solo BTC":name==="comun"?"Esos 4 desde 2023":"BTC, ETH, XRP y SOL",...x])];
+ html+=section("Carteras independientes","Cada universo vuelve a calcular tamaños con su propio saldo.",table(["Universo","Actual","Sin rango","Diferencia"],portfolio.map(([n,x,y])=>[n,money(x.neto),money(y.neto),money(y.neto-x.neto)])));
+ html+=section("Qué sigue abierto","Neto de todas las posiciones de cada grupo, en USDT.",table(["Estado","Actual","Sin rango"],[
+ ["Cerradas",money(a.neto_cerradas),money(b.neto_cerradas)],["Abiertas a mercado",money(a.neto_abiertas),money(b.neto_abiertas)],["Total",money(a.neto),money(b.neto)],
+ ["Acierto en cerradas",pct(a.acierto,1),pct(b.acierto,1)],["Acierto con abiertas",pct(a.acierto_marcado,1),pct(b.acierto_marcado,1)]]));
+ if(v.cash.length)html+=section("Resultado actual frente al efectivo","Intervalos del 95 % del neto frente a mantener 1.000 USDT sin intereses. El remuestreo conserva bloques de días de la misma cartera.",
+ table(["Bloques","Neto USDT","Límite inferior","Límite superior","p ajustado"],v.cash.map(x=>[x.bloque+" días",money(x.delta*D.initial),money(x.limite_inf*D.initial),money(x.limite_sup*D.initial),x.variacion?number(x.p_holm,4):"s/d"]))+
+ '<p class="note">Una diferencia cercana a cero con pocos días de exposición aporta poca información. Los bloques no resuelven el sesgo del universo ni reproducen nuevos ciclos de mercado.</p>',true);
+ return html;
+}
+function adx(v,a,b){
+ const f=v.filters;
+ let html=section("Del cierre a la señal","Cierres que ya cumplen las EMA y los colores exigidos en todos los intervalos.",
+ bar("EMA y color",f.colores_mtf,f.colores_mtf)+bar("También cumplen la pendiente",f.pendientes_mtf,f.colores_mtf)+bar("También cumplen el rango",f.pasa,f.colores_mtf,"accent")+
+ tip("El rango descartó "+int(f.excluidas)+" de "+int(f.pendientes_mtf)+" cierres que ya cumplían la pendiente. Rechazo del rango y la pendiente juntos · "+pct(f.rechazo_adx_total,1)+"."));
+ html+=section("Por qué falló el rango","Sobre los cierres rechazados por el rango. Los grupos de cada desglose son excluyentes.",
+ bar("Solo ADX ≤ 23",f.bajo,f.excluidas,"alt")+bar("Solo ADX > 34",f.alto,f.excluidas,"alt")+bar("Por debajo y por encima",f.mixto,f.excluidas,"alt")+
+ table(["Ubicación del fallo","Cierres"],[["Solo entrada",int(f.falla_raiz)],["Solo confirmación",int(f.falla_confirmacion)],["Ambas",int(f.fallan_ambas)]]));
+ html+=section("Qué se gana o pierde al flexibilizar cada regla","Se repite la gestión completa de cada posición. Una misma señal puede prolongarse varias velas. La última columna compara con el bot actual.",
+ table(["Regla","Cierres","Rachas","Ocupada","Reentrada","Entradas","Neto USDT","Caída máx.","Diferencia"],Object.entries(v.results).map(([k,x])=>[key(k),int(x.senales),int(x.rachas),int(x.ocupada),int(x.reentrada),int(x.entradas),money(x.neto),pct(x.dd),money(x.neto-a.neto)]),0),true);
+ const names={coincidentes:"Misma entrada",desplazadas:"Entradas sustituidas",reordenadas:"Otra secuencia",bajo:"Nuevas con ADX bajo",alto:"Nuevas con ADX alto",mixto:"Nuevas mixtas"};
+ html+=section("Origen del cambio","Efecto en USDT al eliminar el rango. Una posición que desaparece resta su resultado original.",
+ table(["Grupo","Entradas","Abiertas","Efecto"],v.attribution.map(x=>[names[x.grupo],int(x.entradas),int(x.abiertas),money(x.impacto,3)]))+
+ tip("Diferencia conjunta · "+money(b.neto-a.neto,3)+" USDT. Las entradas coincidentes pueden cambiar de tamaño por el saldo anterior."));
+ const nm={pasa:"Pasa",bajo:"Bajo",alto:"Alto",mixto:"Mixto"};
+ html+=section("Cuatro velas después","Primera señal de cada racha, con pendiente. Entrada en la siguiente apertura y salida fija cuatro velas después, con costes y sin parciales.",
+ table(["Rango","Rachas","Ret. medio","Positivas"],v.forward.map(x=>[nm[x.grupo],int(x.rachas),fmtPct(x.retorno_medio,3),pct(x.positivas,1)]))+
+ '<p class="note">Pueden coincidir en el tiempo. Este diagnóstico mide la dirección del movimiento, mientras la tabla superior aplica todos los bloqueos del bot.</p>');
+ html+=section("Incertidumbre de quitar el rango","Diferencia en USDT de las dos carteras. Intervalos del 95 % con "+int(D.bootstrap)+" remuestreos emparejados de días consecutivos.",
+ table(["Bloques","Días distintos","Diferencia","Límite inferior","Límite superior","p ajustado"],v.confidence.map(x=>[x.bloque+" días",int(x.dias_distintos),money(D.initial*x.delta),money(D.initial*x.limite_inf),money(D.initial*x.limite_sup),x.variacion?number(x.p_holm,4):"s/d"]))+
+ '<p class="note">El ajuste de Holm se aplica por contraste, período y duración de bloque. La prueba principal es 2026 con 14 días. Un intervalo que cruza cero admite tanto mejora como deterioro. Pocas entradas o una sola posición de larga duración debilitan esta inferencia.</p>',true);
+ const category={pasa:"Pasa en todos",solo_raiz:"Solo entrada",solo_confirmacion:"Solo confirmación",ambas:"Ambas"};
+ html+=section("Operaciones ejecutadas sin el rango","Agrupación según dónde habrían fallado las condiciones de la banda original, con las posiciones abiertas a mercado. Las sustituciones de entradas se analizan arriba.",
+ table(["Fallo del rango","Entradas","Abiertas","TP1","Acierto","Neto USDT","Por nominal"],v.location.map(x=>[category[x.grupo],int(x.entradas),int(x.abiertas),int(x.tp1),pct(x.acierto_marcado,1),money(x.neto),fmtPct(x.media_nominal,3)])),true);
+ return html;
+}
+function grid(){
+ const p=panel(),levels=p.levels,period=state.period,headings=[30,34,40,45,50,100],floors=[0,15,18,20,23,25,28];
+ const cap=Math.max(.0000001,...levels.map(x=>Math.abs(x[period])));
+ let cells='<div class="scroll"><table class="heat"><thead><tr><th>Mín. / máx.</th>'+headings.map(h=>'<th>'+(h===100?'Sin máx.':h)+'</th>').join("")+'</tr></thead><tbody>';
+ for(const lo of floors){
+   cells+='<tr><th scope="row">'+(lo===0?'Sin mín.':'> '+lo)+'</th>';
+   for(const hi of headings){
+     const r=levels.find(x=>x.min_exclusivo===lo&&x.max_inclusivo===hi),y=r[period];
+     const shade='color-mix(in srgb,var(--'+(y>0?'up':y<0?'down':'muted')+') '+(y===0?3:7+22*Math.sqrt(Math.abs(y)/cap))+'%, var(--paper))';
+     cells+='<td><button type="button" data-range="'+r.regla+'" aria-pressed="'+(r.regla===state.threshold)+'" style="background:'+shade+'" aria-label="Mínimo '+(lo||'libre')+', máximo '+(hi===100?'libre':hi)+', retorno '+percent(y,3)+'">'+percent(y,3)+'</button></td>';
+   }
+   cells+='</tr>';
+ }
+ cells+='</tbody></table></div><div id="rangeDetail" aria-live="polite"></div>';
+ let html=section("Rentabilidad por rango del ADX","Las filas indican el límite inferior estricto. Las columnas indican el superior inclusivo. Se conserva la pendiente en cada intervalo.",cells,true);
+ const pick=p.choice,check=levels.find(x=>x.seleccion);
+ html+=section("Selección antes de 2026","Se exige actividad mínima y se elige por retorno menos caída máxima diaria en 2022-2024. Solo la primera opción pasa a validación.",
+ table(["Paso","Resultado"],[["Rangos con muestra suficiente",int(pick.candidatos)+" de 42"],["Primera opción",p.winnerName],["Retorno de esa opción en 2025",fmtPct(pick.ganador_2025,3)],["Retorno original en 2025",fmtPct(pick.original_2025,3)],["Regla congelada",p.chosenName],["Prueba 2026 de la regla congelada",fmtPct(check.prueba,3)]])+
+ tip(pick.aceptado?"La alternativa superó los criterios mínimos de validación.":"Se mantuvo la regla de referencia. Esto no implica que sea rentable."));
+ html+=section("Cómo interpretar la matriz","Los resultados de 2026 son descriptivos para todas las celdas que se exploran después de ver el año.",
+ '<p>Se admitieron candidatos con 100 entradas y cinco pares en desarrollo. En 2025 se exigieron 30 entradas, tres pares y un retorno positivo superior al original. Si falló la primera opción, se conservó el rango actual.</p><p>Una celda rentable con una o dos entradas tiene poca capacidad para anticipar el resultado siguiente. La comparación honesta del rango elegido usa la columna de prueba sin volver a elegir el mejor del año.</p>');
+ html+=section("Selección progresiva por año","Cada año se reinicia la cuenta. Este control encadena períodos de desarrollo anuales. La selección principal utiliza una sola cuenta continua en 2022-2024.",
+ table(["Desarrollo","Validación","Prueba","Rango fijado","Entradas","Actual","Elegido","Diferencia"],p.progressive.map(x=>[x.inicio===x.fin_desarrollo?x.inicio:x.inicio+"-"+x.fin_desarrollo,x.validacion,x.prueba,x.nombre,int(x.entradas),fmtPct(x.retorno_actual,3),fmtPct(x.retorno_elegido,3),fmtPct(x.delta,3)])),true);
+ return html;
+}
+function updateRange(){
+ const r=panel().levels.find(x=>x.regla===state.threshold);
+ const chosen=state.period==="prueba";
+ document.querySelectorAll("[data-range]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.range===state.threshold));
+ $("rangeDetail").innerHTML=tip("Rango seleccionado · "+(r.min_exclusivo?"ADX > "+r.min_exclusivo:"Sin mínimo")+" · "+(r.max_inclusivo===100?"Sin máximo":"ADX ≤ "+r.max_inclusivo)+" · "+int(chosen?r.entradas_prueba:r.entradas)+" entradas · caída "+pct(chosen?r.dd_prueba:r.dd,3)+" · "+r.anos_positivos+" de 5 años positivos con reinicio anual.")+
+ table(["2022-2024","2025","2026 reservado","Continuo"],[[fmtPct(r.desarrollo,3),fmtPct(r.validacion,3),fmtPct(r.prueba,3),fmtPct(r.completo,3)]]);
+}
+function risk(v,a,b){
+ const compare=(rows)=>table(["Concepto","Actual","Sin rango"],rows.map(([t,fn])=>[t,fn(a),fn(b)]));
+ let html=section("Cuenta de resultados","Importes en USDT. El neto incluye financiación y valoración de las posiciones pendientes.",
+ compare([["Bruto",x=>money(x.bruto)],["Comisiones",x=>money(-x.comisiones)],["Deslizamiento",x=>money(-x.deslizamiento)],["Financiación",x=>money(x.financiacion)],["Neto",x=>money(x.neto)],["Capital final",x=>number(x.capital_final)],["Saldo realizado",x=>number(x.saldo_realizado)],["Comisión de equilibrio",x=>x.comision_equilibrio_pb==null?"s/d":number(x.comision_equilibrio_pb)+" pb"]])+
+ '<p class="note">La comisión de equilibrio mantiene fijas las ejecuciones y los tamaños. Un valor negativo indica que eliminar la comisión por sí solo no habría bastado.</p>');
+ html+=section("Riesgo y exposición","Las caídas se miden al cierre diario, con las posiciones abiertas valoradas a mercado.",
+ compare([["Caída máxima",x=>pct(x.dd,3)],["Máx. días bajo el pico",x=>int(x.dias_bajo_maximo)],["Peor día",x=>fmtPct(x.peor_dia,3)],["Media del peor 5 % de días",x=>fmtPct(x.cvar_95,3)],["Exposición nominal media",x=>pct(x.exposicion_media)],["Pico de posiciones",x=>int(x.max_simultaneas)],["Peor operación sobre nominal",x=>fmtPct(x.peor_op)],["Duración mediana",x=>when(x.horas_mediana)],["Duración percentil 95",x=>when(x.horas_p95)],["Duración máxima",x=>when(x.horas_max)],["Liquidaciones estimadas",x=>int(x.liquidaciones)]]));
+ html+=section("Cambios de ejecución","Cada fila repite la simulación con el escenario indicado. El deslizamiento base es de 2 puntos básicos por ejecución.",
+ table(["Escenario","Entradas","Neto actual","Caída actual","Neto sin rango","Caída sin rango","Liquidaciones actuales","Sin efectivo¹"],Object.entries(v.stress).map(([title,[x,y]])=>[title,int(x.entradas),money(x.neto),pct(x.dd,3),money(y.neto),pct(y.dd,3),int(x.liquidaciones),int(x.sin_capital)+" / "+int(y.sin_capital)]),0)+
+ '<p class="note">¹ Candidatas sin efectivo libre para abrir, con el rango actual y sin él. Las posiciones spot ya abiertas consumen presupuesto en la versión con mínimo de 10 USDT.</p>',true);
+ const volume=v.stress["Primer minuto con volumen"];
+ if(volume)html+=section("Esperar a que haya negociación","Se mantiene la hora de decisión. Si el primer minuto tiene volumen cero, se toma la apertura del primer minuto con actividad. El precio disponible dentro de la vela puede ser distinto.",
+ table(["Filtro","Entradas","Aplazadas","Espera media¹","Máxima","Neto","Cambio"],volume.map((x,i)=>[i?"Sin rango":"Actual",int(x.entradas),int(x.entradas_demoradas),x.entradas_demoradas?number(x.demora_total_min/x.entradas_demoradas,1)+" min":"—",int(x.demora_max_min)+" min",money(x.neto),money(x.neto-(i?b:a).neto)]))+
+ '<p class="note">¹ Media entre las entradas aplazadas. Esta prueba solo cambia el momento de entrada.</p>',true);
+ html+=section("Objetivos y ventas","Un objetivo puede alcanzarse sin venta si el tramo o el remanente no son viables.",
+ compare([["TP1 alcanzado",x=>int(x.tp1)],["TP1 ejecutado en el modelo",x=>int(x.ventas_tp1)],["TP2 alcanzado",x=>int(x.tp2)],["TP2 ejecutado en el modelo",x=>int(x.ventas_tp2)],["Algún tramo bajo mínimo",x=>int(x.alguna_fuera_minimo)],["Abiertas bajo mínimo",x=>int(x.abiertas_bajo_minimo)]])+
+ '<p class="note">El diagnóstico usa los filtros actuales. En perpetuos una reducción puede estar exenta de la restricción de importe.</p>');
+ html+=section("Tiempo de permanencia","Con el ADX actual. Cada fila cuenta posiciones que duraron al menos el tiempo indicado.",
+ table(["Duración","Operaciones","Tiempo total","Neto USDT"],v.durations.map(x=>[when(x.horas),int(x.duracion_al_menos),pct(x.fraccion_tiempo,1),money(x.neto_duracion_larga)]))+
+ '<p class="note">Los grupos son acumulativos. Una operación de 90 días está incluida también en las filas de menor duración.</p>');
+ return html;
+}
+function lots(v){
+ let html="";
+ if(v.contracts.length){
+   for(const scope of ["cartera","BTC"]){
+     const rows=v.contracts.filter(x=>x.universo===scope);
+     const data=rows.filter(x=>x.regla==="actual").map(x=>{
+       const y=rows.find(k=>k.regla==="sin_rango"&&k.politica===x.politica&&k.apalancamiento===x.apalancamiento);
+       return [x.politica==="retener"?"Retener":"Tres tramos",x.apalancamiento+"x",int(x.rechazo_entrada),int(x.rechazo_tramos),int(x.entradas),money(x.neto),pct(x.dd,3),int(y.entradas),money(y.neto),money(y.neto-x.neto)];
+     });
+     html+=section(scope==="BTC"?"Solo BTC en contratos enteros":"Cartera en contratos enteros","Cada orden se redondea hacia abajo según el paso del contrato. Un rechazo mantiene libre el par para las señales posteriores. Los resultados incluyen costes y financiación.",
+       table(["Política","Tamaño","Rechazos al abrir","Por parciales","Entradas","Neto USDT","Caída máx.","Entr. sin rango","Neto sin rango","Diferencia"],data)+
+       (scope==="cartera"?tip("«Tres tramos» exige desde el inicio que quepan ambos parciales y el cierre. «Retener» conserva la cantidad de un parcial demasiado pequeño. Son escenarios de viabilidad. El bot de futuros puede requerir revisión manual ante una reducción no confirmada."):""),true);
+   }
+   html+=section("Filtros utilizados","Se aplican retrospectivamente las condiciones de cantidad, paso e importe de la consulta actual.",
+     "<p>Una reducción exige la cantidad mínima del instrumento. En el modelo no se exige para esa reducción el importe mínimo que sí se aplica en una apertura. Los rechazos se cuentan sobre señales disponibles, tras verificar posición y reentrada.</p>");
+ }else{
+   const old=D.panels.anterior,now=D.panels.spot;
+   const rows=Object.keys(D.plans).map(k=>{
+     const x=old[k][state.period].results.actual,y=now[k][state.period].results.actual;
+     return [D.plans[k],int(y.entradas),int(y.ventas_tp1)+" / "+int(y.tp1),int(y.ventas_tp2)+" / "+int(y.tp2),money(x.neto),money(y.neto),money(y.neto-x.neto),int(y.abiertas_bajo_minimo)];
+   });
+   html+=section("Efecto del mínimo de 10 USDT","Con el ADX actual. Los objetivos se muestran como ventas ejecutadas en el modelo sobre objetivos alcanzados. La diferencia compara el mínimo de 10 con las fracciones ideales.",
+     table(["Perfil","Entradas","Ventas / TP1","Ventas / TP2","Neto anterior","Neto actual","Diferencia","Abiertas < mín."],rows,Object.keys(D.plans).indexOf(state.plan))+
+     tip("Con 10 USDT, una venta del 60 % dejaría unos 4 USDT. Si el instrumento exige 5 USDT para vender, se omite ese parcial y se conserva la posición. Alcanzar TP1 activa el seguimiento."),true);
+   const current=now[state.plan][state.period];
+   html+=section("Inventario bajo el mínimo de venta","Spot con mínimo de 10 USDT. Una caída tras la compra puede dejar el inventario por debajo del mínimo de venta. El neto a mercado incluye el valor estimado de esos activos.",
+     table(["Filtro","Pares","Valor¹","Neto a mercado","Neto sin ese valor"],current.small.map((assets,i)=>{
+       const value=Object.values(assets).reduce((a,b)=>a+b,0),x=i?current.results.sin_rango:current.results.actual;
+       return [i?"Sin rango":"Actual",int(Object.keys(assets).length),number(value),money(x.neto),money(x.neto-value)];
+     }))+'<p class="note">¹ Valor de salida en USDT tras costes. La última columna asigna un valor cero a ese inventario para mostrar su efecto. Las unidades siguen en cartera.</p>'+
+     (Object.keys(current.small[0]).length?table(["Inventario actual","Valor neto estimado"],Object.entries(current.small[0]).map(([s,x])=>[s,number(x,3)])):""),true);
+ }
+ const set=v.contracts.length?v.sizing:D.panels.anterior[state.plan][state.period].sizing;
+ html+=section("Sensibilidad al presupuesto","Sobre las entradas fraccionarias originales. Se escala el tamaño y se comprueba si caben los tres tramos. Este diagnóstico mantiene fijas las fechas de entrada.",
+ table(["Capital","1 % inicial","Órdenes inviables","Admiten tres tramos"],set.map(x=>[int(x.capital),int(x.nominal_inicial),int(x.entrada_inviable),pct(x.frac_viable,1)])));
+ return html;
+}
+function pairs(v){
+ const list=rule=>Object.fromEntries(v.pairs.filter(x=>x.regla===rule).map(x=>[x.par,x])),a=list("actual"),b=list("sin_rango");
+ const ord=D.symbols.slice().sort((x,y)=>a[y].neto-a[x].neto);
+ const byAsset=ord.map(sym=>{
+   const x=a[sym],y=b[sym];
+   return [sym,int(x.entradas),int(x.abiertas),x.cerradas?pct(x.aciertos/x.cerradas,1):"s/d",money(x.neto),money(x.neto_abiertas),money(y.neto),money(y.neto-x.neto),money(D.initial*v.omissions.find(k=>k.omitido===sym).actual)];
+ });
+ let html=section("Contribución de cada par","Importes en USDT. La última columna recalcula el resultado de toda la cartera con la regla actual excluyendo solo ese par.",
+ table(["Par","Entradas","Abiertas","Acierto cerradas","Neto actual","De abiertas","Sin rango","Diferencia","Cartera sin ese par"],byAsset),true);
+ html+=section("Posiciones pendientes al corte","Con el rango actual. La rentabilidad de cada operación se calcula sobre su importe nominal.",
+ table(["Par","Lado","Entrada UTC","Duración","ADX al entrar","Excursión adversa","Retorno","Neto USDT"],v.pending.slice().sort((a,b)=>a.neto-b.neto).map(x=>[x.par,x.lado,x.apertura,when(x.horas),number(x.adx),fmtPct(x.mae),fmtPct(x.retorno_nominal),money(x.neto)])),true);
+ if(state.period==="completo"){
+   const annual=panel().annual,y=annual.filter(x=>x.regla==="sin_rango");
+   html+=section("Años de la cartera continua","Las posiciones atraviesan el cambio de año.",table(["Año","Actual","Sin rango","Caída actual"],annual.filter(x=>x.regla==="actual").map((x,i)=>[x.fecha,fmtPct(x.retorno,3),fmtPct(y[i].retorno,3),pct(x.dd,3)])));
+ }
+ html+=section("Tenencia pasiva","Asignación inicial sin rebalancear. La cesta de 1 % por activo conserva el resto en efectivo y espera al alta de cada par.",table(["Referencia spot","Retorno","Caída máxima"],Object.entries(win().benchmarks).map(([k,x])=>[k,fmtPct(x.retorno),pct(x.dd)])),state.period==="prueba");
+ const months=v.months;
+ const max=Math.max(.000001,...months.map(x=>Math.abs(x.retorno)));
+ let cells='<div class="scroll"><div class="yeargrid"><strong>Año</strong>'+["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"].map(m=>'<strong>'+m+'</strong>').join("");
+ for(const x of months){
+   if(x.fecha.endsWith("-01"))cells+='<strong>'+x.fecha.slice(0,4)+'</strong>';
+   const tone=x.retorno>0?"up":x.retorno<0?"down":"muted";
+   cells+='<span style="background:color-mix(in srgb,var(--'+tone+') '+(3+24*Math.sqrt(Math.abs(x.retorno)/max))+'%, var(--paper))">'+signed(x.retorno*100,2)+'</span>';
+ }
+ html+=section(state.period==="prueba"?"Meses de la prueba de 2026 · %":"Meses de la cartera continua · %",(state.period==="prueba"?"La prueba comienza sin posiciones. ":"")+"Rango actual. Cada mes parte del cierre anterior y diciembre de 2026 termina el día 28.",cells+'</div></div>',true);
+ if(state.period==="completo" && panel().starts.length){
+   const starts=panel().starts,groups=[["cartera","Cartera"],["BTC","Solo BTC"]];
+   const med=values=>{const t=values.slice().sort((x,y)=>x-y);return (t[t.length/2-1]+t[t.length/2])/2};
+   const summaries=[],details=[];
+   for(const [scope,name] of groups){
+     const selected=starts.filter(x=>x.universo===scope);
+     const ref=selected.filter(x=>x.regla==="actual"),other=Object.fromEntries(selected.filter(x=>x.regla==="sin_rango").map(x=>[x.inicio,x]));
+     const a=ref.map(x=>x.neto),b=ref.map(x=>other[x.inicio].neto);
+     summaries.push([name,int(a.filter(x=>x>0).length),int(a.filter(x=>x<0).length),int(ref.filter(x=>!x.entradas).length),
+       money(Math.min(...a)),money(med(a)),money(Math.max(...a)),money(med(b)),int(a.filter((x,i)=>b[i]>x+1e-9).length)]);
+     details.push('<details><summary>'+name+' · Ver las 48 fechas de inicio</summary>'+
+       table(["Inicio","Fin","Entradas","Neto","De abiertas","Caída","Entr. sin rango","Neto sin rango","Diferencia"],
+         ref.map((x,i)=>[x.inicio,x.fin,int(x.entradas),money(x.neto),money(x.neto_abiertas),pct(x.dd,3),int(other[x.inicio].entradas),money(b[i]),money(b[i]-a[i])]))+'</details>');
+   }
+   html+=section("Empezar en otro mes","Se inicia una cartera sin posiciones cada mes y se opera durante doce meses. Cada resultado se expresa en USDT. Dos ventanas consecutivas comparten once meses.",
+     table(["Universo","Positivas","Negativas","Sin entradas","Peor","Mediana","Mejor","Mediana sin rango","Mejoran sin rango"],summaries)+
+     '<p class="note">La frecuencia de períodos positivos no es una probabilidad de éxito futuro. Los reinicios excluyen pérdidas y bloqueos heredados de períodos anteriores.</p>'+details.join(""),true);
+ }
+ return html;
+}
+function methods(){
+ const planTable=Object.keys(D.plans).map(k=>[D.plans[k],D.intervals[k][0],D.intervals[k].slice(1).join(" + ")||"Ninguna"]);
+ let html=section("Seis planes independientes","Las temporalidades se alinean por cierre completo en UTC. Se exigen al menos 55 cierres disponibles por intervalo.",table(["Perfil","Entrada","Confirmaciones"],planTable));
+ html+=section("Qué se compara","La compra exige cierre por encima de EMA10 y EMA10 por encima de EMA55. La venta exige el orden inverso.",
+ '<p>Con LazyBear verde claro para compras o rojo claro para ventas, el ADX debe subir durante tres lecturas. Con rojo oscuro para compras o verde oscuro para ventas, debe bajar. Se conserva el contador estricto de color en la entrada.</p><p>El rango actual exige ADX mayor que 23 y como máximo 34 en cada intervalo. «Sin rango» conserva la pendiente. «Sin ADX» retira ambos requisitos.</p>');
+ html+=section("Tamaño y riesgo","Capital inicial de 1.000 USDT, tamaño de referencia del 1 % del saldo realizado por operación y una posición por par.",
+ '<p>En spot actualizado se solicitan al menos 10 USDT. Se comprueba cada parcial y su remanente con los límites de cantidad e importe. En el modelo original se permiten fracciones ideales. Los perpetuos usan 1x para comparar señales y 10x solo en el escenario específico.</p><p>TP1 se activa al 0,3 % y TP2 al 0,5 %, para vender el 60 % y el 20 % del tamaño original. El seguimiento del 0,3 % respeta un suelo de avance del 0,2 % después de TP1. En spot no hay stop automático ni cierre por giro antes de TP1.</p>');
+ html+=section("Precios y costes","Se usa la apertura del minuto siguiente a la vela de señal. Se modelan los dos extremos y el cierre en cada minuto.",
+ '<p>Se prueba primero el mínimo en velas alcistas o planas y el máximo en velas bajistas. Las variantes invierten el orden, retrasan la entrada y cambian la disponibilidad de confirmaciones. Una vela no revela el libro de órdenes ni los precios exactos disponibles.</p><p>Comisión por lado del 0,10 % en spot y 0,06 % en contratos lineales. El deslizamiento base es de 0,02 % por operación de compra o venta. Las tasas de financiación históricas se aplican al remanente. La liquidación de margen aislado usa una aproximación por precio de marca.</p>');
+ html+=section("Alcance de los datos","Bybit V5, operaciones públicas, velas, precios de marca y financiación. Universo elegido a partir de la lista actual del bot, con sesgo de supervivencia.",
+ table(["Verificación","Volumen"],[["Velas de negociación nativas",int(D.candles)],["Velas recuperadas con minutos completos",int(D.repaired)],["Tasas con precio de marca",int(D.rates)],["Velas cotejadas con el motor de señales",int(D.audit.indicadores)],["Transacciones en muestras de control",int(D.audit.transacciones)],["Ventanas independientes del algoritmo de entrada",int(D.audit.ventanas)]])+
+ '<p class="note">Las ventanas de control pueden solaparse. La prueba reservada de 2026 empieza sin posiciones previas. En la cartera continua las posiciones pasan de un año al siguiente. Los tamaños, costes y precios simulados no garantizan que Bybit hubiera ejecutado cada orden.</p>',true);
+ return html;
+}
+function render(){
+ const v=view(),a=v.results.actual,b=v.results.sin_rango;
+ const period=win();
+ $("subtitle").textContent=D.categories[state.market]+"  ·  "+D.plans[state.plan]+"  ·  "+period.start+" a "+period.end+"  ·  "+units(D.symbols.length,"par","pares")+" USDT";
+ $("kpis").innerHTML=metrics("Neto actual · USDT",money(a.neto),percent(a.retorno,3)+" sobre "+int(D.initial)+" USDT")+
+ metrics("Neto sin rango · USDT",money(b.neto),signed(b.neto-a.neto)+" frente al actual")+
+ metrics("Cierres excluidos por rango",pct(v.filters.rechazo_rango,1),int(v.filters.excluidas)+" de "+units(v.filters.pendientes_mtf,"candidato","candidatos"))+
+ metrics("Entradas actuales",int(a.entradas),units(a.cerradas,"cerrada","cerradas")+" · "+units(a.abiertas,"abierta","abiertas"));
+ document.querySelectorAll("[data-tab]").forEach(t=>t.setAttribute("aria-pressed",t.dataset.tab===state.tab));
+ $("panel").innerHTML=({results,adx,grid,risk,lots,pairs,methods})[state.tab](v,a,b);
+ if(state.tab==="results"){
+    chartIndex=v.equity.actual.length;
+    $("day").oninput=ev=>{chartIndex=Number(ev.target.value);draw()};
+    draw();
+ } else if(state.tab==="grid")updateRange();
+}
+for(const name of ["market","period","plan"])$(name).addEventListener("change",()=>{state[name]=$(name).value;render()});
+document.addEventListener("click",event=>{
+ const b=event.target.closest("button");if(!b)return;
+ if(b.dataset.tab){state.tab=b.dataset.tab;render()}
+ if(b.dataset.plan){state.plan=b.dataset.plan;$("plan").value=state.plan;render();document.querySelector('[data-plan="'+state.plan+'"]').focus({preventScroll:true})}
+ if(b.dataset.range){state.threshold=b.dataset.range;updateRange()}
+});
+window.addEventListener("resize",draw);
+window.matchMedia("(prefers-color-scheme:dark)").addEventListener("change",draw);
+render();
+</script>
+</body>
+</html>

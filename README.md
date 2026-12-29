@@ -66,7 +66,7 @@ Consulta [el ejemplo de entorno](.env.example) y [la configuración](bot/config.
 | `AUTO_OPEN_POSITIONS` | Registra las posiciones en el gestor local para parciales y seguimiento. El permiso de enviar órdenes lo controla `EXECUTE_ORDERS`. |
 | `USE_TRADES_FOR_TPSL` | Con `1` evalúa también precios de operaciones individuales, además del ticker. |
 | `USE_FAKE_CAPITAL_WHEN_DRY`, `FAKE_CAPITAL_USDT` | Activa el saldo ficticio y define su valor inicial. Los resultados de la simulación se guardan en memoria. |
-| `ORDER_QTY`, `ORDER_USD`, `ORDER_PCT` | El primer valor positivo en ese orden define la cantidad base, el importe fijo o la fracción del capital. `0.01` equivale al 1 %. En lineales solo el cálculo porcentual se multiplica por `FUTURES_LEVERAGE`. |
+| `ORDER_QTY`, `ORDER_USD`, `ORDER_PCT` | El primer valor positivo en ese orden define la cantidad base de referencia, el importe fijo o la fracción del capital. `0.01` equivale al 1 %. Cada entrada spot en pares USDT tiene un mínimo de **10 USDT**. En lineales solo el cálculo porcentual se multiplica por `FUTURES_LEVERAGE`. |
 | `FUTURES_LEVERAGE`, `FUTURES_MARGIN_MODE` | Preferencias para futuros. El apalancamiento admite enteros de 1 a 125 y el margen acepta `isolated` o `cross`. El arranque no modifica esos valores en Bybit. |
 | `TP1_PCT`, `TP2_PCT` | Distancias al precio de entrada como fracciones. `0.003` equivale al 0,3 %. |
 | `TP1_FRAC`, `TP2_FRAC` | Fracciones de la cantidad inicial. Su suma no debe superar 1. |
@@ -81,7 +81,7 @@ El histórico se carga progresivamente. Con todos los pares puede tardar varios 
 
 ### Perfiles de entrada
 
-La estrategia calcula EMA de 10 y 55 períodos, ADX, ATR y el oscilador LazyBear. Para cada entrada se exige que sus intervalos de confirmación estén activos y respalden la misma dirección. La carga inicial y la recuperación de velas perdidas actualizan los indicadores sin reproducir órdenes antiguas.
+La estrategia calcula EMA de 10 y 55 períodos, ADX, ATR y el oscilador LazyBear. Con al menos 100 velas cerradas, NumPy calcula las métricas de régimen sobre las últimas 200 disponibles. Para cada entrada se exige que sus intervalos de confirmación estén activos y respalden la misma dirección. La carga inicial y la recuperación de velas perdidas actualizan los indicadores sin reproducir órdenes antiguas.
 
 | `DEPENDENCY_PROFILE` | Entrada | Confirmación |
 | --- | --- | --- |
@@ -93,6 +93,59 @@ La estrategia calcula EMA de 10 y 55 períodos, ADX, ATR y el oscilador LazyBear
 | `Pruebas (no usar)` | 1m | Ninguna. Reservado para ensayos. |
 
 Con `BOT_ENV=prod` se excluyen los intervalos inferiores a una hora. En ese entorno Light queda sin entrada. Para Intraday en consola puedes configurar `TIMEFRAMES=1h,4h,12h`. El diagnóstico avisa si los intervalos iniciales no completan ningún plan del perfil.
+
+### Cómo leer una señal en Telegram
+
+**🎛 Modo** elige la dirección y el mercado. **🎯 Operar** elige el perfil de cada símbolo. Al cerrar la vela de entrada, el bot exige que la última vela cerrada procesada de **cada** intervalo superior del plan cumpla las condiciones en la misma dirección. Por ejemplo, con Light a las 10:15 se contrasta el cierre de 15 minutos con el cierre horario de las 10:00. El precio que se mueve entre cierres sirve para vigilar posiciones y alertas.
+
+| Dirección de entrada | Orden del precio y las medias | LazyBear y ADX, una de las dos combinaciones |
+| --- | --- | --- |
+| `BUY` (alcista) | Cierre > EMA10 > EMA55 | Verde claro con ADX ascendente o rojo oscuro con ADX descendente |
+| `SELL` (bajista) | Cierre < EMA10 < EMA55 | Rojo claro con ADX ascendente o verde oscuro con ADX descendente |
+
+- En ambas direcciones el ADX de 14 períodos debe ser **mayor que 23 y como máximo 34**. Se comparan sus tres últimas lecturas sin redondear. Por ejemplo, 24 → 25 → 26 es ascendente y 24 → 26 → 25 no cumple ninguna pendiente.
+- En la vela de entrada hay un filtro adicional. Tras rojo oscuro, desde el sexto verde claro consecutivo se bloquea esa vía de compra. Tras verde oscuro se aplica lo mismo al sexto rojo claro para venta. Este contador no se exige para confirmar en los intervalos superiores.
+- `BOTH` acepta cualquiera de las dos direcciones y en el menú solo está disponible con futuros lineales. En spot, `SELL` permite simular la dirección bajista. Las entradas reales de spot solo admiten `BUY`.
+- En `/cond_all`, el texto de mercado describe los indicadores. Una clasificación de tendencia por sí sola no abre ni bloquea una posición. El bot comprueba también el perfil, las posiciones existentes y, si está activa la protección de reentrada, un toque a la EMA55 y una nueva señal del mismo lado.
+- En spot, el cierre automático por cambio de tendencia y el stop de seguimiento esperan a que el precio alcance TP1. Antes de TP1 una caída puede dejar la posición abierta. Los objetivos predeterminados son el 0,3 % para vender el 60 % y el 0,5 % para vender otro 20 % del tamaño inicial. Cada parcial depende de los límites del instrumento.
+
+### Mínimo de compra y salidas spot
+
+En pares spot cotizados en USDT, cada tamaño positivo se ajusta a un **mínimo de 10 USDT** en todos los perfiles, intervalos y modos. Con el 1 % de 400 USDT, el importe solicitado será 10 USDT (2,5 % efectivo). Con el 1 % de 2.000 USDT será 20 USDT. Si los tres tamaños están en cero, el bot conserva el tamaño desactivado. Si el capital simulado no alcanza, omite la apertura. La regla no modifica los contratos de futuros ni convierte la divisa de otros pares.
+
+Las compras reales se piden por importe con [`marketUnit=quoteCoin`](https://bybit-exchange.github.io/docs/v5/order/create-order) sin préstamo. Si fijas una cantidad base, el precio de la señal determina el presupuesto en USDT. El inventario se toma de la ejecución confirmada y descuenta las comisiones cobradas en moneda base. Un llenado incompleto puede quedar por debajo de lo solicitado. El bot no envía otra compra para compensarlo.
+
+Las ventas usan las unidades disponibles y los [filtros del instrumento](https://bybit-exchange.github.io/docs/v5/market/instrument). Si el parcial o el resto redondeado quedan por debajo del mínimo, se conserva esa cantidad para la salida posterior. El seguimiento se activa al alcanzar TP1 aunque se omita la venta. Con un mínimo de venta de 5 USDT y una entrada de 10 USDT, vender el 60 % dejaría unos 4 USDT. El segundo parcial sería de unos 2 USDT. Con los precios objetivo predeterminados se conserva el 100 % hasta el cierre. La simulación usa 5 USDT como referencia si falla la consulta pública. Los saltos de precio y los cambios de filtros pueden impedir una venta real.
+
+## Backtest histórico
+
+La [guía de reproducción](backtest/README.md) explica cómo comparar los seis planes, los filtros ADX, los costes y el valor de las posiciones abiertas con datos públicos de Bybit. El estudio mantiene separadas la versión fraccionaria original y la versión con mínimo de 10 USDT. Sus dependencias, históricos y resultados se quedan fuera del contenedor del bot.
+
+## Railway con precios reales y Telegram privado
+
+El [Dockerfile](Dockerfile) instala con `uv.lock` las dependencias de ejecución de Python 3.14, omite el extra de IA y ejecuta el diagnóstico durante la construcción. El contenedor inicia `python -m bot` y solo lee las variables del servicio. Mantén una única réplica activa sin suspensión. El bot consulta Telegram por *polling* y abre conexiones salientes a Bybit. No requiere dominio, puerto público ni comprobación HTTP. El archivo [railway.json](railway.json) documenta la configuración heredada. Para servicios nuevos revisa los ajustes del servicio o la [configuración actual de Railway](https://docs.railway.com/config-as-code).
+
+En **Variables** del servicio añade `TELEGRAM_BOT_TOKEN` de BotFather y `TG_ADMIN_CHAT_ID` con el ID positivo de tu chat privado. Guarda el token únicamente como secreto. El resto de la configuración para este modo se puede pegar en el [editor de variables de Railway](https://docs.railway.com/variables).
+
+```dotenv
+BYBIT_TESTNET=0
+EXECUTE_ORDERS=0
+MARKET=spot
+TRADE_DIRECTION=BUY
+BOT_ENV=dev
+DEPENDENCY_PROFILE=Light
+TIMEFRAMES=1m,15m,1h
+AUTO_OPEN_POSITIONS=1
+USE_FAKE_CAPITAL_WHEN_DRY=1
+TG_MIRROR_ENABLED=0
+```
+
+- `BYBIT_TESTNET=0` selecciona los precios de la red principal. `EXECUTE_ORDERS=0` mantiene las operaciones en el saldo ficticio. Deja sin configurar las claves privadas de Bybit y OpenAI.
+- `BOT_ENV=dev` habilita los 15 minutos de Light incluso en el entorno de Railway llamado `production`. El intervalo de 1 minuto sirve para observar el mercado. Si omites `SYMBOLS`, se usa la lista de pares del proyecto.
+- Aplica los cambios de variables y comprueba en los registros que aparecen `órdenes desactivadas` y `Run polling for bot`. Usa un único proceso por token. Para probar en local mientras Railway sigue activo usa `python -m bot --paper`, que deja Telegram en manos de Railway.
+- Abre el chat privado y envía `/start`. Si el menú no aparece, comprueba que `TG_ADMIN_CHAT_ID` corresponde a tu cuenta personal y que no hay otro proceso usando el mismo token.
+- Elige **🎯 Operar → BTCUSDT → Light** para seguir ese par. El bot cargará las velas cerradas de 15 minutos y 1 hora y abrirá los canales de precios y velas. Comprueba los canales con `/ws` y los indicadores con `/cond_all`. Las suscripciones y el saldo simulado se guardan en memoria. Tras un reinicio hay que volver a elegir el plan.
+- Para actualizar el código mediante la [CLI de Railway](https://docs.railway.com/cli), comprueba el destino con `npx @railway/cli status` y ejecuta `npx @railway/cli up --service botcrypto` desde la raíz del proyecto vinculado. Si ya tienes la CLI instalada, puedes usar `railway` en lugar de `npx @railway/cli`. El despliegue por CLI incluye los archivos locales al volver a ejecutar `up`.
 
 ## Telegram
 

@@ -1,0 +1,15 @@
+.git/
+.github/
+.idea/
+.venv/
+.env*
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+*.log
+tests/
+backtest/
+data/
+output/
+tmp/

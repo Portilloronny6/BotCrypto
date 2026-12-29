@@ -1,0 +1,9 @@
+*
+!pyproject.toml
+!uv.lock
+!bot/
+!profit.png
+!lost.png
+**/__pycache__/
+**/*.py[cod]
+**/.env*

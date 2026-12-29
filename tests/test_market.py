@@ -75,6 +75,82 @@ def test_warmup_skips_only_unused_intermediate_regimes():
         assert normal.regime == fast.regime
 
 
+def test_regime_matches_reference_at_warmup_and_rollover():
+    """Valores del cálculo original al comenzar y al desplazar la ventana de 200 velas."""
+    strategy = StrategyRT("BTCUSDT", "15m")
+    series = list(candles(201))
+    strategy.replay(series[:99])
+    assert strategy.regime is None
+    strategy.on_candle_close(series[99])
+    assert strategy.regime == {
+        "direction": "DOWN",
+        "confidence": 1.0,
+        "metrics": {
+            "ratio_price_above_both": 0.4,
+            "ratio_price_below_both": 0.37,
+            "ratio_ema10_above_ema55": 0.55,
+            "ratio_between_emas": 0.23,
+            "lr_slope_norm": -0.000675,
+            "ema55_slope_norm": 0.000076,
+            "adx_mean": 36.48,
+            "adx_up_ratio": 0.52,
+            "atr_pct_mean": 0.0169,
+            "hh_hl_score": -1,
+            "window": 100,
+        },
+    }
+    strategy.replay(series[100:])
+    assert strategy.regime["direction"] == "UP"
+    metrics = strategy.regime["metrics"]
+    assert metrics["window"] == 200
+    assert metrics["hh_hl_score"] == 3
+    assert metrics["lr_slope_norm"] == 0.000366
+    assert metrics["adx_mean"] == 39.3
+    assert all(type(value) in (float, int) for value in metrics.values())
+
+
+def test_regime_rounds_partial_window_ratios_like_python():
+    strategy = StrategyRT("BTCUSDT", "1m")
+    for price in [1.0] * 134 + [2.0] * 26:
+        strategy.update_only({"high": price, "low": price, "close": price})
+    metrics = strategy.regime["metrics"]
+    # 26/160 da 0.1625. Redondear el escalar de NumPy daría 0.162.
+    assert metrics["ratio_price_above_both"] == metrics["ratio_ema10_above_ema55"] == 0.163
+    assert metrics["hh_hl_score"] == 0
+
+
+def test_symmetric_prices_do_not_add_directional_points():
+    strategy = StrategyRT("BTCUSDT", "1m")
+    half = [100 + math.sin(i * 0.1) for i in range(55)]
+    for price in half + half[::-1]:
+        strategy.update_only({"high": price + 0.45, "low": price - 0.5, "close": price})
+    assert strategy.regime["metrics"]["lr_slope_norm"] == 0.0
+    assert strategy.regime["direction"] == "RANGE"
+    assert strategy.regime["confidence"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("threshold", "towards", "direction", "confidence"),
+    [
+        (18.0, -math.inf, "TRANSITION", 0.5),
+        (18.0, 18.0, "UP", 0.5),
+        (22.0, 22.0, "UP", 0.5),
+        (22.0, math.inf, "UP", 1.0),
+    ],
+)
+def test_regime_uses_unrounded_adx_at_thresholds(threshold, towards, direction, confidence):
+    strategy = StrategyRT("BTCUSDT", "1m")
+    for i in range(100):
+        price = 100 + i * 0.2
+        strategy.update_only({"high": price + 1, "low": price - 1, "close": price}, compute_regime=False)
+    # La media está a menos de un ulp del umbral aunque la métrica publicada parezca idéntica.
+    strategy.adx_hist_long.clear()
+    strategy.adx_hist_long.extend([math.nextafter(threshold, towards)] * 51 + [threshold] * 49)
+    regime = strategy._analyze_regime()
+    assert regime["metrics"]["adx_mean"] == threshold
+    assert (regime["direction"], regime["confidence"]) == (direction, confidence)
+
+
 @pytest.mark.parametrize(("interval", "days"), [("D", 1), ("W", 7), ("M", 29), ("60", 1 / 24)])
 def test_end_is_inclusive_utc(interval, days):
     start = int(datetime(2024, 2, 1, tzinfo=UTC).timestamp() * 1000)

@@ -1,6 +1,8 @@
 import math
 import time
 
+from bot.spot import is_spot_usdt, partial_sale
+
 from .models import Position
 
 type Counters = dict[str, int | float]
@@ -126,7 +128,16 @@ class PositionManager:
                 qty = min(qty_remain, qty_init * fraction) if qty_init > 0 else 0.0
                 if fraction <= 0 or (qty_init > 0 and qty <= 0):
                     continue
-                qty_remain = max(0.0, qty_remain - qty)
+                if qty_init > 0 and is_spot_usdt(market, symbol):
+                    sale = partial_sale(meta.get("spot_lot") or {}, qty_init, qty_remain, fraction, last, entry)
+                    if sale is None:
+                        # El objetivo se alcanzó y activa el seguimiento. No se
+                        # registra una venta, una comisión ni una ganancia ficticia.
+                        meta[f"{label.lower()}_held"] = True
+                        continue
+                    qty, qty_remain = sale
+                else:
+                    qty_remain = max(0.0, qty_remain - qty)
                 gross = (last - entry) * qty * (1 if side == "long" else -1)
                 rate = max(0.0, float(meta.get("fee_rate") or 0.0))
                 opening, closing = entry * qty * rate, last * qty * rate
