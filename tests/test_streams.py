@@ -1,6 +1,7 @@
 import asyncio
 import json
-from unittest.mock import AsyncMock
+import time
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from websockets.asyncio.server import serve
@@ -228,3 +229,139 @@ def test_scoped_network(market):
     assert first._mux_for(market) is first._mux_for(market)
     assert first._mux_for(market) is not second._mux_for(market)
     assert "testnet" in first._mux_for(market).url and "testnet" not in second._mux_for(market).url
+
+
+def ticker(price):
+    return {"topic": "tickers.BTCUSDT", "type": "snapshot", "data": {"lastPrice": price}}
+
+
+async def test_slow_consumer_never_blocks_the_reader_or_other_topics():
+    mux = PublicMux("spot")
+    gate, prices, bars = asyncio.Event(), [], []
+
+    async def slow(message):
+        await gate.wait()
+        prices.append(message["data"]["lastPrice"])
+
+    async def candle(message):
+        bars.append(message["data"][0]["n"])
+
+    mux.run = asyncio.Event().wait
+    await mux.subscribe("tickers.BTCUSDT", slow)
+    await mux.subscribe("kline.60.BTCUSDT", candle)
+    async with asyncio.timeout(1):
+        await mux.on_message(ticker("1"))
+        await asyncio.sleep(0)
+        for n in range(1000):
+            await mux.on_message(ticker(str(n + 2)))
+        await mux.on_message({"topic": "kline.60.BTCUSDT", "data": [{"confirm": True, "n": 1}]})
+        await eventually(lambda: bars)
+    gate.set()
+    await eventually(lambda: len(prices) == 3)
+    assert prices == ["1", "1000", "1001"], "Tras el atraso solo cuentan los últimos precios"
+    await mux.stop()
+
+
+async def test_full_candle_queue_keeps_every_close():
+    mux = PublicMux("spot")
+    gate, closes = asyncio.Event(), []
+
+    async def slow(message):
+        await gate.wait()
+        if message["data"][0]["confirm"]:
+            closes.append(message["data"][0]["n"])
+
+    mux.run = asyncio.Event().wait
+    topic = "kline.60.BTCUSDT"
+    await mux.subscribe(topic, slow)
+    for n in range(1500):
+        await mux.on_message({"topic": topic, "data": [{"confirm": n % 5 == 0, "n": n}]})
+    gate.set()
+    await eventually(lambda: mux._queues[topic].empty() and len(closes) == 300)
+    assert closes == list(range(0, 1500, 5))
+    await mux.stop()
+
+
+@pytest.mark.parametrize("silent", [False, True])
+async def test_dead_or_silent_socket_is_replaced(monkeypatch, silent):
+    """Una conexión abierta que ya no entrega nada, o que solo responde a los latidos."""
+    monkeypatch.setattr("bot.ws.base.PROBE_AFTER", 0.05)
+    monkeypatch.setattr("bot.ws.base.PROBE_TIMEOUT", 0.2 if not silent else 5)
+    monkeypatch.setattr("bot.ws.base.SILENCE_LIMIT", 0.5 if silent else 60)
+    monkeypatch.setattr("bot.ws.base.STABLE_SESSION", 0)
+    sessions, got = [], asyncio.Queue()
+
+    async def bybit(ws):
+        sessions.append(ws)
+        first = len(sessions) == 1
+        async for raw in ws:
+            message = json.loads(raw)
+            if message["op"] == "subscribe":
+                await ws.send(json.dumps({"op": "subscribe", "success": True, "req_id": message["req_id"]}))
+                await ws.send(json.dumps(ticker(str(len(sessions)))))
+            elif message["op"] == "ping" and (silent or not first):
+                await ws.send('{"op":"pong"}')
+
+    mux = PublicMux("spot", heartbeat=0.05)
+    async with serve(bybit, "127.0.0.1", 0) as server:
+        mux.url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        await mux.subscribe("tickers.BTCUSDT", got.put)
+        try:
+            async with asyncio.timeout(5):
+                assert (await got.get())["data"]["lastPrice"] == "1"
+                assert (await got.get())["data"]["lastPrice"] == "2"
+            assert mux.reconnects == 1
+        finally:
+            await mux.stop()
+
+
+async def test_rejected_subscription_is_requested_again(monkeypatch):
+    monkeypatch.setattr("bot.ws.public.RETRY_DELAYS", (0.05,))
+    requests = []
+
+    async def bybit(ws):
+        async for raw in ws:
+            message = json.loads(raw)
+            if message["op"] != "subscribe":
+                continue
+            requests.append(message["args"])
+            ok = len(requests) > 1
+            await ws.send(json.dumps({"op": "subscribe", "success": ok, "ret_msg": "", "req_id": message["req_id"]}))
+
+    mux = PublicMux("spot", heartbeat=0.05)
+    async with serve(bybit, "127.0.0.1", 0) as server:
+        mux.url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        await mux.subscribe("kline.60.BTCUSDT", AsyncMock())
+        try:
+            await eventually(lambda: "kline.60.BTCUSDT" in mux._confirmed)
+            assert requests == [["kline.60.BTCUSDT"]] * 2 and mux.reconnects == 0
+        finally:
+            await mux.stop()
+
+
+async def test_first_ticker_on_a_quiet_socket_is_not_taken_for_silence():
+    """Una conexión que solo llevaba liquidaciones puede pasar horas callada."""
+    mux = PublicMux("linear")
+    mux.run = asyncio.Event().wait
+    await mux.subscribe("allLiquidation.BTCUSDT", AsyncMock())
+    await mux.subscribe("tickers.BTCUSDT", AsyncMock())
+    mux.last_connect_at = mux.last_data_at = mux.last_message_at = time.monotonic() - 3600
+    mux._pending = {"1": ("allLiquidation.BTCUSDT", 0.0), "2": ("tickers.BTCUSDT", 0.0)}
+    mux._acknowledge({"req_id": "1", "success": True})
+    assert mux._dead(time.monotonic()) is None
+    mux._acknowledge({"req_id": "2", "success": True})
+    assert mux.expects_data() and mux._dead(time.monotonic()) is None
+    assert mux._dead(time.monotonic() + 31) == "sin datos de mercado"
+    await mux.stop()
+
+
+def test_console_without_history_does_not_report_healthy_candles(monkeypatch):
+    for warmup, stale in ((False, set()), (True, {"kline.60.BTCUSDT"})):
+        app = App(Config(warmup_enabled=warmup))
+        worker = MagicMock(topic="kline.60.BTCUSDT", interval="60")
+        worker.get_status.return_value = {"last_message_ago": 1}
+        app.kline_workers[("BTCUSDT", "1h")] = worker
+        app.strategies[("BTCUSDT", "1h")] = MagicMock(last_closed_at=None)
+        now = time.monotonic()
+        assert app.watch.inspect(now) == set()
+        assert app.watch.inspect(now + app.watch.limit + 1) == stale

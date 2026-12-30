@@ -95,6 +95,9 @@ class StrategyRT:
         # Exponer últimas condiciones de señal evaluadas
         self.last_cond_long: bool = False
         self.last_cond_short: bool = False
+        # Cierre de la última vela en la que LazyBear perdió fuerza a favor de cada lado
+        self.weak_long_at: int | None = None
+        self.weak_short_at: int | None = None
         # Última condición de mercado calculada en cierre de vela
         self.last_condition: dict | None = None
         # Régimen (UP/DOWN/RANGE/TRANSITION)
@@ -500,6 +503,11 @@ class StrategyRT:
 
         adx_pos_slope, adx_neg_slope = self._compute_adx_slopes()
         lb_flags = self._lazybear_flags(snapshot.lazybear)
+        # Un largo pierde fuerza al salir del verde claro hacia abajo. Un corto, al salir del rojo claro hacia arriba.
+        if lb_flags["darkgreen"] or lb_flags["red"]:
+            self.weak_long_at = t
+        elif lb_flags["darkred"] or lb_flags["green"]:
+            self.weak_short_at = t
         # === NUEVO: mantener conteo de greens desde darkred y reds desde darkgreen ===
         if lb_flags.get("darkred"):
             # Arma ventana para tramo de greens

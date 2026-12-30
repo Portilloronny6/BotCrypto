@@ -2,7 +2,51 @@
 
 Este directorio permite comprobar qué señales genera el proyecto, cuáles pueden convertirse en posiciones y qué resultado dejan tras los costes. El [protocolo](PROTOCOLO.md) fija las preguntas, los períodos, los controles y las ampliaciones realizadas durante el estudio. Las herramientas de análisis se ejecutan localmente con datos públicos. No envían órdenes, mensajes ni configuraciones a Railway.
 
-## Leer primero
+## BTC Intraday en cinco años
+
+Este ensayo usa únicamente compras spot de BTCUSDT. Ejecuta los pasos de [preparación](#preparación) y luego elige el número de confirmaciones desde la raíz. Cada ejecución guarda sus propias tablas.
+
+```bash
+data/venv-estudio/bin/python -W error -m backtest.btc_intraday --corte 2026-12-30 --confirmaciones 1
+data/venv-estudio/bin/python -W error -m backtest.btc_intraday --corte 2026-12-30 --confirmaciones 2
+```
+
+El corte queda excluido. El ejemplo cubre del 30 de diciembre de 2021 al 29 de diciembre de 2026, ambos incluidos. Sin `--corte` se usan los cinco años anteriores a las 00:00 UTC de hoy. Para guardar otra ejecución por separado, indica `--out output/backtest/otra-corrida`.
+
+| Entrada | Una confirmación | Dos confirmaciones (predeterminado) |
+|---|---|---|
+| 1h | 4h | 4h y 12h |
+| 4h | 1d | 12h y 1d |
+| 6h | 1d | 12h y 1d |
+| 1d | 1w | Sin plan de referencia |
+
+Cada plan arranca con 1.000 USDT sin posiciones y compra el 1 % del saldo realizado, con un mínimo de 10 USDT. Tanto la entrada como cada confirmación deben cumplir la condición BUY completa. Se exige cierre > EMA10 > EMA55, `23 < ADX(14) <= 34`, y LazyBear verde claro con ADX ascendente o rojo oscuro con ADX descendente. Solo la entrada exige el límite de racha de LazyBear. Se permite una posición a la vez. Tras salir, una compra nueva requiere un toque a la EMA55 y otra señal de continuación. La comparación conserva los perfiles del servicio.
+
+Se usan [velas cerradas de Bybit](https://bybit-exchange.github.io/docs/v5/market/kline) y hasta 200 velas anteriores por intervalo. Se cotejan los precios con los minutos y los indicadores con `StrategyRT`. El cálculo considera la última confirmación disponible, incluido un cierre simultáneo. La entrada toma el primer precio negociado a partir del cierre. Se recorren las [transacciones públicas de BTCUSDT](https://public.bybit.com/spot/BTCUSDT/) en el orden del archivo para cada posición. El gestor del bot activa el seguimiento al alcanzar TP1 aunque los [mínimos de venta](https://bybit-exchange.github.io/docs/v5/market/instrument) impidan el parcial. Se simulan un 0,10 % de comisión y un 0,02 % de deslizamiento por lado. Las transacciones no reproducen las cotizaciones de compra y venta, la profundidad ni la latencia real.
+
+El programa reutiliza las velas de `data/bybit/` sin sobrescribirlas. Guarda los tramos adicionales en `data/btc-intraday/` y las operaciones públicas en `data/bybit/trades/spot/BTCUSDT/`. La primera ejecución puede tardar varios minutos. Los ZIP de `output/backtest/BTC-Una-confirmacion/` y `output/backtest/BTC-Intraday/` incluyen las siguientes salidas.
+
+- `resumen.csv` compara la salida habitual del perfil con el cierre del remanente en la última transacción de cada día UTC. Las carteras son independientes. Los importes están en USDT, los retornos y las caídas se expresan como fracciones. `dd_ticks` mide la caída máxima durante las posiciones y `dd` usa cierres diarios.
+- `operaciones.csv` recoge las operaciones del perfil. `operaciones_diarias.csv` recoge las del escenario sin posiciones nocturnas. Los precios incorporan deslizamiento. El neto ya descuenta ambos costes. Una operación abierta se valora al corte.
+- `filtros.csv` cuenta las compras candidatas y las que coinciden con la confirmación. Con una confirmación, los recuentos de medias, color y pendiente se aplican de forma acumulativa. `adx_bajo` y `adx_alto` desglosan el último descarte. `senales.csv` identifica cada entrada, posición ocupada o bloqueo de reentrada.
+- `capital.csv` y `calendario.csv` muestran saldos diarios y resultados por mes y año, sin reiniciar la cartera. `auditoria.json` incluye parámetros, cobertura, fuentes y huellas de los datos.
+- `sensibilidad.csv` repite las entradas con confirmaciones estrictamente anteriores, un minuto de retraso, deslizamientos de 0, 5 y 10 puntos básicos, el último precio de cada bloque activo de 50 ms o el modelo histórico con velas de un minuto. Cada prueba cambia un solo supuesto.
+
+### Cómo interpretar una confirmación
+
+En `comparacion.csv` se emparejan las compras por hora de señal para cada entrada y tipo de salida. Los resultados incluyen las variaciones del importe invertido al cambiar el saldo. La entrada de 1d carece de referencia con dos filtros. Para 1d con 1w se usa la última semana cerrada el lunes a las 00:00 UTC. El primer cierre con 55 semanas disponibles fue el 25 de julio de 2022. El calendario de las demás entradas se mantiene completo.
+
+Los archivos diarios de transacciones spot de BTCUSDT empiezan el 10 de noviembre de 2022. Antes de esa fecha se usa el modelo de velas de un minuto del estudio general. El campo `modelo` distingue la resolución de cada ejecución. El estudio exige que no quede una operación abierta al cambiar de fuente y conserva el saldo y los bloqueos anteriores. Las variantes `adverso_primero` y `favorable_primero` cambian el orden de los extremos del minuto inicial y de los minutos siguientes del tramo estimado. `desde_archivo.csv` repite ambas configuraciones desde el inicio de los archivos con saldo y bloqueos reiniciados.
+
+En spot, el seguimiento y el cierre por cambio de tendencia se habilitan al alcanzar el primer objetivo. Un día entero previo al objetivo cuyo máximo sea inferior al precio negociado de apertura de la posición no puede activar una salida ni marcar un máximo nuevo. En esos días se conserva el mínimo para medir la caída y el cierre para valorar el saldo. `dias_sin_cruce` cuenta esos días y `transacciones` cuenta los precios recorridos en los demás. Cuando el libro contiene operaciones estimadas por minuto se omite `dd_ticks`.
+
+Si hay una posición abierta al corte, `precio_salida` y el neto de esa fila son estimaciones a mercado con los costes de una venta hipotética. `abierta_bajo_minimo` advierte que la venta podría no realizarse por el tamaño del remanente. No se registra una venta en el saldo realizado. La política diaria liquida al final del día UTC y vuelve a comprobar la regla de reentrada.
+
+## Reglas de salida
+
+El [estudio de salidas](SALIDAS.md) mantiene las entradas del bot y compara 41 formas de cerrar en largos, cortos y `BOTH`. Incluye el protocolo, los intentos descartados, los resultados de 2026 y sus límites.
+
+## Cómo leer el estudio general de Bybit
 
 1. Abre `output/pdf/BotCrypto-Bybit.pdf` para la interpretación y las principales limitaciones.
 2. Abre `output/backtest/Comparador-Bybit.html` en el navegador. Funciona sin conexión. Puedes cambiar mercado, dirección, perfil y período, inspeccionar los 42 rangos del ADX y ver el efecto de los lotes.

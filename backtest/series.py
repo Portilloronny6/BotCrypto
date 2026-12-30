@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .download import jobs_for, load, location, validate
-from .spec import DATA, DAY, END, START, TF, aligned, stamp
+from .spec import DATA, DAY, END, INTERVAL_MINUTES, START, TF, aligned, stamp
 
 
 def complete(market, symbol, tf):
@@ -80,7 +80,7 @@ def reconcile(native, minutes, step):
 
 
 def inspect(a, tf):
-    step = TF[tf.removeprefix("mark")]
+    step = INTERVAL_MINUTES[tf.removeprefix("mark")]
     missing = gaps(a, step)
     digest = hashlib.sha256(memoryview(np.ascontiguousarray(a))).hexdigest()
     return dict(

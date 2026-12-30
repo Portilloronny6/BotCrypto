@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 from numba import njit
 
-from .spec import PLANS, TF, WARM
+from .spec import INTERVAL_MINUTES, PLANS, WARM
 
 
 @njit(cache=True)
@@ -154,7 +154,7 @@ def _segment(a, step):
 
 
 def features(a, tf):
-    step = TF[tf]
+    step = INTERVAL_MINUTES[tf]
     if not len(a) or (np.diff(a[:, 0]) <= 0).any():
         raise ValueError(f"Serie inválida en {tf}")
     cuts = np.flatnonzero(np.diff(a[:, 0]) != step) + 1
@@ -177,9 +177,11 @@ class Signals:
     funnel: np.ndarray
 
 
-def build(plan, frames, *, lag=False):
-    """Solo ventanas cerradas. Para la prueba de latencia se excluye la coincidencia exacta."""
-    root_tf, *deps = PLANS[plan]
+def build(plan: str | tuple[str, ...], frames, *, lag=False):
+    """Acepta un nombre del catálogo o una entrada con hasta dos confirmaciones cerradas."""
+    root_tf, *deps = PLANS[plan] if isinstance(plan, str) else plan
+    if len(deps) > 2:
+        raise ValueError("El motor admite hasta dos confirmaciones")
     r = frames[root_tf]
     root_color = (r.bias * r.color > 0) & r.strict
     root_slope = r.slopes == np.where(np.abs(r.color) == 1, 1, -1)
@@ -192,7 +194,7 @@ def build(plan, frames, *, lag=False):
         ix = np.searchsorted(dep.end, r.end, side="left" if lag else "right") - 1
         safe = np.maximum(ix, 0)
         # Una confirmación caducada nunca se propaga sobre un hueco.
-        valid = (ix >= 0) & ((r.end - dep.end[safe]) < (TF[tf] + int(lag)))
+        valid = (ix >= 0) & ((r.end - dep.end[safe]) < (INTERVAL_MINUTES[tf] + int(lag)))
         min_age = np.minimum(min_age, np.where(valid, dep.age[safe], 0))
         color &= valid & (dep.bias[safe] == r.bias) & (r.bias * dep.color[safe] > 0)
         slope &= dep.slopes[safe] == np.where(np.abs(dep.color[safe]) == 1, 1, -1)

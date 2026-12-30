@@ -2,15 +2,43 @@ import contextlib
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from decimal import ROUND_DOWN, ROUND_UP, Decimal, getcontext
 from typing import Any
 from uuid import uuid4
 
-from pybit.exceptions import InvalidRequestError
+from pybit.exceptions import FailedRequestError, InvalidRequestError
 from pybit.unified_trading import HTTP
 
 from bot.spot import entry_usdt, is_spot_usdt
+
+# Bybit responde con estos códigos cuando no sabe si llegó a procesar la solicitud.
+UNKNOWN_OUTCOME = frozenset({10000, 10016, 110079, 170001, 170007, 170032, 170035, 170146})
+# El servidor web rechazó la solicitud, o el SDK agotó los reintentos de una que Bybit no aceptó.
+REFUSED_HTTP = frozenset({400, 401, 403, 404, 429})
+
+
+class OrderNotSent(RuntimeError):
+    """Falló una consulta previa o Bybit rechazó la orden. No hay nada ejecutándose."""
+
+
+class OrderUncertain(RuntimeError):
+    """La orden salió, pero no hay respuesta fiable. Se debe consultar antes de enviar otra."""
+
+    def __init__(self, link_id: str):
+        super().__init__("Orden sin confirmar")
+        self.link_id = link_id
+
+
+@contextlib.contextmanager
+def _before_sending() -> Iterator[None]:
+    """Un fallo al leer los límites o la posición no deja ninguna orden en curso."""
+    try:
+        yield
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise OrderNotSent(type(exc).__name__) from exc
 
 
 class BybitTrader:
@@ -20,7 +48,8 @@ class BybitTrader:
         """Crea el cliente HTTP y caches auxiliares para operar en Bybit."""
         self.set_category(category)
         # El cliente HTTP de pybit es síncrono
-        self._http = HTTP(api_key=api_key, api_secret=api_secret, testnet=testnet)
+        # pybit dormiría ante un límite de frecuencia y podría fallar en esa espera. Aquí es un rechazo claro.
+        self._http = HTTP(api_key=api_key, api_secret=api_secret, testnet=testnet, retry_codes={10002})
         self._log = logging.getLogger("BybitTrader")
         # Configurar precisión decimal razonable
         getcontext().prec = 28
@@ -36,6 +65,21 @@ class BybitTrader:
         if not isinstance(response, dict):
             raise RuntimeError("Respuesta inesperada del cliente de Bybit")
         return response
+
+    def _submit(self, **req: Any) -> dict[str, Any]:
+        """Envía la orden una sola vez y separa el rechazo explícito del resultado desconocido."""
+        try:
+            return self._call(self._http.place_order, **req)
+        except InvalidRequestError as exc:
+            if exc.status_code in UNKNOWN_OUTCOME:
+                raise OrderUncertain(req["orderLinkId"]) from exc
+            raise
+        except FailedRequestError as exc:
+            if exc.status_code in REFUSED_HTTP:
+                raise OrderNotSent(f"HTTP {exc.status_code}") from exc
+            raise OrderUncertain(req["orderLinkId"]) from exc
+        except Exception as exc:
+            raise OrderUncertain(req["orderLinkId"]) from exc
 
     def close(self):
         """Libera el pool de conexiones del cliente HTTP de pybit."""
@@ -59,12 +103,13 @@ class BybitTrader:
         key = str(time_in_force or "GTC").upper()
         return allowed.get(key, "GTC")
 
-    def _get_instrument_info(self, symbol: str, *, category: str | None = None) -> dict:
+    def _get_instrument_info(self, symbol: str, *, category: str | None = None, closing: bool = False) -> dict:
+        """Un cierre usa los límites ya conocidos, aunque hayan caducado. No espera otra consulta."""
         sym = symbol.upper()
         category = category or self.category
         key = (category, sym)
         cached = self._instrument_cache.get(key)
-        if cached and time.monotonic() - cached[0] < 900:
+        if cached and (closing or time.monotonic() - cached[0] < 900):
             return cached[1]
         resp = self._call(self._http.get_instruments_info, category=category, symbol=sym)
         items = resp["result"]["list"]
@@ -226,6 +271,7 @@ class BybitTrader:
             "category": self.category,
             "lotSizeFilter": inst.get("lotSizeFilter", {}) or {},
             "priceFilter": inst.get("priceFilter", {}) or {},
+            "leverageFilter": inst.get("leverageFilter", {}) or {},
         }
 
     def get_symbol_precisions(self, symbol: str) -> dict:
@@ -329,8 +375,21 @@ class BybitTrader:
         return resp
 
     def get_order_status(self, symbol: str, category: str, order_id: str) -> dict:
-        response = self._call(self._http.get_order_history, category=category, symbol=symbol, orderId=order_id)
-        return next((row for row in response["result"]["list"] if row.get("orderId") == order_id), {})
+        return self.find_order(symbol, category, order_id=order_id)
+
+    def find_order(
+        self, symbol: str, category: str, *, order_id: str | None = None, link_id: str | None = None
+    ) -> dict:
+        """Busca primero entre las órdenes recientes, porque el historial puede publicarlas con retraso."""
+        name, value = ("orderId", order_id) if order_id else ("orderLinkId", link_id)
+        if not value:
+            raise ValueError("Falta el identificador de la orden")
+        for endpoint in (self._http.get_open_orders, self._http.get_order_history):
+            rows = self._call(endpoint, category=category, symbol=symbol, **{name: value})["result"]["list"]
+            for row in rows:
+                if row.get(name) == value:
+                    return row
+        return {}
 
     def get_active_order(self, symbol: str) -> dict | None:
         """Devuelve la última orden activa registrada para el símbolo (si existe)."""
@@ -459,6 +518,8 @@ class BybitTrader:
                 avg = float(it.get("avgPrice") or it.get("entryPrice") or it.get("avgEntryPrice") or 0)
             pid = int(it.get("positionIdx") or it.get("position_index") or 0)
             leg = {"positionIdx": pid, "side": side, "size": float(sz), "avgPrice": avg}
+            # Bybit envía una cadena vacía si no hay precio de liquidación o stop.
+            leg.update({key: float(it.get(key) or 0) for key in ("liqPrice", "stopLoss")})
             if side == "BUY":
                 out["long"] = leg
             else:
@@ -642,19 +703,114 @@ class BybitTrader:
             balance -= Decimal(str(coin.get(key) or 0))
         return max(0.0, float(balance))
 
-    def get_spot_available_base(self, symbol: str) -> float:
+    def _base_coin(self, symbol: str) -> dict:
         base = self._parse_base_asset(symbol)
         coins = self._call(self._http.get_wallet_balance, accountType="UNIFIED", coin=base)["result"]["list"][0]["coin"]
-        return next((self._spot_available(c) for c in coins if c["coin"] == base), 0.0)
+        return next((c for c in coins if c["coin"] == base), {})
 
-    def place_spot_market_sell(self, symbol: str, qty: float) -> dict:
-        """Vende solo la cantidad pedida y disponible, sin cambiar la categoría global."""
-        lot = self._get_instrument_info(symbol, category="spot")["lotSizeFilter"]
-        self.market_quantity(lot, qty)
-        available = self.get_spot_available_base(symbol)
-        adjusted = self.market_quantity(lot, min(qty, available))
-        return self._call(
-            self._http.place_order,
+    def get_spot_available_base(self, symbol: str) -> float:
+        return self._spot_available(self._base_coin(symbol))
+
+    def is_flat(self, symbol: str, side: str, qty: float) -> bool:
+        """Confirma que ya no queda inventario de esa posición, sin contar el saldo retenido por otra orden."""
+        if self.category == "linear":
+            held = self.get_position(symbol)
+            return held is None or side.upper() not in held["sides"]
+        lot = self._get_instrument_info(symbol, category="spot", closing=True)["lotSizeFilter"]
+        owned = float(self._base_coin(symbol).get("walletBalance") or 0)
+        try:
+            self.market_quantity(lot, min(qty, owned))
+        except ValueError:
+            return True
+        return False
+
+    def still_held(self, symbol: str, side: str, qty: float) -> float:
+        """Cuánto queda en la cuenta de una cantidad propia. Lo que añada el usuario no cuenta."""
+        if self.category == "linear":
+            leg = self.get_positions_map(symbol)["long" if side.upper() == "BUY" else "short"]
+            return min(qty, leg["size"]) if leg else 0.0
+        lot = self._get_instrument_info(symbol, category="spot", closing=True)["lotSizeFilter"]
+        owned = float(self._base_coin(symbol).get("walletBalance") or 0)
+        return float(self._floor_to_step(min(qty, owned), lot.get("basePrecision") or lot.get("qtyStep") or 0))
+
+    def get_reductions(self, symbol: str, side: str, entry_id: str | None = None, pages: int = 5) -> list[dict]:
+        """Ejecuciones de signo contrario a la entrada y posteriores a ella, desde la más reciente."""
+        against = "Sell" if side.upper() == "BUY" else "Buy"
+        params: dict[str, Any] = {"category": self.category, "symbol": symbol.upper(), "limit": 100}
+        rows = []
+        for _ in range(pages):
+            response = self._call(self._http.get_executions, **params)
+            if response.get("retCode") not in (0, "0"):
+                raise RuntimeError("Bybit no pudo consultar las ejecuciones")
+            result = response["result"]
+            for row in result["list"]:
+                # Bybit ordena de la más nueva a la más antigua. Antes de la entrada no hay nada que buscar.
+                if entry_id and row.get("orderId") == entry_id:
+                    return rows
+                if row.get("side") == against:
+                    rows.append(row)
+            if not result.get("nextPageCursor"):
+                break
+            params["cursor"] = result["nextPageCursor"]
+        return rows
+
+    def protect_position(
+        self, symbol: str, side: str, stop: float, margin: float, current: float | None = None
+    ) -> float | None:
+        """Coloca o mueve el stop de la posición en Bybit, más lejos que `stop`. None si no hay posición.
+
+        `current` es el precio que dejó el bot la última vez. Si hay otro más ajustado, lo puso el usuario y se respeta.
+        """
+        if self.category != "linear":
+            raise ValueError("El stop de protección solo aplica a category=linear")
+        if not math.isfinite(stop) or stop <= 0 or not 0 < margin < 1:
+            raise ValueError("Stop o margen no válido")
+        sym, long = symbol.upper(), side.upper() == "BUY"
+        sign = 1 if long else -1
+        leg = self.get_positions_map(sym)["long" if long else "short"]
+        if not leg:
+            return None
+        level = stop * (1 - sign * margin)
+        liquidation = leg["liqPrice"]
+        if liquidation > 0 and (stop - liquidation) * sign > 0:
+            # Más allá de la liquidación no protegería nada.
+            middle = (stop + liquidation) / 2
+            level = max(level, middle) if long else min(level, middle)
+        tick = (self._get_instrument_info(sym, closing=True).get("priceFilter") or {}).get("tickSize") or 0
+        price = self._floor_to_step(level, tick) if long else self._ceil_to_step(level, tick)
+        if price <= 0:
+            raise ValueError("Stop nulo después de redondear")
+        held = leg["stopLoss"]
+        if current is not None and held > 0 and not math.isclose(held, current) and (held - float(price)) * sign >= 0:
+            return current
+        try:
+            self._call(
+                self._http.set_trading_stop,
+                category="linear",
+                symbol=sym,
+                positionIdx=leg["positionIdx"],
+                tpslMode="Full",
+                stopLoss=format(price, "f"),
+                slTriggerBy="MarkPrice",
+                slOrderType="Market",
+            )
+        except InvalidRequestError as exc:
+            # 34040 indica que el stop ya tenía ese valor, por ejemplo tras una respuesta perdida.
+            if str(exc.status_code) != "34040":
+                raise
+        return float(price)
+
+    def place_spot_market_sell(self, symbol: str, qty: float) -> dict | None:
+        """Vende solo la cantidad pedida y disponible. None si el saldo libre ya no alcanza el mínimo."""
+        with _before_sending():
+            lot = self._get_instrument_info(symbol, category="spot", closing=True)["lotSizeFilter"]
+            self.market_quantity(lot, qty)
+            available = self.get_spot_available_base(symbol)
+        try:
+            adjusted = self.market_quantity(lot, min(qty, available))
+        except ValueError:
+            return None
+        return self._submit(
             category="spot",
             symbol=symbol.upper(),
             side="Sell",
@@ -672,10 +828,12 @@ class BybitTrader:
         if side not in {"BUY", "SELL"} or not math.isfinite(qty) or qty <= 0:
             raise ValueError("Dirección o cantidad no válida")
         sym = symbol.upper()
-        lot = self._get_instrument_info(sym)["lotSizeFilter"]
+        with _before_sending():
+            lot = self._get_instrument_info(sym, closing=True)["lotSizeFilter"]
         cap = float(lot.get("maxMktOrderQty") or lot.get("maxOrderQty") or qty)
         for attempt in range(2):
-            leg = self.get_positions_map(sym)["short" if side == "BUY" else "long"]
+            with _before_sending():
+                leg = self.get_positions_map(sym)["short" if side == "BUY" else "long"]
             if not leg:
                 return None
             try:
@@ -694,7 +852,7 @@ class BybitTrader:
             if leg["positionIdx"] in (1, 2):
                 req["positionIdx"] = leg["positionIdx"]
             try:
-                return self._call(self._http.place_order, **req)
+                return self._submit(**req)
             except InvalidRequestError as exc:
                 # Bybit rechazó explícitamente la reducción. Releer la pierna una vez.
                 if attempt or exc.status_code != 110017:
@@ -853,7 +1011,8 @@ class BybitTrader:
         if buy_usdt != (quote_amount is not None):
             raise ValueError("El presupuesto en USDT solo corresponde a una compra spot contra USDT")
 
-        lot = self._get_instrument_info(sym)["lotSizeFilter"]
+        with _before_sending():
+            lot = self._get_instrument_info(sym)["lotSizeFilter"]
         q_out = self.market_quantity(lot, qty)
 
         if cat == "linear":
@@ -866,7 +1025,9 @@ class BybitTrader:
                 "qty": format(q_out, "f"),
             }
             # Añadir positionIdx en Hedge: BUY→1, SELL→2
-            if self.is_hedge_mode(sym):
+            with _before_sending():
+                hedge = self.is_hedge_mode(sym)
+            if hedge:
                 req["positionIdx"] = 1 if side_u == "BUY" else 2
             self._log.info(
                 "Placing LINEAR MARKET %s %s qty=%s%s",
@@ -875,7 +1036,7 @@ class BybitTrader:
                 req["qty"],
                 f" pid={req.get('positionIdx')}" if "positionIdx" in req else "",
             )
-            resp = self._call(self._http.place_order, **req)
+            resp = self._submit(**req)
             self._log.debug("Bybit place_order MARKET resp: %s", resp)
             return resp
         elif cat == "spot":
@@ -894,7 +1055,7 @@ class BybitTrader:
                 "isLeverage": 0,
             }
             self._log.info("Placing SPOT MARKET %s %s qty=%s (%s)", sym, side_u, req["qty"], req["marketUnit"])
-            resp = self._call(self._http.place_order, **req)
+            resp = self._submit(**req)
             self._log.debug("SPOT MARKET place_order resp: %s", resp)
             return resp
         else:

@@ -10,12 +10,18 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
@@ -37,6 +43,8 @@ from bot.alerts.manager import AlertRule
 from bot.config import INTERVAL_MAP, symbol_to_display
 from bot.constants import DEFAULT_SYMBOLS
 from bot.notify.media import render_png
+from bot.paper import reports
+from bot.positions import exits
 from bot.positions.manager import TradeStats
 from bot.positions.models import Position
 from bot.rest.bybit_rest import fetch_ohlcv, tls_context
@@ -44,6 +52,49 @@ from bot.spot import DEFAULT_MIN_SALE_USDT, MIN_SPOT_ENTRY_USDT, entry_usdt
 from bot.utils.generate_candle_chart import generate_candle_chart
 from bot.utils.generate_trade_cards import generate_trade_card_with_icons
 from bot.utils.helpers import _fmt_num, adx_trend_arrow, fmt_duration, round_to_tick, ts_to_str
+
+if TYPE_CHECKING:
+    from bot.paper.session import PaperSession
+
+
+# Un aviso de cierre no debe perderse por un corte breve de red.
+TEXT_RETRY_SECONDS = 300
+MEDIA_RETRIES = 3
+CLOSE_REASONS = {
+    "TRAIL_STOP": "Trailing stop",
+    "LIQUIDATION": "Liquidación simulada",
+    "MANUAL": "Cierre manual",
+    "OPPOSITE_CONDITION": "Condición contraria",
+    "CLOSE_CONDITION": "Condición de cierre",
+    "EXTERNAL_CLOSE": "Cerrada fuera del bot (estimado)",
+    "EXTERNAL_FILL": "Cerrada fuera del bot",
+    "BYBIT_STOP": "Stop colocado en Bybit",
+    "BYBIT_LIQUIDATION": "Liquidada por Bybit",
+    "BYBIT_ADL": "Reducción forzosa de Bybit (ADL)",
+}
+
+
+def close_reason(key: str, meta: dict | None) -> str | None:
+    """Distingue el stop normal del que se acercó porque LazyBear perdió fuerza."""
+    if key == "TRAIL_STOP" and exits.is_momentum(meta):
+        return "LazyBear perdió fuerza" if (meta or {}).get("exit_tight") else "Stop por ATR"
+    return CLOSE_REASONS.get(key)
+
+
+def _paper_pages(text: str) -> list[str]:
+    """Separar informes extensos por líneas, conservando enteras las fichas HTML de cada operación."""
+    if len(text) <= 3900:
+        return [text]
+    pages: list[str] = []
+    current = ""
+    for block in re.findall(r"<pre>.*?</pre>|[^\n]+", text, flags=re.S):
+        if current and len(current) + len(block) > 3900:
+            pages.append(current.rstrip())
+            current = ""
+        current += block + "\n"
+    if current:
+        pages.append(current.rstrip())
+    return pages
 
 
 class MessageButton(Protocol):
@@ -73,6 +124,7 @@ class TelegramNotifier:
     """
 
     token: str = field(repr=False)
+    paper: "PaperSession | None" = field(default=None, kw_only=True, repr=False)
     admin_chat_id: int = field(default=0, kw_only=True)
     mirror_channel_id: int = field(default=0, kw_only=True)
     testnet: bool = field(default=False, kw_only=True)
@@ -115,7 +167,10 @@ class TelegramNotifier:
     _liq_list: Callable[[int], Awaitable[list[str]]] | None = None
     _liq_subscribe: Callable[[int, str], Awaitable[bool]] | None = None
     _liq_unsubscribe: Callable[[int, str], Awaitable[bool]] | None = None
+    settle_orders: Callable[[], Awaitable[None]] | None = None
+    post_notice: Callable[[str, Callable[[], Awaitable[object]]], None] | None = None
     # Trailing control
+    set_exit_mode: Callable[[str], Awaitable[str]] | None = None
     set_trailing_type: Callable[[str], Awaitable[str]] | None = None
     set_trail_pct: Callable[[float], Awaitable[float]] | None = None
     set_chandelier_k: Callable[[float], Awaitable[float]] | None = None
@@ -261,6 +316,9 @@ class TelegramNotifier:
             "futures_leverage": 10,
             "execute_orders": False,
             "futures_margin_mode": "isolated",
+            "exit_mode": exits.AUTO,
+            "exit_stop_atr": 3.0,
+            "exit_tight_atr": 1.0,
             "trailing_type": "percent",
             "trail_pct": 0.015,
             "chandelier_k": 3.0,
@@ -370,7 +428,7 @@ class TelegramNotifier:
         cur = (current_mode or "BUY").upper()
         mkt_in = (current_market or "SPOT").upper()
         mkt = "FUTUROS" if mkt_in in ("LINEAR", "FUTUROS") else "SPOT"
-        options = ["BOTH", "BUY", "SELL"]
+        options = ["BUY"] if self.paper and mkt == "SPOT" else ["BOTH", "BUY", "SELL"]
         row1: list[InlineKeyboardButton] = []
         for opt in options:
             label = f"{opt} ✅" if opt == cur else opt
@@ -423,13 +481,14 @@ class TelegramNotifier:
         if row:
             rows.append(row)
         exec_label = "🟢 Ejecutar en Bybit: ON" if exec_enabled else "⚪️ Ejecutar en Bybit: OFF"
-        rows.append([InlineKeyboardButton(text=exec_label, callback_data="EXEC:TOGGLE")])
+        if self.paper is None:
+            rows.append([InlineKeyboardButton(text=exec_label, callback_data="EXEC:TOGGLE")])
         if str(market) == "linear":
             mode = str(margin_mode or "isolated").upper()
             next_label = "AISLADO" if mode != "ISOLATED" else "CROSS"
             margin_text = f"🔀 {mode} (cambiar a {next_label})"
             rows.append([InlineKeyboardButton(text=margin_text, callback_data="MARGIN:TOGGLE")])
-        rows.append([InlineKeyboardButton(text="🔧 Trailing/TPs", callback_data="CFG:TRAIL")])
+        rows.append([InlineKeyboardButton(text="🔧 Salidas y TPs", callback_data="CFG:TRAIL")])
         rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -581,22 +640,25 @@ class TelegramNotifier:
             return float(lev)
         return None
 
-    def _render_history_page(self, chat_id: int, page: int, per_page: int = 5) -> tuple[str, InlineKeyboardMarkup]:
-        """Helper para render historial page."""
-        items = list(self.trade_history.get(chat_id, []) or [])
-        total = len(items)
+    async def _render_history_page(
+        self, chat_id: int, page: int, per_page: int = 5
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        """Consulta solo la página solicitada, incluso tras años de simulación."""
+        if self.paper and chat_id == self.admin_chat_id:
+            total, chunk = await self.paper.db.history(page, per_page)
+        else:
+            items = list(reversed(self.trade_history.get(chat_id, [])))
+            total = len(items)
+            start = min(max(0, page - 1), max(0, total - 1) // per_page) * per_page
+            chunk = items[start : start + per_page]
         if total == 0:
             text = "🕘 <b>Historial</b>\n\nNo hay operaciones cerradas aún."
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[[InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")]]
             )
             return text, kb
-        items = list(reversed(items))
         total_pages = (total + per_page - 1) // per_page
         page = max(1, min(int(page or 1), total_pages))
-        start = (page - 1) * per_page
-        end = start + per_page
-        chunk = items[start:end]
 
         lines: list[str] = [f"🕘 <b>Historial</b> — página {page}/{total_pages} (total {total})", ""]
         for ev in chunk:
@@ -656,7 +718,8 @@ class TelegramNotifier:
                     else:
                         tp1_price = e * (1.0 + tp1_pct)
                         tp2_price = e * (1.0 + tp2_pct)
-                    for label, price, done in (("TP1", tp1_price, tp1_done), ("TP2", tp2_price, tp2_done)):
+                    targets = (("TP1", tp1_price, tp1_done), ("TP2", tp2_price, tp2_done))
+                    for label, price, done in () if exits.is_momentum(meta) else targets:
                         status = "✅" if done else "➖"
                         if meta.get(f"{label.lower()}_held"):
                             status = "alcanzado, sin venta por el mínimo"
@@ -669,15 +732,15 @@ class TelegramNotifier:
                 pass
             try:
                 reason_key = str(ev.get("reason") or "").upper()
-                reason_h = {
-                    "TRAIL_STOP": "Trailing stop",
-                    "OPPOSITE_CONDITION": "Condición contraria",
-                    "CLOSE_CONDITION": "Condición de cierre",
-                }.get(reason_key)
+                reason_h = close_reason(reason_key, ev.get("meta"))
                 if reason_h:
                     lines.append(f"📕 Motivo: <b>{reason_h}</b>")
             except Exception:
                 pass
+            if ev.get("funding") or meta.get("funding_count"):
+                lines.append(f"Financiación   {float(ev.get('funding') or 0):+.8f} USDT")
+            if ev.get("reason") == "LIQUIDATION":
+                lines.append(f"Marca de activación   {ev['mark']:.10g}")
             gross_pct, net_pct = self._compute_realized_return_pct(ev)
             meta_obj = ev.get("meta") or {}
             # Intentar ROE por margen inicial si está disponible
@@ -800,6 +863,8 @@ class TelegramNotifier:
                 else "Preferencia de margen"
             )
             lines.append(f"• {label}: <b>{mmode.upper()}</b>")
+        if self.paper:
+            lines.append("🛡 Solo simulación · PostgreSQL activo\n/estado · /informe · /exportar")
         if pct > 0.10 and not (qty or usd):
             lines.append("")
             lines.append(
@@ -825,8 +890,15 @@ class TelegramNotifier:
         ema55_pre = float(settings.get("ema55_trail_pre_tp1_pct", 0.005))
         clamp_pre = float(settings.get("entry_clamp_pre_tp1_pct", 0.0005))
         be_off = float(settings.get("be_offset_pct", 0.002))
+        mode = str(settings.get("exit_mode", exits.AUTO))
+        wide, tight = float(settings.get("exit_stop_atr", 3.0)), float(settings.get("exit_tight_atr", 1.0))
         txt = (
-            "⚙️ Ajustes de Trailing/TP actuales:\n"
+            f"🚪 Salida: <b>{exits.LABELS[mode]}</b>\n"
+            "• Automática: LazyBear + ATR con entradas de 1h o más, y clásica en minutos.\n"
+            f"• LazyBear + ATR: stop a {wide:g} ATR del mejor precio. Cuando LazyBear pierde fuerza se acerca a {tight:g} ATR.\n"
+            "• Clásica: TP1, TP2 y el trailing de abajo.\n"
+            "Un cambio solo afecta a las posiciones nuevas.\n\n"
+            "⚙️ Ajustes de la salida clásica:\n"
             f"• Tipo: <b>{ttype}</b>\n"
             f"• Trail % (percent): <b>{trail_pct * 100:.2f}%</b>\n"
             f"• EMA55 TSL inicial: <b>{ema55_init * 100:.2f}%</b>\n"
@@ -841,6 +913,16 @@ class TelegramNotifier:
         )
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=("✅ " if value == mode else "") + label, callback_data=f"EXITMODE:{value}"
+                    )
+                    for value, label in (
+                        (exits.AUTO, "Automática"),
+                        (exits.LAZYBEAR, "LazyBear"),
+                        (exits.CLASSIC, "Clásica"),
+                    )
+                ],
                 [
                     InlineKeyboardButton(
                         text=("✅ Percent" if ttype == "percent" else "Percent"), callback_data="TRAILTYPE:percent"
@@ -910,6 +992,9 @@ class TelegramNotifier:
 
     async def _remove_plans(self, chat_id: int, plans: set[tuple[str, str]], *, confirm_live: bool) -> int:
         """Conserva las suscripciones si no se pudo cerrar una posición asociada."""
+        if self.settle_orders:
+            # Una entrada que se está ejecutando debe aparecer como posición antes de soltar su plan.
+            await self.settle_orders()
         current = self.subscriptions.get(chat_id, set())
         selected = current & plans
         positions = self._plan_positions(chat_id, selected)
@@ -965,6 +1050,41 @@ class TelegramNotifier:
                 F.message.chat.id == self.admin_chat_id,
                 F.from_user.id == self.admin_chat_id,
             )
+
+        if self.paper:
+            paper = self.paper
+            update_lock = asyncio.Lock()
+
+            async def save_changes(handler, event, data):
+                async with update_lock:
+                    await paper.before_market()
+                    try:
+                        return await handler(event, data)
+                    finally:
+                        await paper.checkpoint()
+
+            self.dp.message.middleware(save_changes)
+            self.dp.callback_query.middleware(save_changes)
+
+            @self.dp.message(Command("estado"))
+            async def paper_status(msg: Message):
+                for page in _paper_pages(paper.status()):
+                    await msg.answer(page)
+
+            @self.dp.message(Command("informe", "exportar"))
+            async def paper_results(msg: Message):
+                cmd, _, label = (msg.text or "").partition(" ")
+                label = label.strip()
+                try:
+                    if cmd.split("@", 1)[0] == "/exportar":
+                        content = await reports.export_csv(paper.db, label)
+                        await msg.answer_document(
+                            BufferedInputFile(content, filename=f"simulacion-{label or 'completa'}.csv")
+                        )
+                    else:
+                        await msg.answer(await reports.report(paper.db, label or datetime.now(UTC).strftime("%Y-%m")))
+                except ValueError as exc:
+                    await msg.answer(str(exc))
 
         keyboard = ReplyKeyboardMarkup(
             keyboard=[
@@ -1203,6 +1323,19 @@ class TelegramNotifier:
         # ==============================
         # Control de modo BUY/SELL/BOTH
         # ==============================
+        def mode_description(cur: str, market: str) -> str:
+            if not self.paper:
+                return f"Selecciona el modo de operación (actual: {cur}).\nLa dirección filtra tus señales y se utiliza para la ejecución de este proceso."
+            if market == "spot":
+                return "🛡 Simulación spot · BUY\nSolo compras con saldo ficticio. Para simular cortos elige futuros."
+            return (
+                f"🛡 Simulación de futuros · {cur}\n"
+                "BUY admite largos y SELL admite cortos. BOTH admite los dos sentidos, uno por plan a la vez. "
+                "Una señal opuesta válida puede cerrar la posición y abrir la contraria.\n"
+                "La financiación usa tasas liquidadas de Bybit. Las liquidaciones se calculan con el precio de marca. "
+                "Consulta el margen y el riesgo en /estado."
+            )
+
         @self.dp.message(F.text == "🎛 Modo")
         async def handle_mode_btn(msg: Message):
             # Mostrar el modo por USUARIO y el mercado actual
@@ -1217,7 +1350,7 @@ class TelegramNotifier:
                 except Exception:
                     mkt = "spot"
             await msg.answer(
-                f"Selecciona el modo de operación (actual: {cur}).\nLa dirección filtra tus señales y se utiliza para la ejecución de este proceso.",
+                mode_description(cur, mkt),
                 reply_markup=self._build_mode_kb(cur, mkt),
             )
 
@@ -1234,7 +1367,7 @@ class TelegramNotifier:
                 except Exception:
                     mkt = "spot"
             await msg.answer(
-                f"Selecciona el modo de operación (actual: {cur}).\nLa dirección filtra tus señales y se utiliza para la ejecución de este proceso.",
+                mode_description(cur, mkt),
                 reply_markup=self._build_mode_kb(cur, mkt),
             )
 
@@ -1256,6 +1389,10 @@ class TelegramNotifier:
                 except Exception:
                     mkt = "spot"
             # Restringir BOTH a FUTUROS (linear)
+            if self.paper and mkt == "spot" and mode != "BUY":
+                return await call.answer(
+                    "La simulación spot solo admite BUY. Para cortos elige futuros.", show_alert=True
+                )
             if mode == "BOTH" and mkt != "linear":
                 return await call.answer(
                     "El modo BOTH solo está disponible en FUTUROS. Cambia el mercado a FUTUROS para usar BOTH.",
@@ -1271,7 +1408,9 @@ class TelegramNotifier:
             self.user_modes[call.message.chat.id] = mode
             # Re-render keyboard with new selection
             try:
-                txt = f"Modo actualizado: {mode}. Selecciona para cambiar:"
+                txt = (
+                    mode_description(mode, mkt) if self.paper else f"Modo actualizado: {mode}. Selecciona para cambiar:"
+                )
                 if call.message:
                     await call.message.edit_text(txt, reply_markup=self._build_mode_kb(str(mode).upper(), mkt))
             except Exception:
@@ -1349,6 +1488,16 @@ class TelegramNotifier:
                 return await call.answer("Mercado inválido", show_alert=True)
             # Si hay planes activos, solicitar confirmación antes de cerrar conexiones/posiciones
             chat_id = call.message.chat.id if call.message else call.from_user.id
+            if self.paper and cat == "spot" and self._mode_for_chat(chat_id) != "BUY":
+                return await call.answer("Selecciona BUY antes de volver a spot.", show_alert=True)
+            if self.paper and self.paper.app.cfg.market == cat:
+                if cat == "linear":
+                    await call.message.edit_text(
+                        "Elige el apalancamiento de las próximas entradas simuladas.",
+                        reply_markup=self._build_leverage_kb(self.paper.app.cfg.futures_leverage),
+                    )
+                    return await call.answer()
+                return await call.answer("Este mercado ya está seleccionado.")
             try:
                 existing = list(self.subscriptions.get(chat_id, set()) or [])
             except Exception:
@@ -1421,6 +1570,10 @@ class TelegramNotifier:
             if cat not in ("spot", "linear"):
                 return await call.answer("Mercado inválido", show_alert=True)
             chat_id = call.message.chat.id if call.message else call.from_user.id
+            if self.paper and cat == "spot" and self._mode_for_chat(chat_id) != "BUY":
+                return await call.answer("Selecciona BUY antes de volver a spot.", show_alert=True)
+            if self.paper and self.paper.app.cfg.market == cat:
+                return await call.answer("Este mercado ya está seleccionado.")
             try:
                 await self._remove_plans(chat_id, set(self.subscriptions.get(chat_id, set())), confirm_live=True)
             except ValueError as exc:
@@ -1437,6 +1590,18 @@ class TelegramNotifier:
             """Realiza la operación handle trailing cmd."""
             txt, kb, _ = await self._get_trailing_settings_content()
             await msg.answer(txt, reply_markup=kb)
+
+        @self.dp.callback_query(F.data.startswith("EXITMODE:"))
+        async def handle_exit_mode(call: MessageButton):
+            """Elige la salida de las próximas posiciones. Las abiertas conservan la suya."""
+            mode = call.data.split(":", 1)[1]
+            if mode not in exits.MODES or not self.set_exit_mode:
+                return await call.answer("Acción no disponible", show_alert=True)
+            await self.set_exit_mode(mode)
+            txt, kb, _ = await self._get_trailing_settings_content()
+            with contextlib.suppress(TelegramBadRequest):
+                await call.message.edit_text(txt, reply_markup=kb)
+            await call.answer(f"Salida: {exits.LABELS[mode]}")
 
         @self.dp.callback_query(F.data.startswith("TRAILTYPE:"))
         async def handle_trailing_type(call: MessageButton):
@@ -1685,6 +1850,8 @@ class TelegramNotifier:
 
         @self.dp.callback_query(F.data == "EXEC:TOGGLE")
         async def handle_exec_toggle(call: MessageButton):
+            if self.paper:
+                return await call.answer("Solo simulación. El envío de órdenes reales está bloqueado.", show_alert=True)
             # Leer estado actual y alternar
             """Realiza la operación handle exec toggle."""
             cur_exec = False
@@ -1758,6 +1925,10 @@ class TelegramNotifier:
             try:
                 await self.set_margin_mode(target, scope)
             except Exception:
+                if self.paper:
+                    return await call.answer(
+                        "Cierra las posiciones simuladas antes de cambiar el margen.", show_alert=True
+                    )
                 return await call.answer(
                     "No se pudo confirmar el cambio de margen. Compruébalo en Bybit.", show_alert=True
                 )
@@ -1838,7 +2009,12 @@ class TelegramNotifier:
                         )
             else:
                 snapshot = self.get_indicators() if self.get_indicators else {}
-                if self._get_last_price:
+                if self.paper and market == "linear":
+                    snapshot = {}
+                    for pos in positions:
+                        bucket = snapshot.setdefault(pos.symbol, {})
+                        bucket[pos.meta["interval"]] = {"price": self.paper.app.futures.mark(pos.symbol)}
+                elif self._get_last_price:
                     for symbol in {pos.symbol for pos in positions}:
                         try:
                             price = await self._get_last_price(symbol)
@@ -1850,6 +2026,8 @@ class TelegramNotifier:
                                 if pos.symbol == symbol:
                                     bucket.setdefault(pos.meta.get("interval") or "LAST", {})["price"] = price
                 text = self.fmt_positions(positions, indicators=snapshot)
+                if self.paper and market == "linear" and positions:
+                    text += "\n" + "\n".join(self.paper.app.futures.describe())
                 if any(pos.meta.get("live") for pos in positions):
                     text += "\n⚠️ Ejecución en pausa. Las posiciones de Bybit requieren revisión en la cuenta."
 
@@ -1870,7 +2048,10 @@ class TelegramNotifier:
                     )
                 rows.append(row)
             rows.append([InlineKeyboardButton(text="⬅️ Menú", callback_data="back:main")])
-            await msg.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            pages = _paper_pages(text) if self.paper else [text]
+            for page in pages[:-1]:
+                await msg.answer(page)
+            await msg.answer(pages[-1], reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
         def find_position(call: MessageButton) -> Position | None:
             if not self.get_open_positions:
@@ -1933,7 +2114,11 @@ class TelegramNotifier:
             with contextlib.suppress(TelegramBadRequest):
                 await call.message.edit_text("Cierre confirmado." if pos.meta.get("live") else "Simulación cerrada.")
             thread = f"TRADE:{pos.symbol}:{tf}:{pos.meta.get('entry_at', '')}"
-            await self.create_and_send_close_album(chat_id, ev, thread, caption=self.fmt_close(ev))
+            text = self.fmt_close(ev)
+            if self.post_notice:
+                self.post_notice(pos.symbol, lambda: self.send_close_notice(chat_id, ev, thread, text))
+            else:
+                await self.send_close_notice(chat_id, ev, thread, text)
 
         @self.dp.callback_query(F.data.startswith("pos:bybitcls:"))
         async def handle_bybit_close_symbol_prompt(call: MessageButton):
@@ -2209,7 +2394,7 @@ class TelegramNotifier:
         async def handle_history(msg: Message):
             """Realiza la operación handle historial."""
             chat_id = msg.chat.id
-            text, kb = self._render_history_page(chat_id, page=1, per_page=5)
+            text, kb = await self._render_history_page(chat_id, page=1, per_page=5)
             await msg.answer(text, reply_markup=kb)
 
         @self.dp.callback_query(F.data.startswith("hist:"))
@@ -2221,7 +2406,7 @@ class TelegramNotifier:
             except Exception:
                 page = 1
             chat_id = call.message.chat.id if call.message else call.from_user.id
-            text, kb = self._render_history_page(chat_id, page=page, per_page=5)
+            text, kb = await self._render_history_page(chat_id, page=page, per_page=5)
             try:
                 if call.message:
                     await call.message.edit_text(text, reply_markup=kb)
@@ -2715,8 +2900,8 @@ class TelegramNotifier:
             except Exception as e:
                 await msg.answer(f"Error obteniendo estado WS: {e}")
                 return
-            # Usar envío seguro que convierte a .txt si excede 4096 caracteres
-            await self._safe_send(msg.chat.id, text)
+            # La cola convierte a .txt si excede 4096 caracteres y no retiene otras órdenes del chat.
+            await self._enqueue(msg.chat.id, text)
 
         # Alias corto
         @self.dp.message(F.text == "/ws")
@@ -2729,7 +2914,7 @@ class TelegramNotifier:
             except Exception:
                 await msg.answer("Error obteniendo estado WS.")
                 return
-            await self._safe_send(msg.chat.id, text)
+            await self._enqueue(msg.chat.id, text)
 
         # Comando manual para publicar Fear & Greed ahora
         @self.dp.message(Command("fng_now"))
@@ -3757,6 +3942,13 @@ class TelegramNotifier:
         if self._polling_task is not None:
             await asyncio.shield(self._polling_task)
 
+    def _remember_thread(self, chat_id: int, thread: str, message_id: int) -> None:
+        threads = self._last_msg_by_chat_thread.setdefault(chat_id, {})
+        threads.pop(thread, None)
+        threads[thread] = message_id
+        while len(threads) > 256:
+            del threads[next(iter(threads))]
+
     async def _safe_send_once(self, chat_id: int, text: str, kwargs: dict[str, Any]):
         """Helper para safe enviar once."""
         if self.bot is None:
@@ -3775,6 +3967,7 @@ class TelegramNotifier:
             thread_key = kwargs.pop("_thread_key", None)
         except Exception:
             thread_key = None
+        started = time.monotonic()
         while True:
             attempts += 1
             # rate limit por chat
@@ -3831,7 +4024,7 @@ class TelegramNotifier:
                     try:
                         mid = getattr(msg, "message_id", None)
                         if isinstance(mid, int):
-                            self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                            self._remember_thread(chat_id, thread_key, mid)
                     except Exception:
                         pass
                 return
@@ -3841,14 +4034,17 @@ class TelegramNotifier:
                 await asyncio.sleep(ra + 0.1)
             except TelegramForbiddenError:
                 # usuario bloqueó al bot u otros permisos
+                if self.paper:
+                    logging.warning("Telegram inaccesible. Se mantiene la simulación activa.")
+                    return
                 self.chat_ids.discard(chat_id)
                 with contextlib.suppress(Exception):
                     self.subscriptions.pop(chat_id, None)
                 logging.warning(f"[Telegram] Chat {chat_id} removido (forbidden/bot blocked)")
                 return
-            except TelegramNetworkError as e:
-                if attempts <= 3:
-                    backoff = 0.5 * attempts
+            except (TelegramNetworkError, TelegramServerError) as e:
+                if time.monotonic() - started < TEXT_RETRY_SECONDS:
+                    backoff = min(30.0, 0.5 * 2 ** min(attempts - 1, 6))
                     logging.warning(
                         f"[Telegram] Network error (attempt {attempts}) chat {chat_id}: {e}. Retry in {backoff}s"
                     )
@@ -3912,7 +4108,7 @@ class TelegramNotifier:
                             with contextlib.suppress(Exception):
                                 mid_doc = getattr(msg_doc, "message_id", None)
                                 if isinstance(mid_doc, int):
-                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid_doc
+                                    self._remember_thread(chat_id, thread_key, mid_doc)
                         return
                     except Exception as e_doc:
                         logging.warning(f"[Telegram] Fallback a documento falló para {chat_id}: {e_doc}")
@@ -3940,7 +4136,7 @@ class TelegramNotifier:
                             try:
                                 mid2 = getattr(msg2, "message_id", None)
                                 if isinstance(mid2, int):
-                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid2
+                                    self._remember_thread(chat_id, thread_key, mid2)
                             except Exception:
                                 pass
                         logging.warning(
@@ -3969,7 +4165,7 @@ class TelegramNotifier:
                             with contextlib.suppress(Exception):
                                 mid3 = getattr(msg3, "message_id", None)
                                 if isinstance(mid3, int):
-                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid3
+                                    self._remember_thread(chat_id, thread_key, mid3)
                         logging.warning(f"[Telegram] Reply target faltante. Enviado como mensaje nuevo a {chat_id}.")
                         return
                     except Exception as e3:
@@ -3989,9 +4185,27 @@ class TelegramNotifier:
             finally:
                 self._out_q.task_done()
 
+    def _put(self, item: tuple[int, str, dict[str, Any]]) -> None:
+        """Quien vigila los precios también encola avisos. Si no cabe, se pierde el más antiguo y nunca se espera."""
+        if self._out_q.full():
+            self._out_q.get_nowait()
+            self._out_q.task_done()
+            logging.warning("[Telegram] Cola llena. Se descarta el mensaje más antiguo.")
+        self._out_q.put_nowait(item)
+
+    async def texts_sent(self) -> None:
+        """Una imagen sale después de los textos ya encolados, como la apertura de esa misma operación."""
+        if self._sender_task and not self._sender_task.done():
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(TEXT_RETRY_SECONDS):
+                    await self._out_q.join()
+
+    async def send_close_notice(self, chat_id: int, event: dict, thread: str, caption: str) -> None:
+        await self.texts_sent()
+        await self.create_and_send_close_album(chat_id, event, thread, caption=caption)
+
     async def _enqueue(self, chat_id: int, text: str, kwargs: dict[str, Any] | None = None):
-        # Evitar bloqueo total si la cola está llena; hacer put con espera corta
-        """Helper para enqueue."""
+        """Prepara el formato y deja el texto en la cola de envío."""
         try:
             kw = dict(kwargs or {})
             # Asegurar comportamiento consistente
@@ -4014,12 +4228,10 @@ class TelegramNotifier:
                         risky = True
                 if risky:
                     kw["parse_mode"] = None
-            await self._out_q.put((chat_id, text, kw))
+            self._put((chat_id, text, kw))
         except Exception:
             # fallback
-            await self._out_q.put(
-                (chat_id, text, kwargs or {"link_preview_options": LinkPreviewOptions(is_disabled=True)})
-            )
+            self._put((chat_id, text, kwargs or {"link_preview_options": LinkPreviewOptions(is_disabled=True)}))
 
     async def _flush_buf(self, chat_id: int):
         """Helper para flush buf."""
@@ -4132,6 +4344,11 @@ class TelegramNotifier:
         for target in self._destinations(chat_id, text):
             await self._enqueue(target, text, {"_thread_key": str(thread_key or "")})
 
+    async def _send_caption(self, chat_id: int, caption: str | None, thread_key: str | None) -> None:
+        """Si la imagen no sale, el resultado de la operación llega igual como texto."""
+        if caption:
+            await self._enqueue(chat_id, caption, {"_thread_key": thread_key} if thread_key else None)
+
     # ---- Envío de fotos (imágenes) ----
     async def _safe_send_photo(
         self, chat_id: int, photo_path: str | BufferedInputFile, kwargs: dict[str, Any] | None = None
@@ -4183,7 +4400,7 @@ class TelegramNotifier:
                     with contextlib.suppress(Exception):
                         mid = getattr(msg, "message_id", None)
                         if isinstance(mid, int):
-                            self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                            self._remember_thread(chat_id, thread_key, mid)
                 return
             except TelegramRetryAfter as e:
                 ra = float(getattr(e, "retry_after", 1.0))
@@ -4217,7 +4434,7 @@ class TelegramNotifier:
                             with contextlib.suppress(Exception):
                                 mid2 = getattr(msg2, "message_id", None)
                                 if isinstance(mid2, int):
-                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid2
+                                    self._remember_thread(chat_id, thread_key, mid2)
                         return
                     except Exception:
                         logging.exception("[Telegram] Fallback foto sin formato falló para %s", chat_id)
@@ -4242,7 +4459,7 @@ class TelegramNotifier:
                             with contextlib.suppress(Exception):
                                 mid3 = getattr(msg3, "message_id", None)
                                 if isinstance(mid3, int):
-                                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid3
+                                    self._remember_thread(chat_id, thread_key, mid3)
                         logging.warning("[Telegram] Reply target faltante (foto). Enviada como nueva.")
                         return
                     except Exception:
@@ -4250,9 +4467,15 @@ class TelegramNotifier:
                         return
                 logging.exception("[Telegram] BadRequest enviando foto a %s: %s", chat_id, err)
                 return
-            except (TelegramForbiddenError, TelegramNetworkError):
-                # registrar y salir para no bloquear; fotos no críticas
-                logging.exception("[Telegram] Error enviando foto a %s", chat_id)
+            except (TelegramNetworkError, TelegramServerError) as exc:
+                if attempts <= MEDIA_RETRIES:
+                    await asyncio.sleep(0.5 * attempts)
+                    continue
+                logging.warning("[Telegram] No salió la foto para %s (%s)", chat_id, type(exc).__name__)
+                await self._send_caption(chat_id, kwargs.get("caption"), thread_key)
+                return
+            except TelegramForbiddenError:
+                logging.warning("[Telegram] Foto rechazada por el chat %s", chat_id)
                 return
             except Exception:
                 logging.exception("[Telegram] Error inesperado enviando foto a %s", chat_id)
@@ -4315,7 +4538,7 @@ class TelegramNotifier:
                         # para que las futuras respuestas apunten a la primera imagen, no a la última.
                         mid = getattr(msgs[0], "message_id", None)
                         if isinstance(mid, int):
-                            self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                            self._remember_thread(chat_id, thread_key, mid)
                 return
             except TelegramRetryAfter as e:
                 ra = float(getattr(e, "retry_after", 1.0))
@@ -4363,8 +4586,15 @@ class TelegramNotifier:
                         return
                 logging.exception("[Telegram] BadRequest enviando album a %s: %s", chat_id, err)
                 return
-            except (TelegramForbiddenError, TelegramNetworkError):
-                logging.exception("[Telegram] Error enviando album a %s", chat_id)
+            except (TelegramNetworkError, TelegramServerError) as exc:
+                if attempts <= MEDIA_RETRIES:
+                    await asyncio.sleep(0.5 * attempts)
+                    continue
+                logging.warning("[Telegram] No salió el álbum para %s (%s)", chat_id, type(exc).__name__)
+                await self._send_caption(chat_id, media[0].caption, thread_key)
+                return
+            except TelegramForbiddenError:
+                logging.warning("[Telegram] Álbum rechazado por el chat %s", chat_id)
                 return
             except Exception:
                 logging.exception("[Telegram] Error inesperado enviando album a %s", chat_id)
@@ -4445,11 +4675,7 @@ class TelegramNotifier:
             # Definir mensaje del card con motivo si aplica
             try:
                 reason_key = str(ev.get("reason") or "").upper()
-                reason_h = {
-                    "TRAIL_STOP": "Trailing stop",
-                    "OPPOSITE_CONDITION": "Condición contraria",
-                    "CLOSE_CONDITION": "Condición de cierre",
-                }.get(reason_key)
+                reason_h = close_reason(reason_key, ev.get("meta"))
                 if not reason_h:
                     side_ev = str(ev.get("side") or "").lower()
                     if side_ev == "long":
@@ -4636,6 +4862,8 @@ class TelegramNotifier:
             except Exception:
                 tp1_price = tp2_price = trail_price = None
 
+            if exits.is_momentum(meta):
+                tp1_price = tp2_price = None
             # Si meta ya tiene un trail_stop (p. ej., inicial desde EMA55), preferirlo para graficar
             try:
                 tr_meta = (meta or {}).get("trail_stop")
@@ -4811,6 +5039,8 @@ class TelegramNotifier:
                 except Exception:
                     tp1_price = tp2_price = trail_price = None
 
+                if exits.is_momentum(meta):
+                    tp1_price = tp2_price = None
                 # Override con el trailing real guardado en meta para graficar
                 try:
                     trm = (meta or {}).get("trail_stop")
@@ -4907,11 +5137,7 @@ class TelegramNotifier:
                 # Definir mensaje del card con motivo si aplica
                 try:
                     reason_key = str(ev.get("reason") or "").upper()
-                    reason_h = {
-                        "TRAIL_STOP": "Trailing stop",
-                        "OPPOSITE_CONDITION": "Condición contraria",
-                        "CLOSE_CONDITION": "Condición de cierre",
-                    }.get(reason_key)
+                    reason_h = close_reason(reason_key, ev.get("meta"))
                     if not reason_h:
                         side_ev = str(ev.get("side") or "").lower()
                         if side_ev == "long":
@@ -5475,7 +5701,7 @@ class TelegramNotifier:
             mid = getattr(msg, "message_id", None)
             if isinstance(mid, int):
                 try:
-                    self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                    self._remember_thread(chat_id, thread_key, mid)
                 except Exception:
                     pass
                 if pin:
@@ -5510,7 +5736,7 @@ class TelegramNotifier:
         mid = getattr(msg, "message_id", None)
         if isinstance(mid, int):
             try:
-                self._last_msg_by_chat_thread.setdefault(chat_id, {})[thread_key] = mid
+                self._remember_thread(chat_id, thread_key, mid)
             except Exception:
                 pass
             if pin:
@@ -5590,6 +5816,8 @@ class TelegramNotifier:
 
     def record_trade(self, chat_id: int, ev: dict[str, Any], max_store: int = 200) -> None:
         """Guarda un evento de cierre en el historial del chat."""
+        if self.paper:
+            return  # El cierre ya se confirmó en PostgreSQL junto con la cartera.
         try:
             lst = self.trade_history.setdefault(chat_id, [])
             lst.append(ev)
@@ -5599,8 +5827,8 @@ class TelegramNotifier:
         except Exception:
             pass
 
-    async def stop(self, broadcast_text: str | None = None) -> None:
-        """Detiene el polling antes de vaciar la cola y cerrar la sesión HTTP."""
+    async def stop_polling(self) -> None:
+        """Deja de aceptar cambios y da tiempo a confirmar los que ya se están procesando."""
         if self._polling_task and not self._polling_task.done() and self.dp:
             try:
                 async with asyncio.timeout(8):
@@ -5609,6 +5837,10 @@ class TelegramNotifier:
                 self._polling_task.cancel()
         if self._polling_task:
             await asyncio.gather(self._polling_task, return_exceptions=True)
+
+    async def stop(self, broadcast_text: str | None = None) -> None:
+        """Detiene el polling antes de vaciar la cola y cerrar la sesión HTTP."""
+        await self.stop_polling()
         if broadcast_text and self._sender_task and not self._sender_task.done():
             try:
                 async with asyncio.timeout(5):
@@ -5884,7 +6116,7 @@ class TelegramNotifier:
                     pct_exec = None
 
             lines = [
-                f"🎯 TP Parcial ({label}) — <b>{sym}</b>\n",
+                f"{'✂️ Reducción fuera del bot' if label == 'EXTERNO' else f'🎯 TP Parcial ({label})'} — <b>{sym}</b>\n",
                 f"• Precio: <b>{price}</b>",
             ]
             dur_text = self._compute_duration_text(ev)
@@ -6259,13 +6491,22 @@ class TelegramNotifier:
                     #     pass
         except Exception:
             pass
-        # Margen inicial si está disponible (Futuros)
-        # try:
-        #     m0 = (meta or {}).get('margin_initial_usdt')
-        #     if m0 is not None:
-        #         lines.append(f"• Margen inicial aprox.: <b>{_fmt_num(float(m0))}</b> USDT")
-        # except Exception:
-        #     pass
+        if "funding_next_ms" in meta and not meta.get("live"):
+            next_payment = datetime.fromtimestamp(meta["funding_next_ms"] / 1000, UTC)
+            margin = "cruzado" if meta.get("margin") == "cross" else "aislado"
+            lines.append(f"• Margen {margin} · {lev_mult:g}× · financiación {next_payment:%d/%m %H:%M} UTC")
+            if threshold := meta.get("initial_liquidation_price"):
+                lines.append(f"• Liquidación estimada por marca   {threshold:.10g}")
+            elif margin == "cruzado":
+                lines.append("• Riesgo de la cartera en /estado")
+        if exits.is_momentum(meta):
+            wide, tight = float(meta["exit_stop_atr"]), float(meta["exit_tight_atr"])
+            fuerza = "verde claro" if side != "short" else "rojo claro"
+            lines.append(f"• 🏹 Stop inicial: <b>{trail_txt}</b>, sigue al mejor precio a {wide:g} ATR")
+            lines.append(f"• 🐻 Si LazyBear deja el {fuerza}, el stop se acerca a {tight:g} ATR")
+            lines.append("• 🔄 También cierra si se gira la tendencia. Sin TP parciales")
+            lines.append(f"• 🌐 Mercado: {'FUTUROS' if str(meta.get('category')).lower() == 'linear' else 'SPOT'}")
+            return "\n".join(lines)
         lines.append(f"• 🎯 TP1: al {sgn}{disp_tp1_pct * 100:.2f}% el {tp1_frac * 100:.0f}% → {tp1_txt}")
         lines.append(f"• 🎯 TP2: al {sgn}{disp_tp2_pct * 100:.2f}% el {tp2_frac * 100:.0f}% → {tp2_txt}")
         if "spot_lot" in meta:
@@ -6645,11 +6886,7 @@ class TelegramNotifier:
         reason_h = None
         try:
             reason_key = str(ev.get("reason") or "").upper()
-            reason_h = {
-                "TRAIL_STOP": "Trailing stop",
-                "OPPOSITE_CONDITION": "Condición contraria",
-                "CLOSE_CONDITION": "Condición de cierre",
-            }.get(reason_key)
+            reason_h = close_reason(reason_key, ev.get("meta"))
             if not reason_h:
                 side_ev = str(ev.get("side") or "").lower()
                 if side_ev == "long":
@@ -6898,13 +7135,15 @@ class TelegramNotifier:
         is_offline = bool(ev.get("offline") or (isinstance(meta, dict) and meta.get("offline")))
         if not is_offline and (fees_total is not None):
             lines.append(f"💸 Tarifas: {fees_total:.6f} USDT")
-        # Funding (si > 0)
+        # La financiación ya está incluida en el neto, con signo desde el punto de vista de la cartera.
         try:
             fv = ev.get("funding")
             if fv is None and isinstance(meta, dict):
                 fv = meta.get("funding_usdt")
-            if fv is not None and float(fv) > 0:
-                lines.append(f"🏦 Funding: +{float(fv):.6f} USDT (pagado)")
+            if fv is not None and (float(fv) != 0 or meta.get("funding_count")):
+                lines.append(f"🏦 Financiación neta   {float(fv):+.8f} USDT")
+            if ev.get("reason") == "LIQUIDATION":
+                lines.append(f"Marca de activación   {ev['mark']:.10g}")
         except Exception:
             pass
         if pnl_net is not None:

@@ -17,6 +17,8 @@ def isolated_environment(monkeypatch):
     for name in set(dotenv_values(EXAMPLE)) | {
         "APP_ENV",
         "ENV",
+        "RAILWAY_SERVICE_ID",
+        "RAILWAY_PROJECT_ID",
         "REFRACTORY_SECONDS",
         "ATR_TP_MULT",
         "ATR_SL_MULT",

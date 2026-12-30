@@ -6,13 +6,13 @@ import numpy as np
 from numba import njit
 
 from .signals import ADX1, ADX2, AGE, EMA, LEVEL, SIDE, SLOPE, TIME, TOUCH
-from .spec import BASE_SLIP, BE, CLAMP, EMA_PRE, TP1, TP2, TRAIL, WARM
+from .spec import BASE_SLIP, BE, CLAMP, DAY, EMA_PRE, TP1, TP2, TRAIL, WARM
 
 # Guarda el precio observado de cada tramo. La contabilidad aplica cada coste exactamente una vez.
 ENTER, EXIT, DIR, RAW, PRICE, T1, P1, T2, P2, LAST, WHY, MAE, MFE, A0, A1, A2, DECISION = range(17)
 WIDTH = 17
-OPEN, PRETRAIL, POSTTRAIL, TREND, LIQUIDATION, GAP = range(6)
-REASONS = ("abierta", "stop_previo", "seguimiento", "tendencia", "liquidacion_estimada", "hueco")
+OPEN, PRETRAIL, POSTTRAIL, TREND, LIQUIDATION, GAP, DAY_END = range(7)
+REASONS = ("abierta", "stop_previo", "seguimiento", "tendencia", "liquidacion_estimada", "hueco", "cierre_diario")
 
 
 @dataclass(frozen=True)
@@ -182,6 +182,7 @@ def replay(
     settings,
     cache,
     first_active=None,
+    close_daily=False,
 ):
     """Mantiene los bloqueos del gestor de Telegram. Una salida por vela no permite invertir en ese cierre."""
     slip, path, delay, protect, leverage, warm = settings
@@ -226,9 +227,13 @@ def replay(
         rec = cache[i]
         if not rec[PRICE]:
             opposite = down_times if side == 1 else up_times
+            cutoff = min(until, (fill // DAY + 1) * DAY) if close_daily else until
             barrier_path(
-                rec, row, quotes, begin, until, opposite, mark, mmr, linear, leverage, protect, slip, path, delay, fill
+                rec, row, quotes, begin, cutoff, opposite, mark, mmr, linear, leverage, protect, slip, path, delay, fill
             )
+            # El contrafactual liquida el remanente al último cierre de minuto de ese día.
+            if close_daily and rec[WHY] == OPEN and cutoff % DAY == 0:
+                rec[WHY] = DAY_END
         chosen[n] = i
         n += 1
         busy_until = int(rec[EXIT])

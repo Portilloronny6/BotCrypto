@@ -328,8 +328,24 @@ async def test_trades_paper_close_cannot_target_new_position(telegram_session):
     confirm = prompt.reply_markup.inline_keyboard[0][0].callback_data
     await feed("position", callback=confirm)
     assert not position.open and app.trader is None
+    assert await app.outbox.drain(1)
     tg.create_and_send_close_album.assert_awaited_once()
     replacement = manager.add("BTCUSDT", "long", None, None, meta.copy())
     await feed("position", callback=confirm)
     assert methods[-1].show_alert and replacement.open and replacement.reference != position.reference
     tg.create_and_send_close_album.assert_awaited_once()
+
+
+async def test_exit_mode_is_chosen_from_telegram(telegram_session):
+    app, tg, feed, methods = telegram_session
+    await feed("/trailing")
+    text, keyboard = methods[-1].text, methods[-1].reply_markup.inline_keyboard[0]
+    assert "Automática" in text and "1h o más" in text and "posiciones nuevas" in text
+    assert [b.callback_data for b in keyboard] == ["EXITMODE:auto", "EXITMODE:lazybear", "EXITMODE:classic"]
+    assert keyboard[0].text.startswith("✅")
+    await feed("button", callback="EXITMODE:classic")
+    assert app.cfg.exit_mode == "classic"
+    await feed("button", callback="EXITMODE:other")
+    assert app.cfg.exit_mode == "classic"
+    await feed("button", sender=7, chat=7, callback="EXITMODE:lazybear")
+    assert app.cfg.exit_mode == "classic", "Solo decide el administrador"

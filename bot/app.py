@@ -9,19 +9,28 @@ Se encarga de:
 
 import asyncio
 import contextlib
+import functools
 import logging
 import math
 import os
 import time
+from collections.abc import Awaitable, Callable, Coroutine
 from decimal import Decimal
 from typing import Any
+
+from pybit.exceptions import InvalidRequestError
 
 from bot.alerts.liquidations import LiquidationManager
 from bot.alerts.manager import AlertManager
 from bot.config import INTERVAL_MAP, Config, is_production_env, is_tf_ge_1h
 from bot.notify.console import ConsoleNotifier
+from bot.notify.outbox import Outbox
 from bot.notify.telegram import TelegramNotifier
-from bot.positions.manager import PositionManager
+from bot.paper.futures import FuturesEngine
+from bot.paper.monitor import MarketWatch
+from bot.paper.session import PaperSession
+from bot.positions import exits
+from bot.positions.manager import Position, PositionManager
 from bot.rest.bybit_rest import (
     candle_end_ms,
     candle_start_ms,
@@ -32,8 +41,10 @@ from bot.rest.bybit_rest import (
     public_session,
     valid_ohlc,
 )
-from bot.rest.bybit_trader import BybitTrader
+from bot.rest.bybit_trader import BybitTrader, OrderNotSent, OrderUncertain
 from bot.rest.executions import liquidity, quote_fees, record_fill
+from bot.rest.native_stop import NativeStop
+from bot.rest.recovery import OrderRecovery
 from bot.spot import MIN_SPOT_ENTRY_USDT, entry_usdt, is_spot_usdt
 from bot.strategy.realtime import StrategyRT
 from bot.utils.helpers import DEPENDENCY_PROFILE_DISPLAY, DEPENDENCY_PROFILES, count_decimals_from_str, fmt_ws_status
@@ -45,6 +56,15 @@ from bot.ws.ticker_worker import TickerWorker
 from bot.ws.trade_worker import TradeWorker
 
 log = logging.getLogger("app")
+
+# Margen para que llegue por WebSocket un cierre de vela antes de pedirlo por REST.
+CLOSE_GRACE = 5.0
+# Espera máxima de la vela mayor cuando cierra a la vez que la de entrada.
+PARENT_WAIT = 3.0
+# Resultados en los que no se sabe cuánto se ejecutó. No se repite la orden hasta averiguarlo.
+UNCERTAIN = frozenset({"execution_unconfirmed", "partial_close", "close_unconfirmed"})
+# Datos de la vela que acompañan a un cierre en el aviso y en el registro.
+CLOSE_DETAILS = ("adx", "adx_trend", "lazybear", "ema_fast", "ema_slow", "lb_color", "price")
 
 
 class App:
@@ -84,6 +104,16 @@ class App:
         self._price_locks: dict[str, asyncio.Lock] = {}
         self._execution_lock = asyncio.Lock()
         self._x_lock = {}
+        self._reentry_block: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.paper: PaperSession | None = None
+        self.outbox = Outbox()
+        self.watch = MarketWatch(self)
+        self._critical: set[asyncio.Task] = set()
+        self.recovery = OrderRecovery(self)
+        self.native_stop = NativeStop(self)
+        # Último cierre aplicado y consultas seguidas que no lograron avanzarlo.
+        self._repairs: dict[tuple[str, str], tuple[int | None, int]] = {}
+        self.futures = FuturesEngine(self)
         self.pm = PositionManager()
         # Gestores de posiciones por usuario (chat_id)
         self.pm_by_user: dict[int, PositionManager] = {}
@@ -198,6 +228,12 @@ class App:
             # Una única cartera virtual y el mismo flujo de eventos que Telegram.
             self.pm_by_user[0] = self.pm
 
+        if cfg.paper_database_url:
+            if not isinstance(self.notifier, TelegramNotifier):
+                raise ValueError("PAPER_DATABASE_URL requiere Telegram privado")
+            self.paper = PaperSession(self, self.notifier)
+            self.notifier.paper = self.paper
+
     def _mux_for(self, category: str) -> PublicMux:
         if category not in self._muxes:
             self._muxes[category] = PublicMux(
@@ -235,8 +271,24 @@ class App:
         - En futuros (linear) y si la ejecución real está habilitada, envía CLOSE a mercado (reduceOnly) vía Bybit.
         - En spot, ejecuta una venta a MARKET del activo disponible (qty) antes del cierre lógico.
         """
+
         sym = str(symbol).upper()
-        tf = str(interval)
+        tf, position = self._manual_target(chat_id, sym, str(interval))
+
+        async def settle() -> dict[str, Any]:
+            # Consultar la financiación puede tardar. Mientras tanto el stop automático sigue activo.
+            session = self.trader, self.cfg.execute_orders
+            funding = await self._funding_paid(sym, position, closed_at)
+            # Un precio que llega durante la orden no puede registrar otra salida de la misma posición.
+            async with self._price_locks.setdefault(sym, asyncio.Lock()):
+                if session != (self.trader, self.cfg.execute_orders) or not position.open:
+                    raise ValueError("Cambió la sesión o la posición. Revisa Bybit antes de cerrar.")
+                position.meta.update(funding)
+                return await self._close_manually(chat_id, sym, tf, position, exit_price, closed_at)
+
+        return await self._complete(settle())
+
+    def _manual_target(self, chat_id: int, sym: str, tf: str) -> tuple[str, Position]:
         pmu = self._get_pm_for(chat_id)
         # Resolver TF si viene 'ALL' y hay exactamente una posición abierta para el símbolo
         if tf == "ALL":
@@ -251,28 +303,38 @@ class App:
         p = pmu.get_open(sym, tf)
         if p is None:
             raise ValueError(f"No hay posición abierta para {sym} (TF={tf})")
+        return tf, p
+
+    async def _funding_paid(self, sym: str, position: Position, closed_at: int) -> dict[str, Any]:
+        """Financiación de una posición real de futuros, solo informativa."""
+        trader = self.trader
+        entry_at = int(position.meta.get("entry_at") or 0)
+        if not (position.meta.get("live") and trader and self.cfg.market == "linear" and entry_at and closed_at):
+            return {}
+        try:
+            start_ms = entry_at * 1000 if entry_at < 10_000_000_000 else entry_at
+            end_ms = closed_at * 1000 if closed_at < 10_000_000_000 else closed_at
+            fund = await asyncio.to_thread(trader.get_funding_fees, sym, start_ms, end_ms)
+            total, items = float(fund.get("total") or 0), fund.get("items") or []
+            return {"funding_usdt": total, "funding_items": items, "funding_applied": True}
+        except Exception as exc:
+            log.warning("Funding no disponible para %s (%s)", sym, type(exc).__name__)
+            return {}
+
+    async def _close_manually(
+        self, chat_id: int, sym: str, tf: str, p: Position, exit_price: float, closed_at: int
+    ) -> dict[str, Any]:
+        pmu = self._get_pm_for(chat_id)
+        if self.futures.active:
+            if not await self.futures.sync():
+                raise ValueError("Financiación o marca pendiente. Vuelve a comprobar la posición.")
+            if pmu.get_open(sym, tf) is not p:
+                raise ValueError("La posición ya se ha liquidado o cerrado")
         live = bool(p.meta.get("live"))
         if live != self.cfg.execute_orders:
             raise ValueError("El modo actual no coincide con la posición. Verifica la cuenta antes de cerrar.")
-        od_msg = None
-        trader = self.trader
-        if live and trader and self.cfg.market == "linear":
-            try:
-                entry_at = int(p.meta.get("entry_at") or 0)
-                if entry_at and closed_at:
-                    start_ms = entry_at * 1000 if entry_at < 10_000_000_000 else entry_at
-                    end_ms = closed_at * 1000 if closed_at < 10_000_000_000 else closed_at
-                    fund = await asyncio.to_thread(trader.get_funding_fees, sym, start_ms, end_ms)
-                    p.meta.update(
-                        funding_usdt=float(fund.get("total") or 0),
-                        funding_items=fund.get("items") or [],
-                        funding_applied=True,
-                    )
-            except Exception as exc:
-                log.warning("Funding no disponible para %s (%s)", sym, type(exc).__name__)
+        od_msg = elsewhere = None
         if live:
-            if not self.cfg.execute_orders or trader is not self.trader or not p.open:
-                raise ValueError("Cambió la sesión o la posición. Revisa Bybit antes de cerrar.")
             od = await self._validate_and_place(
                 sym,
                 {
@@ -284,20 +346,31 @@ class App:
                     "closed_at": closed_at,
                 },
             )
-            if not od.get("executed"):
+            if od.get("reason") == "already_flat":
+                exit_price, elsewhere = self._elsewhere(sym, p.meta, od, exit_price)
+                od = {}
+            elif not od.get("executed"):
+                if od["reason"] in UNCERTAIN:
+                    self._close_failed(sym, p.meta, od)
                 raise ValueError(f"No se confirmó el cierre de {sym} en Bybit")
             od_msg = self._build_order_msg(od)
             exit_price = od.get("price") or exit_price
             if od.get("fee_close") is not None:
                 p.meta["fees_close"] = od["fee_close"]
         # Cierre lógico y cálculo de PnL/fees
+        p.meta.pop("exit_due", None)
         ev = pmu.close(sym, tf, exit_price=float(exit_price), closed_at=int(closed_at))
         if not ev:
             raise ValueError("No se pudo cerrar la posición (estado inconsistente)")
         if od_msg:
             ev["order_close"] = od_msg
+        if elsewhere:
+            ev["reason"] = elsewhere
 
         self._paper_apply_for_event(ev)
+        if self.paper:
+            ev["reason"] = "MANUAL"
+            await self.paper.checkpoint((ev,))
         return ev
 
     async def _maybe_execute_event_order(self, symbol: str, ev: dict, market: str, *, context: str) -> None:
@@ -313,6 +386,7 @@ class App:
                 "interval": meta["interval"],
                 "qty": ev["qty"],
                 "partial": partial,
+                "label": ev.get("label"),
             },
         )
         ev["order"] = order
@@ -411,13 +485,15 @@ class App:
     def _paper_set_balance(self, value: float) -> float:
         """Actualiza balance paper y sincroniza cache visible de wallet."""
         try:
-            v = max(0.0, float(value))
+            # El efectivo de cruzado puede ser negativo mientras lo respalda el PnL de otro contrato.
+            shared = self.futures.active and self.futures.book.cross and self.futures.book.manager.list_open()
+            v = float(value) if shared else max(0.0, float(value))
         except Exception:
             v = 0.0
         self._paper_balance = v
         # reflejar también en config y wallet cache para que Telegram lo vea
         try:
-            self.cfg.fake_capital_usdt = float(v)
+            self.cfg.fake_capital_usdt = max(0.0, float(v))
         except Exception:
             pass
         try:
@@ -440,7 +516,9 @@ class App:
             t_ev = str(ev.get("type") or "").upper()
             meta = ev.get("meta") or {}
             delta = None
-            if t_ev == "TP_PARTIAL":
+            if t_ev == "FUNDING":
+                delta = float(ev["funding"])
+            elif t_ev in {"TP_PARTIAL", "LIQ_PARTIAL"}:
                 try:
                     pnl_part = float(ev.get("pnl_part_bruto") or 0.0)
                 except Exception:
@@ -502,21 +580,25 @@ class App:
                         partial_net = float(partial_bruto - partial_fees_tot)
                     except Exception:
                         partial_net = 0.0
-                    delta = float(pnl_net_all - partial_net)
+                    delta = float(pnl_net_all - partial_net - float(meta.get("funding_booked") or 0))
             if delta is None:
                 return
             cur = self._paper_get_balance()
-            new_bal = self._paper_set_balance(cur + float(delta))
-            # anotar en meta para que Telegram lo muestre
-            try:
-                meta = dict(meta)
-                meta["paper_delta"] = float(delta)
-                meta["paper_balance"] = float(new_bal)
-                ev["meta"] = meta
-            except Exception:
-                pass
+            next_balance = cur + float(delta)
+            if self.futures.active:
+                next_balance = round(next_balance, 8)
+            new_bal = self._paper_set_balance(next_balance)
+            if self.futures.active:
+                if new_bal > next_balance:
+                    # Déficit excepcional al agotar la garantía. Hacer explícito el ajuste en el registro.
+                    ev["insurance_usdt"] = new_bal - next_balance
+                delta = round(new_bal - cur, 8)
+            ev["meta"] = {**meta, "paper_delta": float(delta), "paper_balance": float(new_bal)}
         except Exception:
-            pass
+            if self.futures.active:
+                if self.paper:
+                    self.paper.db.failed.set()
+                raise
 
     async def _notify_trade_event(self, cid: int, symbol: str, ev: dict) -> None:
         """Publica el parcial ya contabilizado, con texto si falla la imagen."""
@@ -526,25 +608,100 @@ class App:
             return
         meta = ev.get("meta") or {}
         thread = f"TRADE:{symbol.upper()}:{meta.get('interval', 'ALL')}:{meta.get('entry_at', '')}"
+        await self.notifier.texts_sent()
         try:
             await self.notifier.create_and_send_candle_chart(cid, ev, thread, caption=text)
         except Exception as exc:
             log.warning("Gráfico de parcial no disponible para %s (%s)", symbol, type(exc).__name__)
             await self.notifier.send_to_chat_thread(cid, thread, text)
 
+    async def _on_mark_price(self, symbol: str, mark: float, next_ms: int, at_ms: int):
+        if self.paper:
+            await self.paper.before_market()
+        if self.futures.active and self.futures.update(symbol, mark, next_ms, at_ms):
+            await self.futures.sync()
+
+    async def _tell(self, label: str, send: Callable[[], Awaitable[object]]) -> None:
+        """Telegram se atiende aparte y en orden. La consola es inmediata."""
+        if isinstance(self.notifier, TelegramNotifier):
+            self.outbox.post(label, send)
+        else:
+            await send()
+
+    async def _complete[T](self, work: Coroutine[Any, Any, T]) -> T:
+        """Una orden enviada se termina de registrar aunque se cancele a quien la pidió."""
+        if not self.cfg.execute_orders:
+            return await work
+        task = asyncio.create_task(work, name="bybit:orden")
+        self._critical.add(task)
+        task.add_done_callback(self._critical.discard)
+        return await asyncio.shield(task)
+
+    async def settle_orders(self) -> None:
+        """Espera a que terminen de registrarse las órdenes ya enviadas."""
+        if self._critical:
+            await asyncio.wait(set(self._critical), timeout=15)
+
+    def _fresh_quote(
+        self, symbol: str, since: float, quote: tuple[float, float | None, float | None]
+    ) -> tuple[float, float | None, float | None] | None:
+        """Tras una espera larga decide con el último precio del socket, no con el que quedó retenido."""
+        worker = self.ticker_workers.get(symbol)
+        if worker is None or time.monotonic() - since < 1:
+            return quote
+        age = worker.get_status().get("last_message_ago")
+        # Sin un precio reciente es mejor esperar al siguiente que cerrar con uno antiguo.
+        return worker.latest() if age is not None and age <= 10 else None
+
     async def _on_tick_price(self, symbol: str, last: float, bid: float | None, ask: float | None):
+        if self.paper:
+            since = time.monotonic()
+            await self.paper.before_market()
+            quote = self._fresh_quote(symbol, since, (last, bid, ask))
+            if quote is None:
+                return
+            last, bid, ask = quote
+        self.watch.ticks[symbol] = time.monotonic()
         self.last_prices[symbol] = last
         await self._process_price(symbol, last, bid, ask, "tick")
         if self.alerts:
-            await self.alerts.on_price(symbol, last)
+            changed = await self.alerts.on_price(symbol, last)
+            if changed and self.paper:
+                await self.paper.checkpoint()
 
     async def _on_trade_price(self, symbol: str, last: float):
+        if self.paper:
+            await self.paper.before_market()
         await self._process_price(symbol, last, None, None, "trade")
 
     async def _process_price(self, symbol: str, last: float, bid: float | None, ask: float | None, context: str):
         """Ticker y trades comparten la misma secuencia de parciales y cierres."""
+
+        async def work() -> None:
+            # El aviso forma parte del trabajo protegido. Un apagado no puede dejar un cierre real sin comunicar.
+            await self._deliver(symbol, await self._settle_price(symbol, last, bid, ask, context))
+
+        await self._complete(work())
+
+    async def _settle_price(
+        self, symbol: str, last: float, bid: float | None, ask: float | None, context: str
+    ) -> list[tuple[int, dict | str]]:
+        """Decide y contabiliza. Los avisos se devuelven para enviarlos fuera del bloqueo."""
         notices: list[tuple[int, dict | str]] = []
+        since = time.monotonic()
         async with self._price_locks.setdefault(symbol, asyncio.Lock()):
+            if self.futures.active and not await self.futures.sync():
+                return []
+            quote = self._fresh_quote(symbol, since, (last, bid, ask))
+            if quote is None:
+                return []
+            last, bid, ask = quote
+            before = []
+            if self.paper:
+                # on_price reemplaza los metadatos. Evitar serializar toda la cartera por cada tick sin cambios.
+                before = [(p, p.meta) for p in self._get_pm_for(self.paper.cid).list_open(symbol)]
+                if not before:
+                    return []
             for cid, manager in list(self.pm_by_user.items()):
                 for ev in manager.on_price(symbol, last, bid, ask, execution_enabled=self.cfg.execute_orders):
                     if ev["type"] == "TRAIL_UPDATE":
@@ -554,22 +711,26 @@ class App:
                     is_partial = ev["type"] == "TP_PARTIAL"
                     if not manager.has_open(symbol, interval):
                         continue
+                    elsewhere, exit_price = None, last
                     if meta.get("live"):
-                        if not meta.get("execution_unconfirmed"):
+                        if not exits.on_hold(meta):
                             await self._maybe_execute_event_order(symbol, ev, ev["market"], context=context)
                         if is_partial:
                             manager.reconcile_partial(ev)
                         order = ev.get("order") or {}
-                        if not order.get("executed"):
-                            if not meta.get("execution_unconfirmed"):
-                                meta["execution_unconfirmed"] = True
-                                notices.append(
-                                    (cid, f"⚠️ No se confirmó la reducción de {symbol}. Verifica la posición en Bybit.")
-                                )
+                        if order.get("reason") == "already_flat":
+                            is_partial = False
+                            exit_price, elsewhere = self._elsewhere(symbol, meta, order, last)
+                            del ev["order"]
+                        elif not order.get("executed"):
+                            if order and not is_partial:
+                                meta["stop_hit"] = True  # Aunque el precio rebote, la salida sigue pendiente.
+                            if order and (text := self._close_failed(symbol, meta, order, is_partial)):
+                                notices.append((cid, text))
                             continue
-                        if not is_partial and order["qty"] < ev["qty"] and not math.isclose(order["qty"], ev["qty"]):
+                        elif not is_partial and order["qty"] < ev["qty"] and not math.isclose(order["qty"], ev["qty"]):
                             meta["qty"] = meta["qty_remain"] = ev["qty"] - order["qty"]
-                            meta["execution_unconfirmed"] = True
+                            meta["execution_unconfirmed"] = meta["stop_hit"] = True
                             notices.append((cid, f"⚠️ Cierre incompleto de {symbol}. Verifica Bybit."))
                             continue
                     else:
@@ -579,28 +740,108 @@ class App:
                         notices.append((cid, {**ev, "meta": ev["meta"].copy()}))
                         if ev["qty_remain"] > 0 or not meta.get("qty_init"):
                             continue
-                    exit_price = (ev.get("order") or {}).get("price") or last
+                    exit_price = (ev.get("order") or {}).get("price") or exit_price
                     closed = manager.close(symbol, interval, exit_price=exit_price, closed_at=int(time.time()))
                     if closed is None:
                         continue
-                    closed["reason"] = ev.get("label") if is_partial else "TRAIL_STOP"
+                    closed["reason"] = elsewhere or (ev.get("label") if is_partial else "TRAIL_STOP")
                     if ev.get("order"):
                         closed["order"] = ev["order"]
                     self._paper_apply_for_event(closed)
                     self._set_reentry_guard(symbol, interval, "BUY" if closed["side"] == "long" else "SELL")
                     notices.append((cid, closed))
+            # Una salida que la vela dejó pendiente se ejecuta con el primer precio disponible.
+            notices.extend(await self._close_due(symbol, last, int(time.time())))
+            if self.paper:
+                if notices or any(exits.decisive(p.meta) != exits.decisive(old) for p, old in before):
+                    await self.paper.checkpoint(tuple(ev for _, ev in notices if isinstance(ev, dict)))
+                elif any(p.meta != old for p, old in before):
+                    self.paper.save_soon()
+        return notices
 
-        # El render de imágenes y la cola de Telegram no deben interrumpir una segunda reducción.
+    async def _deliver(self, symbol: str, notices: list[tuple[int, dict | str]]) -> None:
+        """El render de imágenes y la cola de Telegram no interrumpen la siguiente decisión."""
         for cid, notice in notices:
             try:
                 if isinstance(notice, str):
-                    await self.notifier.send_text(notice)
+                    await self._tell(symbol, lambda text=notice: self.notifier.send_text(text))
                 elif notice["type"] == "TP_PARTIAL":
-                    await self._notify_trade_event(cid, symbol, notice)
+                    event = {**notice, "meta": dict(notice["meta"])}
+                    await self._tell(symbol, lambda c=cid, e=event: self._notify_trade_event(c, symbol, e))
                 else:
                     await self._send_close(cid, notice)
             except Exception as exc:
                 log.warning("No se pudo notificar el evento de %s (%s)", symbol, type(exc).__name__)
+
+    def _mark_exits(self, sym: str, tf: str, strat) -> None:
+        """Anota en cada posición lo que exige la última vela, en el mismo paso que mueve la estrategia.
+
+        La anotación se guarda con la posición. Si fallan la marca, la base de datos o la orden, si la vela
+        se recuperó tarde o si el proceso se reinicia, la salida sigue pendiente y no espera otra vela.
+        """
+        condition = strat.last_condition or {}
+        for manager in self.pm_by_user.values():
+            position = manager.get_open(sym, tf)
+            if position is None:
+                continue
+            meta = position.meta
+            long = position.side == "long"
+            exits.on_weakness(meta, position.side, strat.weak_long_at if long else strat.weak_short_at)
+            # La salida clásica de spot espera al primer parcial. La de LazyBear no tiene parciales.
+            waits = meta.get("category") != "linear" and not meta.get("tp1_done") and not exits.is_momentum(meta)
+            if (strat.close_long if long else strat.close_short) and not waits:
+                meta["exit_due"] = {
+                    "close_long": bool(strat.close_long),
+                    "close_short": bool(strat.close_short),
+                    "cond_long": bool(strat.last_cond_long),
+                    "cond_short": bool(strat.last_cond_short),
+                    **{key: condition[key] for key in CLOSE_DETAILS if condition.get(key) is not None},
+                }
+            else:
+                # La condición ya no se cumple en la vela más reciente.
+                if meta.pop("exit_due", None) and not meta.get("stop_hit"):
+                    exits.settled(meta)
+
+    async def _close_due(self, sym: str, price: float, at: int, tf: str | None = None) -> list[tuple[int, dict | str]]:
+        """Cierra lo que exigió la última vela. Quien llama tiene el bloqueo de precio del símbolo."""
+        notices: list[tuple[int, dict | str]] = []
+        for cid, manager in list(self.pm_by_user.items()):
+            for position in manager.list_open(sym):
+                meta = position.meta
+                interval = str(meta.get("interval"))
+                if "exit_due" not in meta or (tf is not None and interval != tf):
+                    continue
+                if exits.on_hold(meta) or bool(meta.get("live")) != self.cfg.execute_orders:
+                    continue
+                order, elsewhere, exit_price = None, None, price
+                due = meta["exit_due"]  # Otra vela puede retirarla mientras la orden está en camino.
+                if self.cfg.execute_orders:
+                    order = await self._validate_and_place(
+                        sym, {"type": "CLOSE", "interval": interval, "price": price, "qty": meta.get("qty")}
+                    )
+                    # La posición pudo cambiar de metadatos mientras Bybit respondía.
+                    meta = position.meta
+                    if not order["executed"] and order["reason"] == "already_flat":
+                        exit_price, elsewhere = self._elsewhere(sym, meta, order, price)
+                        order = None  # No hubo orden del bot.
+                    elif not order["executed"]:
+                        if text := self._close_failed(sym, meta, order):
+                            notices.append((cid, text))
+                        continue
+                    elif order.get("fee_close") is not None:
+                        meta["fees_close"] = order["fee_close"]
+                meta.pop("exit_due", None)
+                closed = manager.close(sym, interval, exit_price=order["price"] if order else exit_price, closed_at=at)
+                if not closed:
+                    continue
+                closed.update(due)
+                if order:
+                    closed["order"] = self._build_order_msg(order)
+                closed["reason"] = elsewhere or self._close_reason(closed["side"], due)
+                self._paper_apply_for_event(closed)
+                self._set_reentry_guard(sym, interval, "BUY" if closed["side"] == "long" else "SELL")
+                notices.append((cid, closed))
+        return notices
 
     async def tg_get_wallet_overview(self) -> dict[str, Any]:
         """Obtiene el resumen de billetera para responder a un comando de Telegram.
@@ -613,7 +854,11 @@ class App:
         fake_cap = float(getattr(self.cfg, "fake_capital_usdt", 0.0) or 0.0)
         if use_fake:
             # Reflejar capital ficticio como si fuera el total/disponible
-            ov = {"accountType": "DRY", "total": fake_cap, "available": fake_cap}
+            ov = {
+                "accountType": "DRY",
+                "total": self._paper_get_balance() if self.futures.active else fake_cap,
+                "available": self._paper_available() if self.paper or self.futures.active else fake_cap,
+            }
             self._wallet_cache = ov
             return ov
         if exec_on and self.trader:
@@ -661,8 +906,12 @@ class App:
                 return {**failure, "reason": "managed_spot_position"}
             try:
                 response = await asyncio.to_thread(self.trader.place_spot_market_sell, sym, q)
+                if response is None:
+                    return {**failure, "reason": "qty_invalid"}
                 return await self._market_result(response, sym, "SELL", q, "spot", "SPOT_SELL")
             except Exception as exc:
+                if self._refused(exc):
+                    return {**failure, "reason": "order_rejected"}
                 log.warning("Venta manual sin confirmar en %s (%s)", sym, type(exc).__name__)
                 return {**failure, "reason": "execution_unconfirmed"}
 
@@ -702,8 +951,8 @@ class App:
             if self._closed:
                 raise RuntimeError("El bot está detenido")
             if m != self.cfg.market:
-                if self.cfg.execute_orders and m == "spot" and self.cfg.trade_direction != "BUY":
-                    raise ValueError("Selecciona BUY antes de cambiar a spot con ejecución activa.")
+                if (self.cfg.execute_orders or self.paper) and m == "spot" and self.cfg.trade_direction != "BUY":
+                    raise ValueError("Selecciona BUY antes de cambiar a spot.")
                 selected = await self._market_symbols(m)
                 if self.stream_refs or self._x_lock or any(pm.list_open() for pm in self.pm_by_user.values()):
                     raise ValueError("Hay planes o posiciones abiertos. Ciérralos antes de cambiar de mercado.")
@@ -716,6 +965,8 @@ class App:
                 self.cfg.market = m
                 self._set_market_symbols(selected)
                 self.last_prices.clear()
+                self.futures.quotes.clear()
+                self.futures.through_ms = 0
                 if self.alerts:
                     self.alerts.reset_prices()
                 if self.trader:
@@ -769,6 +1020,8 @@ class App:
                     raise RuntimeError("Alcance del margen desconocido")
             elif expected_scope != "paper":
                 raise RuntimeError("La sesión de Bybit está inactiva")
+            elif self.futures.active and self.cfg.futures_margin_mode != mode and self.futures.book.manager.list_open():
+                raise ValueError("Cierra los futuros simulados antes de cambiar el modo de margen.")
             self.cfg.futures_margin_mode = mode
             return mode
 
@@ -907,7 +1160,10 @@ class App:
             "use_fake_capital_when_dry": use_fake_when_dry,
             "effective_total_usd": effective_total_usd,
             "effective_capital_source": effective_source,
-            # trailing
+            # salidas
+            "exit_mode": self.cfg.exit_mode,
+            "exit_stop_atr": self.cfg.exit_stop_atr,
+            "exit_tight_atr": self.cfg.exit_tight_atr,
             "trailing_type": trailing_type,
             "trail_pct": trail_pct,
             "chandelier_k": chand_k,
@@ -1285,6 +1541,22 @@ class App:
             log.warning("No se pudo consultar el historial de Bybit (%s)", type(e).__name__)
             return "No se pudo consultar el historial de Bybit."
 
+    def _paper_available(self) -> float:
+        """Las compras spot y el margen lineal ya reservados no financian otra entrada."""
+        if self.futures.active:
+            return self.futures.available()
+        balance = self._paper_get_balance()
+        if self.paper:
+            for pm in self.pm_by_user.values():
+                for pos in pm.list_open():
+                    if pos.meta.get("live"):
+                        continue
+                    if self.cfg.market == "linear":
+                        balance -= float(pos.meta["entry"]) * float(pos.meta["qty_remain"]) / pos.meta["leverage"]
+                    elif is_spot_usdt(self.cfg.market, pos.symbol):
+                        balance -= float(pos.meta["entry"]) * float(pos.meta.get("qty_remain") or 0)
+        return max(0.0, balance)
+
     def _order_size(
         self, symbol: str, price_hint: float | None, lot: dict | None = None
     ) -> tuple[float, Decimal | None]:
@@ -1316,7 +1588,7 @@ class App:
 
         if spot:
             amount = entry_usdt(target, lot)
-            if self._paper_active() and amount > Decimal(str(self._paper_get_balance())):
+            if self._paper_active() and amount > Decimal(str(self._paper_available())):
                 return 0.0, None
             return float(amount / Decimal(str(price))), amount
         return float(target) / price, None
@@ -1424,6 +1696,7 @@ class App:
             market = self.cfg.market
             if market not in {"linear", "spot"} or side not in {"BUY", "SELL", "CLOSE"}:
                 return {**failure, "reason": "invalid_order"}
+            tracker = None
             try:
                 if side == "CLOSE":
                     return await self._close_market(sym, sig, market)
@@ -1454,29 +1727,66 @@ class App:
                 ):
                     return {**failure, "reason": "EXEC_DISABLED"}
                 tracker = {"state": "pending", "side": side, "interval": sig.get("interval"), "market": market}
+                tracker["sent_ms"] = int(time.time() * 1000)
                 self._x_lock[sym] = tracker
                 kwargs = {"quote_amount": quote} if quote is not None else {}
-                response = await asyncio.to_thread(trader.place_market_order, sym, side, qty, **kwargs)
+                known = {"signal": dict(sig), "filters": filters, "quote": quote}
+                self.recovery.note(tracker, "OPEN", qty, **known)
+                try:
+                    response = await asyncio.to_thread(trader.place_market_order, sym, side, qty, **kwargs)
+                except Exception as exc:
+                    if not self._refused(exc):
+                        if isinstance(exc, OrderUncertain):
+                            tracker["unsure"]["link_id"] = exc.link_id
+                        raise
+                    # No salió ninguna orden, así que el símbolo sigue disponible.
+                    self._release_entry(sym)
+                    log.warning("Bybit no aceptó %s en %s (%s)", side, sym, self._refusal(exc))
+                    return {**failure, "reason": "order_rejected", "details": [self._refusal(exc)]}
+                tracker["unsure"]["order_id"] = ((response or {}).get("result") or {}).get("orderId")
                 details = await self._market_result(response, sym, side, qty, market, "OPEN", quote_amount=quote)
                 if details["executed"]:
-                    available = Decimal(str(details["qty"])) - Decimal(str(details.get("base_fee", 0)))
-                    step = Decimal(str(lot.get("qtyStep") or lot.get("basePrecision") or lot["stepSize"]))
-                    available = (available // step) * step
-                    tracker.update(state="open", qty=float(available), order_id=details["order_id"])
-                    details["position_qty"] = float(available)
-                    details["tick_size"] = (filters.get("priceFilter") or {}).get("tickSize")
-                    if quote is not None:
-                        details["spot_lot"] = dict(lot)
-                    if market == "linear":
-                        details.update(leverage=self.cfg.futures_leverage, margin=self.cfg.futures_margin_mode)
+                    self._accept_entry(tracker, details, filters, quote)
+                    del tracker["unsure"]
                 elif details["reason"] != "execution_unconfirmed":
                     self._release_entry(sym)
                 return details
             except Exception as exc:
+                if tracker is None:
+                    log.warning("No se pudo preparar %s en %s (%s)", side, sym, type(exc).__name__)
+                    return {**failure, "reason": "order_rejected", "details": [self._refusal(exc)]}
                 log.error("No se pudo confirmar %s en %s (%s)", side, sym, type(exc).__name__)
-                if sym in self._x_lock:
-                    self._x_lock[sym]["state"] = "pending"
                 return {**failure, "reason": "execution_unconfirmed"}
+
+    @staticmethod
+    def _refused(exc: Exception) -> bool:
+        """Solo un rechazo explícito o un fallo anterior al envío garantizan que no hay nada en curso."""
+        return isinstance(exc, (OrderNotSent, InvalidRequestError, ValueError))
+
+    @staticmethod
+    def _refusal(exc: Exception) -> str:
+        code = getattr(exc, "status_code", None)
+        return f"código {code}" if code is not None else type(exc).__name__
+
+    def _accept_entry(self, tracker: dict, details: dict, filters: dict, quote: Decimal | None) -> None:
+        """Anota el inventario que queda disponible y los límites con los que se podrá reducir."""
+        lot = filters["lotSizeFilter"]
+        available = Decimal(str(details["qty"])) - Decimal(str(details.get("base_fee", 0)))
+        step = Decimal(str(lot.get("qtyStep") or lot.get("basePrecision") or lot["stepSize"]))
+        available = (available // step) * step
+        tracker.update(state="open", qty=float(available), order_id=details["order_id"])
+        details["position_qty"] = float(available)
+        details["tick_size"] = (filters.get("priceFilter") or {}).get("tickSize")
+        if quote is not None:
+            details["spot_lot"] = dict(lot)
+        if tracker["market"] == "linear":
+            details.update(
+                leverage=self.cfg.futures_leverage,
+                margin=self.cfg.futures_margin_mode,
+                qty_step=float(step),
+                min_qty=float(lot.get("minOrderQty") or step),
+                maintenance=exits.maintenance_rate(filters),
+            )
 
     async def _close_market(self, sym: str, sig: dict, market: str) -> dict:
         """Una salida automática está limitada al inventario de la entrada de este proceso."""
@@ -1502,13 +1812,33 @@ class App:
         qty = min(requested, remaining)
         side = "SELL" if tracked["side"] == "BUY" else "BUY"
         tracked["state"] = "closing"
-        if market == "linear":
-            response = await asyncio.to_thread(trader.place_reduce_only_market, sym, side, qty)
-        else:
-            response = await asyncio.to_thread(trader.place_spot_market_sell, sym, qty)
+        known = {"before": remaining, "label": sig.get("label")}
+        try:
+            if market == "linear":
+                response = await asyncio.to_thread(trader.place_reduce_only_market, sym, side, qty)
+            else:
+                response = await asyncio.to_thread(trader.place_spot_market_sell, sym, qty)
+        except Exception as exc:
+            if self._refused(exc):
+                tracked["state"] = "open"
+                log.warning("Bybit no aceptó el cierre de %s (%s)", sym, self._refusal(exc))
+                return {**failure, "reason": "order_rejected", "details": [self._refusal(exc)]}
+            tracked["state"] = "pending"
+            log.error("No se pudo confirmar el cierre de %s (%s)", sym, type(exc).__name__)
+            if isinstance(exc, OrderUncertain):
+                self.recovery.note(tracked, "CLOSE", qty, link_id=exc.link_id, **known)
+            return {**failure, "reason": "execution_unconfirmed"}
+        if response is None:
+            tracked["state"] = "open"
+            return {**failure, **await self._why_not_reduced(sym, tracked)}
+        # Sus ejecuciones pueden llegar antes que este acuse. Desde aquí se reconocen como propias.
+        tracked.setdefault("sent", set()).add(((response or {}).get("result") or {}).get("orderId"))
         result = await self._market_result(response, sym, side, qty, market, "CLOSE")
         if not result["executed"]:
-            tracked["state"] = "pending" if result["reason"] == "execution_unconfirmed" else "open"
+            unsure = result["reason"] == "execution_unconfirmed"
+            tracked["state"] = "pending" if unsure else "open"
+            if unsure and result.get("order_id"):
+                self.recovery.note(tracked, "CLOSE", qty, order_id=result["order_id"], **known)
             return result
         left = max(0.0, float(Decimal(str(remaining)) - Decimal(str(result["qty"]))))
         result["remaining"] = left
@@ -1519,8 +1849,57 @@ class App:
             tracked.update(state="open", qty=left)
         else:
             tracked.update(state="pending", qty=left)
+            fill = {"qty": result["qty"], "price": result["price"], "fee": result.get("fee_close")}
+            self.recovery.note(tracked, "CLOSE", qty, fill=fill, **known)
             result.update(executed=False, reason="partial_close", remaining=left)
         return result
+
+    async def _why_not_reduced(self, sym: str, tracked: dict) -> dict[str, Any]:
+        """Distingue una posición que se cerró fuera del bot de una cantidad que no llega al mínimo."""
+        trader = self.trader
+        assert trader is not None
+        try:
+            flat = await asyncio.to_thread(trader.is_flat, sym, tracked["side"], tracked["qty"])
+        except Exception as exc:
+            log.warning("No se pudo leer la posición de %s (%s)", sym, type(exc).__name__)
+            return {"reason": "order_rejected"}
+        if not flat:
+            return {"reason": "below_minimum"}
+        found = await self.recovery.explain(sym, tracked)
+        self._release_entry(sym)
+        return {"reason": "already_flat", "outside": found}
+
+    @staticmethod
+    def _elsewhere(sym: str, meta: dict, order: dict, price: float) -> tuple[float, str]:
+        """Precio y motivo de un cierre que no hizo el bot. Sin sus ejecuciones el resultado es una estimación."""
+        found = order.get("outside") or {}
+        if not found:
+            log.warning("%s ya estaba cerrada en Bybit. El resultado local es una estimación.", sym)
+            return price, "EXTERNAL_CLOSE"
+        if found["fee"] is not None:
+            meta["fees_close"] = found["fee"]
+        return found["price"], found["reason"]
+
+    def _close_failed(self, sym: str, meta: dict, order: dict, partial: bool = False) -> str | None:
+        """Un rechazo claro se reintenta. Un resultado incierto se consulta en Bybit antes de repetir nada."""
+        if order["reason"] in UNCERTAIN:
+            known = bool(meta.get("execution_unconfirmed"))
+            meta["execution_unconfirmed"] = True
+            return None if known else f"⚠️ No se confirmó el cierre de {sym}. Verifica Bybit mientras lo consulto."
+        if self.recovery.outside(self._x_lock.get(sym)):
+            # Otra orden redujo la posición, así que el rechazo es normal. El aviso será el de ese cierre.
+            if not partial:
+                meta["exit_retry_at"] = time.monotonic() + 2
+            return None
+        if partial:
+            return f"⚠️ Bybit no aceptó un parcial de {sym} ({order['reason']}). Esa parte sigue abierta con el stop activo."
+        if exits.postpone(meta) not in (1, 6):
+            return None
+        return f"⚠️ Bybit no aceptó el cierre de {sym} ({order['reason']}). La posición sigue abierta y lo reintento."
+
+    @staticmethod
+    def _close_reason(side: str, due: dict) -> str:
+        return "OPPOSITE_CONDITION" if due["cond_short" if side == "long" else "cond_long"] else "CLOSE_CONDITION"
 
     def _parse_kline_item(self, item, sym: str, tf: str):
         """Convierte un elemento crudo de kline en tupla OHLC listada."""
@@ -1577,11 +1956,14 @@ class App:
             "orderType",
             "order_id",
             "liquidity",
+            "qty_step",
+            "min_qty",
+            "maintenance",
         )
         return {key: od[key] for key in keys if od.get(key) is not None}
 
     async def _on_private_exec(self, msg: dict[str, Any]):
-        """Incorpora fills deduplicados y actualiza la comisión de apertura si llega tarde."""
+        """Incorpora fills deduplicados, actualiza la comisión de apertura y detecta cierres hechos fuera del bot."""
         if not isinstance(msg, dict) or str(msg.get("topic", "")).split(".", 1)[0] != "execution":
             return
         rows = msg.get("data") or []
@@ -1591,6 +1973,7 @@ class App:
             record = record_fill(self._fills_by_order, row)
             if not record:
                 continue
+            self.recovery.seen(row)
             for manager in self.pm_by_user.values():
                 for position in manager.list_open(record["symbol"]):
                     meta = position.meta or {}
@@ -1615,47 +1998,77 @@ class App:
             return False
 
     async def _send_close(self, cid: int, event: dict) -> None:
-        """Registra y notifica el cierre una sola vez, independientemente de su origen."""
-        text = self.notifier.fmt_close(event)
-        if not isinstance(self.notifier, TelegramNotifier):
-            await self.notifier.send_text(text)
+        """Registra el cierre al momento, una sola vez, y deja el aviso en segundo plano."""
+        notifier = self.notifier
+        text = notifier.fmt_close(event)
+        if not isinstance(notifier, TelegramNotifier):
+            await notifier.send_text(text)
             return
         meta = event["meta"]
         thread = f"TRADE:{event['symbol']}:{meta['interval']}:{meta.get('entry_at', '')}"
-        self.notifier.record_trade(cid, event)
-        await self.notifier.create_and_send_close_album(cid, event, thread, caption=text)
+        notifier.record_trade(cid, event)
+        self.outbox.post(event["symbol"], lambda: notifier.send_close_notice(cid, event, thread, text))
 
     async def _close_from_signal(self, sym: str, tf: str, price: float, t: int, reason: str) -> dict:
         """Aplica al registro local el precio y la comisión del cierre confirmado."""
-        order = await self._validate_and_place(
-            sym,
-            {
-                "symbol": sym,
-                "interval": tf,
-                "type": "CLOSE",
-                "price": price,
-                "closed_at": t,
-            },
-        )
-        if not order["executed"]:
-            if order["reason"] != "no_tracked_position":
-                for manager in self.pm_by_user.values():
+
+        async def settle() -> dict:
+            notices: list[tuple[int, dict | str]] = []
+            async with self._price_locks.setdefault(sym, asyncio.Lock()):
+                order = await self._validate_and_place(
+                    sym, {"symbol": sym, "interval": tf, "type": "CLOSE", "price": price, "closed_at": t}
+                )
+                external = order.get("reason") == "already_flat"
+                for cid, manager in list(self.pm_by_user.items()):
                     position = manager.get_open(sym, tf)
-                    if position and (position.meta or {}).get("live"):
-                        position.meta["execution_unconfirmed"] = True
-                await self.notifier.send_text(f"⚠️ No se confirmó el cierre de {sym} {tf}. Verifica Bybit.")
+                    if not position or not position.meta.get("live"):
+                        continue
+                    if not order["executed"] and not external:
+                        if order["reason"] != "no_tracked_position" and (
+                            text := self._close_failed(sym, position.meta, order)
+                        ):
+                            notices.append((cid, text))
+                        continue
+                    if external:
+                        exit_price, why = self._elsewhere(sym, position.meta, order, price)
+                    else:
+                        exit_price, why = order["price"], reason
+                        if order.get("fee_close") is not None:
+                            position.meta["fees_close"] = order["fee_close"]
+                    position.meta.pop("exit_due", None)
+                    event = manager.close(sym, tf, exit_price=exit_price, closed_at=t)
+                    if event:
+                        event["reason"] = why
+                        if not external:
+                            event["order"] = self._build_order_msg(order)
+                        notices.append((cid, event))
+            if not order["executed"] and not notices and order["reason"] in UNCERTAIN:
+                # También sin posiciones automáticas, donde no hay un registro local que avise.
+                notices.append((0, f"⚠️ No se confirmó el cierre de {sym} {tf}. Verifica Bybit."))
+            await self._deliver(sym, notices)
             return order
-        for cid, manager in list(self.pm_by_user.items()):
-            position = manager.get_open(sym, tf)
-            if not position or not (position.meta or {}).get("live"):
-                continue
-            if order.get("fee_close") is not None:
-                position.meta["fees_close"] = order["fee_close"]
-            event = manager.close(sym, tf, exit_price=order["price"], closed_at=t)
-            if event:
-                event.update(reason=reason, order=self._build_order_msg(order))
-                await self._send_close(cid, event)
-        return order
+
+        return await self._complete(settle())
+
+    async def _enter(
+        self,
+        sym: str,
+        tf: str,
+        sig: dict,
+        price: float,
+        t: int,
+        mode: str,
+        market: str,
+        pos_info: dict | None,
+        tracked: dict | None,
+        targets: list[int],
+        strat,
+    ) -> dict | None:
+        """Orden y registro local van juntos, para que ninguna entrada confirmada quede sin gestionar."""
+        done = await self._execute_signal(sym, tf, sig, price, t, mode, market, pos_info, tracked)
+        if done:
+            await self._notify_signal_to_users(sym, tf, done, targets, strat)
+        return done
 
     async def _execute_signal(
         self,
@@ -1667,28 +2080,48 @@ class App:
         mode: str,
         market: str,
         pos_info: dict | None,
+        closed_before: dict | None = None,
     ) -> dict | None:
-        """Ejecuta una entrada o una salida, con verificación adicional antes de invertir."""
+        """Ejecuta una entrada o una salida, con verificación adicional antes de invertir.
+
+        `closed_before` es la posición propia que había al cerrar la vela.
+        """
         side = sig["type"].upper()
         sig = {**sig, "interval": tf}
         existing_side = (pos_info or {}).get("side")
         if market == "linear" and pos_info and sym not in self._x_lock:
-            return {**sig, "order": {"executed": False, "reason": "external_position"}}
+            # También puede ser la posición propia, cerrada por un precio mientras se leía la cuenta.
+            if closed_before is None or not await self._flat(sym):
+                return {**sig, "order": {"executed": False, "reason": "external_position"}}
+            existing_side = None
         close_only = mode in {"BUY", "SELL"} and side != mode
         reverse = mode == "BOTH" and market == "linear" and existing_side and existing_side != side
         if close_only or reverse:
+            tracked = sym in self._x_lock
             closed = await self._close_from_signal(sym, tf, price, t, "OPPOSITE_CONDITION")
-            if not closed["executed"]:
+            # Un precio pudo cerrarla mientras se esperaba el turno. El resultado es el mismo.
+            gone = tracked and sym not in self._x_lock
+            if not closed["executed"] and not gone:
                 return {**sig, "order": self._build_order_msg(closed)}
             if close_only:
                 return None
-            # Una posición manual adicional o una lectura atrasada impiden invertir el lado.
-            if not self.trader or await asyncio.to_thread(self.trader.get_position, sym):
+            # Una posición manual adicional impide invertir el lado.
+            if not await self._flat(sym):
                 return {**sig, "order": {"executed": False, "reason": "position_not_flat"}}
         order = await self._validate_and_place(sym, sig)
         if order["executed"]:
             self._set_symbol_entry_lock(sym, side)
         return {**sig, "order": self._build_order_msg(order)}
+
+    async def _flat(self, sym: str) -> bool:
+        """Bybit puede tardar unas décimas en publicar la posición ya cerrada."""
+        for wait in (0.2, 0.3, 0):
+            if not self.trader:
+                return False
+            if not await asyncio.to_thread(self.trader.get_position, sym):
+                return True
+            await asyncio.sleep(wait)
+        return False
 
     async def _handle_no_signal_close(
         self,
@@ -1766,6 +2199,22 @@ class App:
             meta["chandelier_period"] = cfg.chandelier_period
         if atr is not None:
             meta["atr"] = float(atr)
+        if exits.resolve(cfg.exit_mode, tf) == exits.LAZYBEAR:
+            strategy = self.strategies.get((sym, tf))
+            raw = strategy.atr.value if strategy is not None else None
+            isolated = market == "linear" and (order.get("margin") or cfg.futures_margin_mode) == "isolated"
+            meta.update(
+                exits.setup(
+                    "long" if sig["type"] == "BUY" else "short",
+                    price,
+                    raw if raw is not None else sig.get("atr"),
+                    stop_atr=cfg.exit_stop_atr,
+                    tight_atr=cfg.exit_tight_atr,
+                    signal_at=int(sig.get("closed_at") or 0),
+                    leverage=int(order.get("leverage") or cfg.futures_leverage) if isolated else None,
+                    maintenance=float(order.get("maintenance") or 0.01),
+                )
+            )
         if order.get("fee_open") is not None:
             meta["fees_open"] = order["fee_open"]
         if oid := order.get("order_id"):
@@ -1779,6 +2228,7 @@ class App:
             meta["margin"] = order["margin"]
         if market == "linear":
             meta["leverage"] = int(order.get("leverage") or cfg.futures_leverage)
+            meta.update({key: order[key] for key in ("qty_step", "min_qty") if order.get(key) is not None})
         if is_spot_usdt(market, sym):
             meta["spot_lot"] = dict(order.get("spot_lot") or {})
             if order.get("quote_usdt") is not None:
@@ -1794,6 +2244,10 @@ class App:
                     qty = 0.0
             else:
                 qty = self._compute_order_qty(sym, price_hint=price)
+                if self.futures.active:
+                    side = "long" if sig["type"] == "BUY" else "short"
+                    qty = self.futures.entry_size(sym, side, meta, qty)
+                    exits.keep_clear(meta, side, meta.get("initial_liquidation_price"))
         if qty > 0:
             meta.update(qty=qty, qty_init=qty, qty_remain=qty)
             if market == "linear":
@@ -1815,9 +2269,12 @@ class App:
         notifier = self.notifier
         recipients = []
         tick = order.get("tick_size")
+        if self.paper and (live or (self.cfg.market == "spot" and side != "long")):
+            return
         # La orden real ya contiene sus propios filtros. En simulación se toman
         # una sola vez por señal, antes de que el gestor reciba el primer tick.
         looked_up = False
+        info = None
         for cid in target_ids:
             mode = self.cfg.trade_direction
             if isinstance(notifier, TelegramNotifier):
@@ -1826,7 +2283,15 @@ class App:
             if not live and mode in {"BUY", "SELL"} and mode != sig["type"]:
                 continue
             manager = self._get_pm_for(cid)
-            if manager.has_open(sym, tf):
+            previous = manager.get_open(sym, tf)
+            reverse = (
+                self.paper is not None
+                and self.cfg.market == "linear"
+                and mode == "BOTH"
+                and previous is not None
+                and previous.side != side
+            )
+            if previous and not reverse:
                 continue
             if live and not confirmed:
                 reason = order.get("reason") or "sin ejecución confirmada"
@@ -1834,10 +2299,7 @@ class App:
                     text = f"⚠️ Operación pendiente o sin confirmar en {sym} ({tf}). Verifica Bybit."
                 else:
                     text = f"❌ No se abrió {sym} ({tf}). Motivo: {reason}"
-                if isinstance(notifier, TelegramNotifier):
-                    await notifier.send_to_chat_thread(cid, thread, text)
-                else:
-                    await notifier.send_text(text)
+                await self._tell_thread(sym, cid, thread, text)
                 continue
             meta = {}
             if self.cfg.auto_open_positions:
@@ -1850,92 +2312,121 @@ class App:
                         prices = (info or {}).get("priceFilter") or {}
                         tick = prices.get("tickSize") or prices.get("tick_size")
                         order = {"spot_lot": (info or {}).get("lotSizeFilter") or {}}
+                        order["maintenance"] = exits.maintenance_rate(info)
                     except Exception as exc:
                         log.warning("Filtros no disponibles en %s (%s)", sym, type(exc).__name__)
-                if not live and (self.cfg.execute_orders or manager.has_open(sym, tf)):
+                if not live and self.futures.active and not await self.futures.sync(sym, info):
                     continue
+                current = manager.get_open(sym, tf)
+                if not live and (self.cfg.execute_orders or (current is not None and current is not previous)):
+                    continue
+                # Un precio pudo ejecutar antes la salida de esta misma vela. La entrada contraria sigue siendo válida.
+                reverse = reverse and current is not None
+                closed = None
+                if self.paper:
+                    # El usuario pudo cambiar de plan mientras Bybit enviaba los filtros.
+                    current_mode = self.paper.tg.user_modes.get(cid, self.cfg.trade_direction)
+                    if (
+                        self._closed
+                        or self.strategies.get((sym, tf)) is not strat
+                        or cid not in self._resolve_subscribers(sym, tf)
+                        or current_mode != mode
+                        or current_mode not in {"BOTH", sig["type"]}
+                    ):
+                        continue
+                    if reverse:
+                        # Una señal válida de signo opuesto libera el margen y realiza el resultado
+                        # antes de calcular la nueva posición. Ambos cambios se confirman juntos.
+                        closed = manager.close(sym, tf, float(signal["price"]), signal.get("closed_at"))
+                        if not closed:
+                            continue
+                        closed["reason"] = "OPPOSITE_CONDITION"
+                        self._paper_apply_for_event(closed)
+                        self._set_reentry_guard(sym, tf, "BUY" if closed["side"] == "long" else "SELL")
                 meta = self._entry_metadata(sym, tf, signal, order, condition, entry_at)
-                if not live and self._paper_active() and "spot_lot" in meta and not meta.get("qty_init"):
-                    text = (
-                        f"Señal {sym} ({tf}) sin apertura simulada. Revisa el tamaño y el saldo. "
-                        f"La entrada mínima spot es de {MIN_SPOT_ENTRY_USDT} USDT."
-                    )
-                    if isinstance(notifier, TelegramNotifier):
-                        await notifier.send_to_chat_thread(cid, thread, text)
-                    else:
-                        await notifier.send_text(text)
+                if (
+                    not live
+                    and self._paper_active()
+                    and (self.paper or self.futures.active or "spot_lot" in meta)
+                    and not meta.get("qty_init")
+                ):
+                    if self.paper and closed:
+                        await self.paper.checkpoint((closed,))
+                        await self._send_close(cid, closed)
+                    text = f"Señal {sym} ({tf}) sin apertura simulada. Revisa el tamaño y el saldo."
+                    if "spot_lot" in meta:
+                        text += f" La entrada mínima spot es de {MIN_SPOT_ENTRY_USDT} USDT."
+                    elif self.futures.active:
+                        text = f"Señal {sym} ({tf}) sin apertura simulada. {meta['size_error']}"
+                    await self._tell_thread(sym, cid, thread, text)
                     continue
-                manager.add(symbol=sym, side=side, tp=None, sl=None, meta=meta)
+                if tick is not None:
+                    with contextlib.suppress(ValueError, TypeError):
+                        meta.update(tick_size=float(tick), price_scale=count_decimals_from_str(str(tick)))
+                pos = manager.add(symbol=sym, side=side, tp=None, sl=None, meta=meta)
+                if self.paper:
+                    opened = {
+                        "type": "OPEN",
+                        "symbol": sym,
+                        "side": side,
+                        "reference": pos.reference,
+                        "meta": meta,
+                        "entry": meta["entry"],
+                        "qty": meta.get("qty_init"),
+                        "signal": signal,
+                    }
+                    await self.paper.checkpoint((closed, opened) if closed else (opened,))
+                    if closed:
+                        await self._send_close(cid, closed)
             recipients.append((cid, meta))
         for cid, meta in recipients:
             message = dict(signal)
             if meta:
-                if tick is not None:
-                    with contextlib.suppress(ValueError, TypeError):
-                        meta.update(tick_size=float(tick), price_scale=count_decimals_from_str(str(tick)))
+                thread = f"TRADE:{sym}:{tf}:{meta['entry_at']}"
                 message["open_setup"] = {"symbol": sym, "side": side, "price": meta["entry"], "meta": meta}
             caption = notifier.fmt_signal(message)
             if isinstance(notifier, TelegramNotifier):
-                chart = {**message, "symbol": sym, "side": side, "meta": meta, "entry": meta.get("entry", sig["price"])}
-                try:
-                    await notifier.create_and_send_candle_chart(cid, chart, thread, caption=caption)
-                except Exception as exc:
-                    log.warning("Gráfico de entrada no disponible en %s (%s)", sym, type(exc).__name__)
-                    await notifier.send_to_chat_thread(cid, thread, caption)
+                entry = meta.get("entry", sig["price"])
+                chart = {**message, "symbol": sym, "side": side, "meta": dict(meta), "entry": entry}
+                self.outbox.post(sym, functools.partial(self._send_entry, notifier, cid, chart, thread, caption))
             else:
                 await notifier.send_text(caption)
 
+    async def _tell_thread(self, sym: str, cid: int, thread: str, text: str) -> None:
+        """Mantiene los avisos sin imagen en el mismo orden que los gráficos."""
+        notifier = self.notifier
+        if isinstance(notifier, TelegramNotifier):
+            self.outbox.post(sym, lambda: notifier.send_to_chat_thread(cid, thread, text))
+        else:
+            await notifier.send_text(text)
+
+    @staticmethod
+    async def _send_entry(notifier: TelegramNotifier, cid: int, chart: dict, thread: str, caption: str) -> None:
+        await notifier.texts_sent()
+        try:
+            await notifier.create_and_send_candle_chart(cid, chart, thread, caption=caption)
+        except Exception as exc:
+            log.warning("Gráfico de entrada no disponible en %s (%s)", chart["symbol"], type(exc).__name__)
+            await notifier.send_to_chat_thread(cid, thread, caption)
+
     async def _notify_close_to_users(self, sym: str, tf: str, c: float, t: int, strat) -> None:
         """Cierra la posición del intervalo que emitió la condición de salida."""
-        for cid, manager in list(self.pm_by_user.items()):
-            position = manager.get_open(sym, tf)
-            if position is None:
-                continue
-            meta = position.meta or {}
-            if meta.get("execution_unconfirmed") or bool(meta.get("live")) != self.cfg.execute_orders:
-                continue
-            long = position.side == "long"
-            if not (strat.close_long if long else strat.close_short):
-                continue
-            if meta.get("category") != "linear" and not meta.get("tp1_done"):
-                continue  # La estrategia spot espera al primer parcial.
-            order = None
-            if self.cfg.execute_orders:
-                order = await self._validate_and_place(
-                    sym,
-                    {
-                        "type": "CLOSE",
-                        "interval": tf,
-                        "price": c,
-                        "qty": meta.get("qty"),
-                    },
-                )
-                if not order["executed"]:
-                    meta["execution_unconfirmed"] = True
-                    await self.notifier.send_text(f"⚠️ No se confirmó el cierre de {sym} {tf}. Verifica Bybit.")
-                    continue
-                if order.get("fee_close") is not None:
-                    meta["fees_close"] = order["fee_close"]
-            closed = manager.close(sym, tf, exit_price=order["price"] if order else c, closed_at=t)
-            if not closed:
-                continue
-            closed.update(
-                close_long=strat.close_long,
-                close_short=strat.close_short,
-                cond_long=strat.last_cond_long,
-                cond_short=strat.last_cond_short,
-            )
-            condition = strat.last_condition or {}
-            for key in ("adx", "adx_trend", "lazybear", "ema_fast", "ema_slow", "lb_color", "price"):
-                if condition.get(key) is not None:
-                    closed[key] = condition[key]
-            if order:
-                closed["order"] = self._build_order_msg(order)
-            opposite = strat.last_cond_short if long else strat.last_cond_long
-            closed["reason"] = "OPPOSITE_CONDITION" if opposite else "CLOSE_CONDITION"
-            self._paper_apply_for_event(closed)
-            self._set_reentry_guard(sym, tf, "BUY" if long else "SELL")
-            await self._send_close(cid, closed)
+        self._mark_exits(sym, tf, strat)
+        if not any("exit_due" in p.meta for m in self.pm_by_user.values() if (p := m.get_open(sym, tf))):
+            return
+        if time.time() * 1000 - t > CLOSE_GRACE * 1000 and self.watch.fresh(sym):
+            c = self.last_prices.get(sym, c)  # Una vela recuperada tarde no se cierra a su precio pasado.
+        if self.futures.active and not await self.futures.sync():
+            return  # Queda anotada en la posición. La ejecuta el primer precio con los datos completos.
+
+        async def settle() -> None:
+            async with self._price_locks.setdefault(sym, asyncio.Lock()):
+                notices = await self._close_due(sym, c, t, tf)
+                if self.paper and notices:
+                    await self.paper.checkpoint(tuple(ev for _, ev in notices if isinstance(ev, dict)))
+            await self._deliver(sym, notices)
+
+        await self._complete(settle())
 
     async def _broadcast_condition_if_needed(self, sym: str, tf: str, strat, has_targets: bool):
         """Difunde la última condición de mercado cuando hay chats interesados."""
@@ -1971,23 +2462,27 @@ class App:
                 testnet=self.cfg.bybit_testnet,
                 session=self._session,
             )
-        if previous is None:
-            # La carga inicial pudo fallar. Antes de decidir, recuperar el histórico que precede a esta vela.
-            if not bars or bars[-1]["closed_at"] != until:
-                return False
-            strategy.replay(bars)
-            return True
-        missing = [bar for bar in bars if previous < bar["closed_at"] <= until]
-        contiguous = (
-            bool(missing)
-            and missing[-1]["closed_at"] == until
-            and all(
-                current["closed_at"] == candle_end_ms(prior["closed_at"] + 1, code)
-                for prior, current in zip(missing, missing[1:], strict=False)
-            )
+        # La vela actual se decide una vez con el dato de WebSocket, aunque REST la incluya.
+        bars = [bar for bar in bars if bar["closed_at"] <= until]
+        if not bars or bars[-1]["closed_at"] != until:
+            return False
+        return await self._apply_closed_history(sym, tf, bars)
+
+    async def _apply_closed_history(self, sym: str, tf: str, candles: list[dict]) -> bool:
+        """Avanza solo por barras consecutivas. No opera en el pasado, pero anota la salida que siga vigente."""
+        key = (sym, tf)
+        strategy = self.strategies[key]
+        previous = strategy.last_closed_at
+        code = INTERVAL_MAP[tf]
+        fresh = candles if previous is None else [c for c in candles if c["closed_at"] > previous]
+        if not fresh:
+            return previous is not None
+        contiguous = all(
+            current["closed_at"] == candle_end_ms(prior["closed_at"] + 1, code)
+            for prior, current in zip(fresh, fresh[1:], strict=False)
         )
-        if contiguous and missing[0]["closed_at"] != candle_end_ms(previous + 1, code):
-            if len(missing) == self.cfg.warmup_limit:
+        if contiguous and previous is not None and fresh[0]["closed_at"] != candle_end_ms(previous + 1, code):
+            if len(fresh) == self.cfg.warmup_limit:
                 # Si el corte excede la ventana completa, reconstruir los indicadores desde cero.
                 strategy = StrategyRT(
                     sym,
@@ -1996,16 +2491,100 @@ class App:
                     strict_entry_lb=strategy.strict_entry_lb,
                     chandelier_period=self.cfg.chandelier_period,
                 )
-                self.strategies[(sym, tf)] = strategy
+                self.strategies[key] = strategy
             else:
                 contiguous = False
         if not contiguous:
-            strategy.last_cond_long = strategy.last_cond_short = False
             log.warning("Histórico incompleto en %s %s. Se omite la señal hasta recuperar los cierres.", sym, tf)
             return False
-        strategy.replay(missing)
-        log.info("Recuperadas %d velas de %s %s sin ejecutar señales históricas", len(missing), sym, tf)
+        if self.paper and previous is not None:
+            for index, bar in enumerate(fresh):
+                strategy.on_candle_close(bar, compute_regime=index == len(fresh) - 1)
+                self._advance_guards(sym, tf, strategy, bar)
+            # Antes de ceder el control. Un guardado intermedio no puede dar la vela por vista sin su salida.
+            self._mark_exits(sym, tf, strategy)
+            await self.paper.db.incident(f"Recuperadas {len(fresh)} velas de {sym} {tf} sin operar en el pasado")
+        else:
+            strategy.replay(fresh)
+            self._mark_exits(sym, tf, strategy)
+        if previous is not None:
+            log.info("Recuperadas %d velas de %s %s sin ejecutar señales históricas", len(fresh), sym, tf)
         return True
+
+    def _advance_guards(self, sym: str, tf: str, strat, bar: dict) -> None:
+        self._update_reentry_guard_touch(sym, tf, strat, bar["high"], bar["low"], bar["closed_at"])
+        self._maybe_clear_reentry_guard(
+            sym,
+            tf,
+            strat,
+            bar["close"],
+            bool(getattr(strat, "last_cond_long", False)),
+            bool(getattr(strat, "last_cond_short", False)),
+        )
+
+    async def _parents_ready(self, sym: str, tf: str, at: int) -> bool:
+        """En un cierre simultáneo la vela mayor puede llegar unos milisegundos después que la de entrada."""
+        parents = self._deps(sym, tf)
+        limit = time.monotonic() + PARENT_WAIT
+        while any(self.watch.behind(sym, parent, at) for parent in parents):
+            if time.monotonic() >= limit:
+                return False
+            await asyncio.sleep(0.02)
+        return True
+
+    async def _wait_for_bar(self, sym: str, tf: str, queue: asyncio.Queue):
+        """Si el cierre no llega por WebSocket a su hora, lo pide por REST y lo procesa como vigente."""
+        if not self.cfg.warmup_enabled:
+            return await queue.get()
+        key, code = (sym, tf), INTERVAL_MAP[tf]
+        while True:
+            last = self.strategies[key].last_closed_at
+            seen, tries = self._repairs.get(key, (last, 0))
+            if seen != last:
+                tries = 0
+            wait = CLOSE_GRACE * 2 ** min(tries, 5) if tries or last is None else 0.0
+            if last is not None:
+                wait = max(wait, (candle_end_ms(last + 1, code) - time.time() * 1000) / 1000 + CLOSE_GRACE)
+            try:
+                # Un equipo suspendido detiene este reloj. Se vuelve a mirar la hora real cada poco.
+                async with asyncio.timeout(min(wait, self.watch.limit)):
+                    return await queue.get()
+            except TimeoutError:
+                if last is not None and time.time() * 1000 < candle_end_ms(last + 1, code) + CLOSE_GRACE * 1000:
+                    continue
+                self._repairs[key] = (last, tries + 1)
+            if self.paper:
+                await self.paper.before_market()
+            if queue.empty():
+                await self._repair_bar(sym, tf, code, queue)
+
+    async def _repair_bar(self, sym: str, tf: str, code: str, queue: asyncio.Queue) -> None:
+        """Una vela reciente vuelve a la cola normal. Una antigua actualiza indicadores y salidas, no entradas."""
+        async with self._history_slot():
+            last = self.strategies[(sym, tf)].last_closed_at
+            if last is None:
+                await self._warmup_one(self.cfg.market, sym, code, tf)
+                bars = []
+            else:
+                try:
+                    bars = await fetch_ohlcv(
+                        self.cfg.market, sym, code, limit=3, testnet=self.cfg.bybit_testnet, session=self._session
+                    )
+                except Exception as exc:
+                    log.warning("No se pudo recuperar el cierre de %s %s (%s)", sym, tf, type(exc).__name__)
+                    return
+        if last is not None:
+            if not bars or bars[-1]["closed_at"] <= last or not queue.empty():
+                return
+            bar = bars[-1]
+            if time.time() * 1000 - bar["closed_at"] <= self.watch.limit * 1000:
+                log.info("Cierre de %s %s recuperado por REST", sym, tf)
+                queue.put_nowait((sym, code, *(bar[k] for k in ("open", "high", "low", "close", "closed_at"))))
+                return
+            async with self._history_slot():
+                await self._warmup_one(self.cfg.market, sym, code, tf)
+        if self.paper:
+            await self.paper.checkpoint()
 
     async def _consume_kline(self, sym: str, tf: str, q: asyncio.Queue):
         """Consume cierres de vela, actualiza estrategia, ejecuta órdenes y notifica.
@@ -2013,11 +2592,13 @@ class App:
         Recibe OHLC real desde KlineWorker con formato ESTRICTO de 7 elementos:
         (symbol, interval_code, open, high, low, close, close_time).
         """
-        strat = self.strategies[(sym, tf)]
         cfg = self.cfg
         while True:
-            item = await q.get()
+            item = await self._wait_for_bar(sym, tf, q)
+            strat = self.strategies[(sym, tf)]
             try:
+                if self.paper:
+                    await self.paper.before_market()
                 parsed = self._parse_kline_item(item, sym, tf)
                 if not parsed:
                     continue
@@ -2031,7 +2612,23 @@ class App:
                 trader = self.trader if cfg.execute_orders else None
 
                 ohlc = {"open": o, "high": h, "low": low, "close": c, "closed_at": t}
+                if self.paper and time.time() * 1000 - t > self.watch.limit * 1000:
+                    await self._apply_closed_history(sym, tf, [ohlc])
+                    await self.paper.checkpoint()
+                    continue
+                tracked = self._x_lock.get(sym)
                 sig = strat.on_candle_close(ohlc)
+                self._mark_exits(sym, tf, strat)
+                if sig and not await self._parents_ready(sym, tf, t):
+                    log.warning("Señal omitida en %s %s. Falta el cierre simultáneo de una vela mayor.", sym, tf)
+                    sig = None
+                late = time.time() * 1000 - t > self.watch.limit * 1000
+                if sig and (late if not self.paper else not self.watch.allow_entry(sym, tf, t)):
+                    log.warning("Señal omitida por datos atrasados o incompletos en %s %s", sym, tf)
+                    sig = None
+                if sig and time.time() * 1000 - t > CLOSE_GRACE * 1000 and self.watch.fresh(sym):
+                    # Una vela recuperada tarde entra al precio de ahora, igual que las salidas.
+                    sig = {**sig, "price": self.last_prices.get(sym, c)}
 
                 # Suscriptores para (sym, tf)
                 target_ids = self._resolve_subscribers(sym, tf)
@@ -2050,24 +2647,14 @@ class App:
                 # Obtener posición una sola vez si puede ser necesaria
                 pos_info = None
                 if trader and self._need_position_check(sig, mode, market, strat):
-                    pos_info = await asyncio.to_thread(trader.get_position, sym)
+                    try:
+                        pos_info = await asyncio.to_thread(trader.get_position, sym)
+                    except Exception as exc:
+                        # Sin conocer la cuenta no se abre nada, pero la salida de esta vela sigue su curso.
+                        log.warning("Posición de %s no disponible (%s). Se omite la entrada.", sym, type(exc).__name__)
+                        sig = None
 
-                # Actualizar guardas de reentrada: marcar toque a EMA55 y, si aplica, limpiar por continuación
-                try:
-                    self._update_reentry_guard_touch(sym, tf, strat, h, low, t)
-                except Exception:
-                    pass
-                try:
-                    self._maybe_clear_reentry_guard(
-                        sym,
-                        tf,
-                        strat,
-                        c,
-                        bool(getattr(strat, "last_cond_long", False)),
-                        bool(getattr(strat, "last_cond_short", False)),
-                    )
-                except Exception:
-                    pass
+                self._advance_guards(sym, tf, strat, ohlc)
 
                 # Gateo multi-timeframe y reentrada antes de ejecutar
                 if sig:
@@ -2233,15 +2820,18 @@ class App:
                         pass
 
                 # 1) Ejecutar orden si hay señal
-                if sig and has_targets and cfg.execute_orders and trader:
-                    sig = await self._execute_signal(sym, tf, sig, c, t, mode, market, pos_info)
+                sent = bool(sig and has_targets and cfg.execute_orders and trader)
+                if sig and sent:
+                    price = sig.get("price", c)
+                    entry = self._enter(sym, tf, sig, price, t, mode, market, pos_info, tracked, target_ids, strat)
+                    sig = await self._complete(entry)
 
                 # 2) Cierre sin señal (BOTH+linear) por flags
                 if (not sig) and cfg.execute_orders and trader:
                     await self._handle_no_signal_close(sym, tf, c, t, mode, market, strat, pos_info)
 
                 # 3) Notificar señales a usuarios
-                if sig and has_targets:
+                if sig and has_targets and not sent:
                     await self._notify_signal_to_users(sym, tf, sig, target_ids, strat)
 
                 # 4) Cierres por usuario: revisar PM y notificar/ejecutar CLOSE
@@ -2249,6 +2839,8 @@ class App:
                     await self._notify_close_to_users(sym, tf, c, t, strat)
 
                 # 5) Difundir condición de mercado
+                if self.paper:
+                    await self.paper.checkpoint()
                 await self._broadcast_condition_if_needed(sym, tf, strat, has_targets)
             except Exception:
                 log.exception("Error procesando cierre de %s %s", sym, tf)
@@ -2607,7 +3199,8 @@ class App:
             return
         queue = asyncio.Queue(maxsize=self.cfg.queue_maxsize)
         self.kline_queues[key] = queue
-        self.strategies[key] = StrategyRT(
+        saved = self.paper.take_strategy(sym, tf) if self.paper else None
+        self.strategies[key] = saved or StrategyRT(
             sym, tf, refractory_seconds=self.cfg.refractory_seconds, chandelier_period=self.cfg.chandelier_period
         )
         self._apply_strict_entry_flag_for_symbol(sym)
@@ -2639,9 +3232,13 @@ class App:
             yield
 
     async def _run_consumer(self, sym: str, tf: str, queue: asyncio.Queue) -> None:
+        if self.paper:
+            await self.paper.before_market()
         if self.cfg.warmup_enabled:
             async with self._history_slot():
                 await self._warmup_one(self.cfg.market, sym, INTERVAL_MAP[tf], tf)
+            if self.paper:
+                await self.paper.checkpoint()
         await self._consume_kline(sym, tf, queue)
 
     def get_indicators_snapshot(self) -> dict[str, dict[str, Any]]:
@@ -2879,6 +3476,7 @@ class App:
                 market=self.cfg.market,
                 symbol=sym,
                 position_callback=self._on_tick_price,
+                mark_callback=self._on_mark_price if self.futures.active else None,
                 ping_every=self.cfg.ws_ping_interval,
                 ping_timeout=self.cfg.ws_ping_timeout,
                 mux=self._mux_for(self.cfg.market),
@@ -2914,6 +3512,7 @@ class App:
         await asyncio.gather(*(task for task in tasks if task is not None), return_exceptions=True)
         if sym not in self.symbol_refs:
             self.last_prices.pop(sym, None)
+            self.watch.ticks.pop(sym, None)
 
     async def set_trade_direction(self, mode: str) -> str:
         """Actualiza el modo de operación BUY/SELL/BOTH en caliente y devuelve el modo establecido.
@@ -2932,7 +3531,7 @@ class App:
             cur_market = str(self.cfg.market).lower()
         except Exception:
             cur_market = "spot"
-        if self.cfg.execute_orders and cur_market == "spot" and m != "BUY":
+        if (self.cfg.execute_orders or self.paper) and cur_market == "spot" and m != "BUY":
             return self.cfg.trade_direction
         if m == "BOTH" and cur_market != "linear":
             # Mantener el modo actual; BOTH no aplicable en SPOT
@@ -2943,6 +3542,13 @@ class App:
         except Exception:
             pass
         return m
+
+    async def tg_set_exit_mode(self, mode: str) -> str:
+        """Cambia la salida de las próximas posiciones. Las abiertas terminan con la que tenían."""
+        if mode in exits.MODES:
+            self.cfg.exit_mode = mode
+            log.info("Salida de las nuevas posiciones: %s", mode)
+        return self.cfg.exit_mode
 
     async def tg_set_trailing_type(self, t_type: str) -> str:
         """Actualiza el tipo de trailing configurado desde Telegram."""
@@ -3087,6 +3693,8 @@ class App:
 
     async def start(self):
         """Arranca notificaciones y, según modo, lanza workers bajo demanda o todos."""
+        if self.paper:
+            await self.paper.load()
         try:
             log.info("Modo de operación (TRADE_DIRECTION): %s", str(self.cfg.trade_direction).upper())
         except Exception:
@@ -3101,6 +3709,8 @@ class App:
             self.cfg.market,
             "activas" if self.cfg.execute_orders else "desactivadas",
         )
+        if self.cfg.native_stop_pct and (blocker := self.cfg.native_stop_blocker()):
+            log.warning("Stop de protección en Bybit sin efecto: %s", blocker)
         # Configurar Telegram para on-demand si aplica
         if getattr(self, "_use_on_demand", False) and isinstance(self.notifier, TelegramNotifier):
             # Configurar listas visibles en el bot
@@ -3138,6 +3748,9 @@ class App:
                 self.notifier.get_trade_direction = lambda: str(self.cfg.trade_direction).upper()
                 # Exponer ajustes actuales y setters de trailing/TPs
                 self.notifier.get_current_settings = self.tg_get_current_settings
+                self.notifier.settle_orders = self.settle_orders
+                self.notifier.post_notice = self.outbox.post
+                self.notifier.set_exit_mode = self.tg_set_exit_mode
                 self.notifier.set_trailing_type = self.tg_set_trailing_type
                 self.notifier.set_trail_pct = self.tg_set_trail_pct
                 self.notifier.set_chandelier_k = self.tg_set_chandelier_k
@@ -3242,17 +3855,52 @@ class App:
                 self.notifier.get_ws_statuses_text = self.get_ws_statuses_text
             except Exception:
                 pass
+        if self.paper:
+            await self.paper.resume()
         await self.notifier.start()
         if isinstance(self.notifier, TelegramNotifier):
             # Propagar fallos de polling en vez de dejar un proceso vivo sin bot.
-            await self.notifier.wait_polling()
+            if self.paper:
+                await self.paper.supervise()
+            else:
+                await self._supervise(self.notifier.wait_polling())
         else:
             for sym in self._active_symbols:
                 for tf in self.cfg.symbols_by_tf[sym]:
                     await self.start_stream(sym, tf)
             if not self.stream_refs:
                 raise ValueError("No hay temporalidades habilitadas para este entorno")
-            await self._forever.wait()
+            await self._supervise(self._forever.wait(), *([self.futures.watch()] if self.futures.active else []))
+
+    async def _supervise(self, main: Awaitable[object], *others: Awaitable[object]) -> None:
+        """Mantiene la vigilancia mientras dure `main`. El fallo de una tarea esencial detiene el proceso."""
+        first = asyncio.ensure_future(main)
+        tasks = [first, *(asyncio.ensure_future(work) for work in (self._watch_market(), *others))]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if first not in done and not self._closed:
+                raise RuntimeError("Una tarea esencial del bot terminó")
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _watch_market(self) -> None:
+        """Fuera del servicio de simulación, vigila los canales y resuelve las órdenes sin confirmar."""
+        checked = time.monotonic()
+        while not self._closed:
+            await asyncio.sleep(1)
+            if self.cfg.execute_orders:
+                await self.recovery.run()
+                await self.native_stop.run()
+            if time.monotonic() - checked < 15 or self._closed:
+                continue
+            checked = time.monotonic()
+            if message := await self.watch.check():
+                log.warning(message)
+                await self._tell("canales", functools.partial(self.notifier.send_text, message))
 
     async def shutdown(self, broadcast_text: str | None = None):
         """Cierra productores, consumidores, clientes y sesiones incluso tras Ctrl+C."""
@@ -3260,6 +3908,17 @@ class App:
             return
         self._closed = True
         self._forever.set()
+        try:
+            if self.paper:
+                broadcast_text = None
+                await self.paper.tg.stop_polling()
+                await self.paper.freeze()
+            await self._stop_workers(broadcast_text)
+        finally:
+            if self.paper:
+                await self.paper.close()
+
+    async def _stop_workers(self, broadcast_text: str | None) -> None:
         consumers = list(self.kline_consumer_tasks.values())
         for task in consumers:
             task.cancel()
@@ -3268,6 +3927,9 @@ class App:
             await worker.stop()
         producers = [*self.kline_worker_tasks.values(), *self.ticker_tasks.values(), *self.trade_tasks.values()]
         await asyncio.gather(*consumers, *producers, return_exceptions=True)
+        # Una orden enviada debe quedar registrada antes de cerrar el cliente privado.
+        await self.settle_orders()
+        await self.outbox.drain(5)
         if getattr(self, "liquidations", None):
             await self.liquidations.shutdown()
         for mux in self._muxes.values():
@@ -3299,7 +3961,6 @@ class App:
 
     async def _warmup_one(self, category: str, sym: str, interval_code: str, tf: str):
         """Inicializa el estado de la estrategia sin emitir órdenes históricas."""
-        strat = self.strategies[(sym, tf)]
         try:
             candles = await fetch_ohlcv(
                 category,
@@ -3312,8 +3973,8 @@ class App:
             if not candles:
                 log.warning("Sin histórico para %s %s", sym, tf)
                 return
-            strat.replay(candles)
-            log.info("Histórico cargado: %s %s (%d velas)", sym, tf, len(candles))
+            if await self._apply_closed_history(sym, tf, candles):
+                log.info("Histórico cargado: %s %s (%d velas)", sym, tf, len(candles))
         except Exception:
             log.exception("No se pudo cargar el histórico para %s %s", sym, tf)
 

@@ -1,6 +1,9 @@
 import math
 import time
+from decimal import Decimal
 
+from bot.paper.margin import multiple
+from bot.positions import exits
 from bot.spot import is_spot_usdt, partial_sale
 
 from .models import Position
@@ -73,9 +76,15 @@ class PositionManager:
                 continue
             start_event = len(events)
             meta = dict(p.meta or {})
-            if meta.get("execution_unconfirmed"):
+            if exits.on_hold(meta):
                 continue
             if execution_enabled is not None and bool(meta.get("live")) != execution_enabled:
+                continue
+            if meta.get("stop_hit"):
+                events.append(self._stop_event(p, meta, last))
+                continue
+            if exits.is_momentum(meta):
+                events.extend(self._follow_momentum(p, meta, last, bid if p.side == "long" else ask))
                 continue
             side = p.side
             # Datos base
@@ -136,37 +145,23 @@ class PositionManager:
                         meta[f"{label.lower()}_held"] = True
                         continue
                     qty, qty_remain = sale
+                elif market == "linear" and meta.get("qty_step"):
+                    # Reducir solo lotes negociables. Un TP no puede crear polvo ni liberar margen inexistente.
+                    step = float(meta["qty_step"])
+                    minimum = float(meta.get("min_qty") or 0)
+                    if qty < qty_remain and not math.isclose(qty, qty_remain):
+                        qty = multiple(Decimal(str(qty_init)) * Decimal(str(fraction)), step)
+                    else:
+                        qty = qty_remain
+                    rest = qty_remain - qty
+                    if qty <= 0 or qty < minimum or 0 < rest < minimum and not math.isclose(rest, minimum):
+                        # Bybit rechazaría la orden. El tramo sigue abierto con el trailing activo.
+                        meta[f"{label.lower()}_held"] = True
+                        continue
+                    qty_remain = float(Decimal(str(qty_remain)) - Decimal(str(qty)))
                 else:
                     qty_remain = max(0.0, qty_remain - qty)
-                gross = (last - entry) * qty * (1 if side == "long" else -1)
-                rate = max(0.0, float(meta.get("fee_rate") or 0.0))
-                opening, closing = entry * qty * rate, last * qty * rate
-                for key, amount in (
-                    ("partial_pnl_bruto", gross),
-                    ("partial_fees_open", opening),
-                    ("partial_fees_close", closing),
-                    ("partial_fees_total", opening + closing),
-                    ("partial_qty_filled", qty),
-                ):
-                    meta[key] = float(meta.get(key) or 0.0) + amount
-                meta["partial_count"] = int(meta.get("partial_count") or 0) + int(qty > 0)
-                events.append(
-                    {
-                        "symbol": p.symbol,
-                        "type": "TP_PARTIAL",
-                        "side": side,
-                        "label": label,
-                        "price": last,
-                        "qty": qty,
-                        "qty_remain": qty_remain,
-                        "market": market,
-                        "meta": meta,
-                        "pnl_part_bruto": gross,
-                        "fees_part_open": opening,
-                        "fees_part_close": closing,
-                        "fees_part_total": opening + closing,
-                    }
-                )
+                events.append(self.book_partial(p, meta, label, last, qty, qty_remain))
 
             # 2) Actualizar picos para trailing y calcular stop según régimen solicitado
             had_tp1 = bool((meta or {}).get("tp1_done", False))
@@ -403,7 +398,73 @@ class PositionManager:
             # No sobrescribir los eventos de otra temporalidad del mismo símbolo.
             for event in events[start_event:]:
                 event["meta"] = meta
+                event["reference"] = p.reference
         return events
+
+    def _follow_momentum(self, p: Position, meta: dict, last: float, quote: float | None) -> list[dict]:
+        """Salida sin objetivos parciales. El stop protege desde la entrada, también en spot."""
+        previous = meta.get("trail_stop")
+        stop = exits.advance(meta, p.side, last)
+        if stop != previous:
+            meta["trail_updated_at"] = int(time.time())
+        p.meta = meta
+        price = quote if quote is not None else last
+        if price > stop if p.side == "long" else price < stop:
+            return []
+        return [self._stop_event(p, meta, last)]
+
+    @staticmethod
+    def _stop_event(p: Position, meta: dict, last: float) -> dict:
+        """Cierre de lo que queda. También repite un stop ya tocado cuya orden no llegó a completarse."""
+        p.meta = meta
+        return {
+            "symbol": p.symbol,
+            "reference": p.reference,
+            "type": "TRAIL_STOP",
+            "side": p.side,
+            "price": float(last),
+            "qty": float(meta.get("qty_remain") or meta.get("qty") or 0),
+            "qty_remain": 0.0,
+            "market": str(meta.get("category") or "spot").lower(),
+            "meta": meta,
+        }
+
+    @staticmethod
+    def book_partial(
+        p: Position, meta: dict, label: str, price: float, qty: float, remaining: float, fee: float | None = None
+    ) -> dict:
+        """Contabiliza un único tramo, tanto para un objetivo como para una reducción forzosa."""
+        entry = float(meta["entry"])
+        gross = (price - entry) * qty * (1 if p.side == "long" else -1)
+        rate = max(0.0, float(meta.get("fee_rate") or 0.0))
+        opening, closing = entry * qty * rate, price * qty * rate if fee is None else float(fee)
+        for key, amount in (
+            ("partial_pnl_bruto", gross),
+            ("partial_fees_open", opening),
+            ("partial_fees_close", closing),
+            ("partial_fees_total", opening + closing),
+            ("partial_qty_filled", qty),
+        ):
+            meta[key] = float(meta.get(key) or 0.0) + amount
+        meta["partial_count"] = int(meta.get("partial_count") or 0) + int(qty > 0)
+        if meta.get("extra_margin") and qty > 0:
+            meta["extra_margin"] *= remaining / (qty + remaining)
+        return {
+            "symbol": p.symbol,
+            "reference": p.reference,
+            "type": "LIQ_PARTIAL" if label == "LIQ_PARTIAL" else "TP_PARTIAL",
+            "side": p.side,
+            "label": label,
+            "price": price,
+            "qty": qty,
+            "qty_remain": remaining,
+            "market": str(meta.get("category") or "spot").lower(),
+            "meta": meta,
+            "pnl_part_bruto": gross,
+            "fees_part_open": opening,
+            "fees_part_close": closing,
+            "fees_part_total": opening + closing,
+        }
 
     @staticmethod
     def reconcile_partial(ev: dict) -> None:
@@ -560,13 +621,14 @@ class PositionManager:
         # evento de salida
         event = {
             "symbol": symbol,
+            "reference": p.reference,
             "type": "CLOSE",
             "side": side,
             "entry": round(entry, 8),
             "exit": float(exit_price),
             # Conservamos pnl (bruto) para compatibilidad y añadimos pnl_net final
             "pnl": round(pnl_total_bruto, 6),
-            "pnl_net": round(pnl_neto, 6),
+            "pnl_net": round(pnl_neto, 8 if "entry_at_ms" in meta else 6),
             "fees": round(fees_total, 8),
             "funding": round(funding, 8),
             "outcome": outcome,
@@ -577,6 +639,10 @@ class PositionManager:
         if offline:
             event["offline"] = True
         p.meta = meta
+        # El historial se consulta por separado. El ticker solo necesita posiciones activas.
+        self.positions[symbol].remove(p)
+        if not self.positions[symbol]:
+            del self.positions[symbol]
         return event
 
     def get_stats(self, symbol: str | None = None) -> TradeStats:

@@ -16,7 +16,7 @@ import numpy as np
 
 from bot.config import INTERVAL_MAP
 
-from .spec import DATA, END, MARKETS, START, SYMBOLS, TF, aligned, stamp
+from .spec import DATA, END, INTERVAL_MINUTES, MARKETS, START, SYMBOLS, TF, aligned, stamp
 
 HOST = "https://api.bybit.com/v5/market/"
 BLOCK = 40000
@@ -50,9 +50,10 @@ class Bucket:
 
 
 class Public:
-    def __init__(self, rate: int, workers: int):
+    def __init__(self, rate: int, workers: int, *, end: int = END):
         self.rate = rate
         self.workers = workers
+        self.end = end
         self.next = 0.0
         self.requests = 0
         self.rows = 0
@@ -106,7 +107,7 @@ class Public:
                     raise TimeoutError(f"V5 {ret}")
                 if ret != 0:
                     raise RuntimeError(f"V5 {ret}: {endpoint} {params}")
-                if int(payload["time"]) < END * 60000:
+                if int(payload["time"]) < self.end * 60000:
                     raise RuntimeError("El corte incluye velas futuras")
                 state.success()
                 return payload["result"]
@@ -228,17 +229,11 @@ def validate(a, first, last, step):
         raise ValueError(f"Tiempos inválidos en {first}..{last} ({step})")
 
 
-async def block(client, m, s, frame, first, last):
-    file = location(m, s, frame) / f"{first:09d}.npz"
-    if file.exists():
-        return
-    inspect = file.with_suffix(".revisar")
-    if inspect.exists():
-        client.pending.append(inspect)
-        return
+async def fetch_klines(client, m, s, frame, first, last):
+    """Lee [first, last) sin escribir en la caché. El llamante valida y decide cómo guardar."""
     mark = frame.startswith("mark")
     field = frame.removeprefix("mark")
-    step = TF[field]
+    step = INTERVAL_MINUTES[field]
     endpoint = "mark-price-kline" if mark else "kline"
     width = 5 if mark else 6
     pages = []
@@ -263,7 +258,19 @@ async def block(client, m, s, frame, first, last):
         # V5 a veces completa una página con filas anteriores a start si hay huecos.
         page = page[(page[:, 0] >= lo) & (page[:, 0] < hi)]
         pages.append(page)
-    a = np.concatenate(pages) if pages else np.empty((0, width))
+    return np.concatenate(pages) if pages else np.empty((0, width))
+
+
+async def block(client, m, s, frame, first, last):
+    file = location(m, s, frame) / f"{first:09d}.npz"
+    if file.exists():
+        return
+    inspect = file.with_suffix(".revisar")
+    if inspect.exists():
+        client.pending.append(inspect)
+        return
+    step = INTERVAL_MINUTES[frame.removeprefix("mark")]
+    a = await fetch_klines(client, m, s, frame, first, last)
     try:
         validate(a, first, last, step)
     except ValueError as exc:

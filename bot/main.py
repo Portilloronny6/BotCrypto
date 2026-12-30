@@ -59,6 +59,9 @@ def check(cfg: Config) -> None:
             print("AVISO: el arranque normal habilitará órdenes. Usa --paper para simular.")
     else:
         print("Órdenes desactivadas")
+    if cfg.native_stop_pct:
+        blocker = cfg.native_stop_blocker()
+        print(f"Stop en Bybit sin efecto, {blocker}" if blocker else "Stop de protección en Bybit activado")
     strategy = StrategyRT("BTCUSDT", "1m", chandelier_period=cfg.chandelier_period)
     for n in range(200):
         price = 100 + (n % 20)
@@ -94,14 +97,22 @@ async def amain(cfg: Config | None = None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="BotCrypto para Bybit")
     parser.add_argument("--check", action="store_true", help="Valida en local sin conectar a servicios externos")
-    parser.add_argument("--paper", action="store_true", help="Solo consola y datos públicos, sin órdenes ni Telegram")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--paper", action="store_true", help="Solo consola y datos públicos, sin órdenes ni Telegram")
+    mode.add_argument("--paper-service", action="store_true", help="Simulación privada con Telegram y PostgreSQL")
     args = parser.parse_args()
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     try:
         if args.paper:
-            cfg = Config(execute_orders=False, bybit_api_key="", bybit_api_secret="", telegram_token="")
+            cfg = Config(paper_only=True, paper_database_url="", telegram_token="")
+        elif args.paper_service:
+            cfg = Config(paper_only=True)
         else:
             cfg = Config()
+        if (args.paper_service or os.getenv("RAILWAY_PROJECT_ID") or os.getenv("RAILWAY_SERVICE_ID")) and not (
+            args.check or cfg.paper_database_url
+        ):
+            raise ValueError("La simulación de Railway requiere PAPER_DATABASE_URL")
         if args.check:
             check(cfg)
         else:

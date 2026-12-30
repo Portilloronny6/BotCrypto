@@ -12,7 +12,7 @@ from bot.strategy.realtime import StrategyRT
 
 from .download import load
 from .series import complete, gaps, reconcile
-from .spec import MARKETS, SYMBOLS, TF
+from .spec import INTERVAL_MINUTES, MARKETS, SYMBOLS, TF
 
 
 def sample(market, symbol, tf, limit):
@@ -29,7 +29,7 @@ def sample(market, symbol, tf, limit):
 def reference(a, tf):
     result = np.empty((len(a), 7))
     colors = {"Rojo claro": -1, "Rojo oscuro": 2, "Verde claro": 1, "Verde oscuro": -2, "Neutro": 0}
-    step = TF[tf]
+    step = INTERVAL_MINUTES[tf]
     for i, (t, o, h, low, c, *_) in enumerate(a):
         if i == 0 or a[i - 1, 0] + step != t:
             live = StrategyRT("BTCUSDT", tf, strict_entry_lb=True)
@@ -55,6 +55,22 @@ def reference(a, tf):
     return result
 
 
+def predictions(r):
+    """Columnas comparables con StrategyRT, tanto en entrada como en confirmación."""
+    nominal = (r.bias * r.color > 0) & (r.slopes == np.where(abs(r.color) == 1, 1, -1)) & (r.adx > 23) & (r.adx <= 34)
+    return np.column_stack(
+        [
+            r.bias * nominal * r.strict,
+            r.bias * nominal,
+            r.slow,
+            r.adx,
+            np.where(r.age >= 3, r.bias, 0),
+            r.color,
+            r.strict,
+        ]
+    )
+
+
 def compare(base, inputs):
     from .signals import features
 
@@ -67,20 +83,7 @@ def compare(base, inputs):
             r = features(a, tf)
             expected = pack["expected"]
             version = str(pack["numpy_version"]) if "numpy_version" in pack else "desconocida"
-        nominal = (
-            (r.bias * r.color > 0) & (r.slopes == np.where(abs(r.color) == 1, 1, -1)) & (r.adx > 23) & (r.adx <= 34)
-        )
-        actual = np.column_stack(
-            [
-                r.bias * nominal * r.strict,
-                r.bias * nominal,
-                r.slow,
-                r.adx,
-                np.where(r.age >= 3, r.bias, 0),
-                r.color,
-                r.strict,
-            ]
-        )
+        actual = predictions(r)
         diffs = (actual != expected).sum(axis=0)
         if diffs.any():
             i = np.flatnonzero((actual != expected).any(axis=1))[0]

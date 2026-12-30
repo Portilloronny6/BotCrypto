@@ -14,6 +14,8 @@ COMMON = ("BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT")
 MARKETS = ("spot", "linear")
 DAY = 1440
 TF = {"1m": 1, "15m": 15, "1h": 60, "4h": 240, "12h": 720, "1d": DAY, "1w": 7 * DAY}
+# TF delimita las series del estudio original. Otros estudios pueden usar también 6h.
+INTERVAL_MINUTES = TF | {"6h": 360}
 NAMES = {"1m": "Pruebas", "15m": "Light", "1h": "Intraday", "4h": "Swing", "1d": "Swing"}
 PLANS = {
     f"{p.split()[0]}-{entry}": (entry, *deps)

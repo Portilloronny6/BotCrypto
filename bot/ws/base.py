@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import random
 import time
 from typing import Any
 
@@ -11,6 +12,14 @@ from websockets.asyncio.client import ClientConnection, connect
 from bot.rest.bybit_rest import tls_context
 
 log = logging.getLogger(__name__)
+
+# Segundos sin una sola trama antes de sondear, y espera máxima de la respuesta.
+PROBE_AFTER = 10.0
+PROBE_TIMEOUT = 5.0
+# Segundos sin datos de mercado, aunque Bybit siga respondiendo a los latidos.
+SILENCE_LIMIT = 30.0
+# Una sesión que duró al menos esto se considera sana y se reconecta sin espera.
+STABLE_SESSION = 30.0
 
 
 class WSWorker:
@@ -35,6 +44,7 @@ class WSWorker:
         self.reconnects = 0
         self.last_connect_at: float | None = None
         self.last_message_at: float | None = None
+        self.last_data_at: float | None = None
         self.last_ping_sent_at: float | None = None
         self.last_pong_at: float | None = None
 
@@ -72,11 +82,49 @@ class WSWorker:
             "sub": self.sub_payload,
         }
 
+    def expects_data(self) -> bool:
+        """Indica si el silencio de esta conexión es anormal. Una cuenta sin operaciones no recibe datos."""
+        return False
+
+    async def maintain(self, ws: ClientConnection, now: float) -> None:
+        """Punto de extensión para tareas periódicas de una conexión activa."""
+
+    def _dead(self, now: float) -> str | None:
+        """Un camino cortado no siempre cierra el socket. Hay que deducirlo de lo que deja de llegar."""
+        opened = self.last_connect_at or now
+        heard = self.last_message_at or opened
+        sent = self.last_ping_sent_at
+        if sent is not None and sent > heard and now - sent >= PROBE_TIMEOUT:
+            return "sin respuesta al latido"
+        if self.expects_data() and now - (self.last_data_at or opened) >= SILENCE_LIMIT:
+            return "sin datos de mercado"
+        return None
+
     async def _heartbeat(self, ws: ClientConnection) -> None:
         while True:
-            await asyncio.sleep(self.heartbeat)
-            self.last_ping_sent_at = time.monotonic()
-            await ws.send('{"op":"ping"}')
+            await asyncio.sleep(min(1.0, self.heartbeat))
+            now = time.monotonic()
+            if self._dead(now):
+                # Si el proceso estuvo parado, el lector puede tener tramas ya recibidas sin procesar.
+                await asyncio.sleep(0.1)
+            if reason := self._dead(now):
+                log.warning("WebSocket %s %s. Se abre otra conexión.", self.url, reason)
+                ws.transport.abort()  # Por un camino cortado no llegaría la despedida que espera close().
+                return
+            opened = self.last_connect_at or now
+            heard = self.last_message_at or opened
+            pinged = self.last_ping_sent_at or opened
+            waiting = pinged > heard
+            quiet = self.expects_data() and now - heard >= PROBE_AFTER
+            if not waiting and (quiet or now - pinged >= self.heartbeat):
+                self.last_ping_sent_at = now
+                await ws.send('{"op":"ping"}')
+            await self.maintain(ws, now)
+
+    async def reconnect(self) -> None:
+        """Cierra el socket actual. El bucle de `run` abre otro y vuelve a suscribir todo."""
+        if self._ws is not None:
+            await self._ws.close()
 
     async def on_connect(self, ws: ClientConnection) -> None:
         if self.sub_payload:
@@ -86,7 +134,7 @@ class WSWorker:
         """Punto de extensión para procesar mensajes de datos ya decodificados."""
 
     async def _listen(self, ws: ClientConnection) -> None:
-        self.last_message_at = self.last_ping_sent_at = self.last_pong_at = None
+        self.last_message_at = self.last_data_at = self.last_ping_sent_at = self.last_pong_at = None
         self.last_connect_at = time.monotonic()
         self._ws = ws
         await self.on_connect(ws)
@@ -109,14 +157,17 @@ class WSWorker:
                         pong["req_id"] = msg["req_id"]
                     await ws.send(json.dumps(pong))
                 else:
+                    if "topic" in msg:
+                        self.last_data_at = self.last_message_at
                     await self.on_message(msg)
         finally:
             pulse.cancel()
             await asyncio.gather(pulse, return_exceptions=True)
 
     async def run(self) -> None:
-        backoff = 1
+        backoff = 1.0
         while not self._stop.is_set():
+            self.last_connect_at = None
             try:
                 async with connect(
                     self.url,
@@ -129,6 +180,8 @@ class WSWorker:
                     if self._stop.is_set():
                         return
                     await self._listen(ws)
+                    if not self._stop.is_set():
+                        log.warning("Bybit cerró el WebSocket %s con el código %s", self.url, ws.close_code)
             except Exception as exc:
                 if not self._stop.is_set():
                     reason = type(exc).__name__ if self._wire_logger else str(exc)
@@ -140,13 +193,16 @@ class WSWorker:
                 break
             self.reconnects += 1
             if self.last_message_at is not None:
-                backoff = 1
+                backoff = 1.0
                 self.last_message_at = None
+            # Tras una sesión larga se vuelve enseguida. El azar evita que todos los clientes coincidan.
+            lived = time.monotonic() - self.last_connect_at if self.last_connect_at is not None else 0.0
+            delay = random.uniform(0.05, 0.3) if lived >= STABLE_SESSION else backoff * random.uniform(0.8, 1.2)
             try:
-                async with asyncio.timeout(backoff):
+                async with asyncio.timeout(delay):
                     await self._stop.wait()
             except TimeoutError:
-                backoff = min(backoff * 2, 30)
+                backoff = min(backoff * 2, 30.0)
 
     async def stop(self) -> None:
         self._stop.set()

@@ -11,6 +11,19 @@ jobs:
   bot:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: botcrypto_test
+          POSTGRES_PASSWORD: local_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d botcrypto_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     strategy:
       fail-fast: false
       matrix:
@@ -39,6 +52,8 @@ jobs:
       - run: uv run --locked ruff format --check bot tests
       - run: uv run --locked python -W error -m bot --check
       - run: uv run --locked python -m pytest -q
+        env:
+          PAPER_TEST_DSN: postgresql://postgres:local_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/botcrypto_test
       - name: Comprobar el extra de IA
         if: matrix.python == '3.14'
         run: |

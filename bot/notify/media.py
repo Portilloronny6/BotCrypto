@@ -2,6 +2,8 @@
 
 import asyncio
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from io import BytesIO
 from threading import Lock
 
@@ -9,6 +11,8 @@ from aiogram.types import BufferedInputFile
 
 # Matplotlib comparte cachés de tipografías y no permite renderizados simultáneos.
 _render_lock = Lock()
+# Con un hilo propio, varios gráficos en espera no ocupan los que necesitan las órdenes y consultas.
+_renderer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grafico")
 
 
 def _render(renderer: Callable, filename: str, kwargs: dict) -> BufferedInputFile:
@@ -18,4 +22,5 @@ def _render(renderer: Callable, filename: str, kwargs: dict) -> BufferedInputFil
 
 
 async def render_png(renderer: Callable, filename: str, **kwargs) -> BufferedInputFile:
-    return await asyncio.to_thread(_render, renderer, filename, kwargs)
+    job = partial(_render, renderer, filename, kwargs)
+    return await asyncio.get_running_loop().run_in_executor(_renderer, job)

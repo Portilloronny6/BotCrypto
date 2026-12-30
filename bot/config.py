@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field
 
 from bot.constants import DEFAULT_SYMBOLS
+from bot.positions import exits
 from bot.utils.helpers import DEPENDENCY_PROFILES
 
 # ==========================
@@ -151,14 +152,38 @@ class Config:
     tp2_pct: float = _setting("TP2_PCT", 0.005)
     tp1_frac: float = _setting("TP1_FRAC", 0.60)
     tp2_frac: float = _setting("TP2_FRAC", 0.20)
+    exit_mode: str = _setting("EXIT_MODE", exits.AUTO)
+    exit_stop_atr: float = _setting("EXIT_STOP_ATR", 3.0)
+    exit_tight_atr: float = _setting("EXIT_TIGHT_ATR", 1.0)
+    native_stop_pct: float = _setting("NATIVE_STOP_PCT", 0.0)
     app_env: str = field(default_factory=lambda: os.getenv("BOT_ENV", os.getenv("APP_ENV", os.getenv("ENV", "dev"))))
 
     dependency_profile: str = _setting("DEPENDENCY_PROFILE", "Light")
     tg_admin_chat_id: int = _setting("TG_ADMIN_CHAT_ID", 0)
     tg_channel_id: int = _setting("TG_CHANNEL_ID", 0)
     tg_mirror_enabled: bool = _setting("TG_MIRROR_ENABLED", False)
+    paper_database_url: str = _setting("PAPER_DATABASE_URL", "", secret=True)
+    paper_only: bool = _setting("PAPER_ONLY", False)
+    paper_bootstrap: bool = _setting("PAPER_BOOTSTRAP", False)
+    paper_seed: str = _setting("PAPER_SEED", "", secret=True)
+    paper_stale_seconds: int = _setting("PAPER_STALE_SECONDS", 120)
+    paper_initial_capital_from: float = _setting("PAPER_INITIAL_CAPITAL_FROM", 0.0)
 
     def __post_init__(self) -> None:
+        # La instalación de Railway y toda sesión persistente son exclusivamente simuladas.
+        if (
+            self.paper_only
+            or self.paper_database_url
+            or os.getenv("RAILWAY_PROJECT_ID")
+            or os.getenv("RAILWAY_SERVICE_ID")
+        ):
+            self.paper_only = True
+            self.execute_orders = False
+            self.bybit_api_key = self.bybit_api_secret = ""
+            self.use_fake_capital_when_dry = True
+            self.tg_mirror_enabled = False
+        if self.paper_stale_seconds < 30:
+            raise ValueError("PAPER_STALE_SECONDS debe ser al menos 30")
         profiles = {name.lower(): name for name in DEPENDENCY_PROFILES}
         if self.dependency_profile.lower() not in profiles:
             raise ValueError(f"DEPENDENCY_PROFILE debe ser uno de {', '.join(DEPENDENCY_PROFILES)}")
@@ -171,6 +196,11 @@ class Config:
             raise ValueError("TG_ADMIN_CHAT_ID debe ser 0 o el ID positivo de un chat privado")
         if self.trailing_type not in {"percent", "chandelier"}:
             raise ValueError("TRAILING_TYPE debe ser percent o chandelier")
+        self.exit_mode = self.exit_mode.strip().lower()
+        if self.exit_mode not in exits.MODES:
+            raise ValueError(f"EXIT_MODE debe ser uno de {', '.join(exits.MODES)}")
+        if not 0 < self.exit_tight_atr <= self.exit_stop_atr:
+            raise ValueError("EXIT_TIGHT_ATR debe ser positivo y no superar EXIT_STOP_ATR")
         if self.market not in {"spot", "linear", "inverse"}:
             raise ValueError("MARKET debe ser spot, linear o inverse")
         if self.trade_direction not in {"BUY", "SELL", "BOTH"}:
@@ -193,6 +223,10 @@ class Config:
         for name, value in vars(self).items():
             if isinstance(value, float) and (not math.isfinite(value) or value < 0):
                 raise ValueError(f"{name.upper()} debe ser finito y no negativo")
+        if self.fee_rate_linear >= 1:
+            raise ValueError("FEE_RATE_LINEAR debe ser una fracción inferior a 1")
+        if self.native_stop_pct > 0.2:
+            raise ValueError("NATIVE_STOP_PCT debe ser una fracción de 0 a 0.2")
         if self.futures_leverage > 125:
             raise ValueError("FUTURES_LEVERAGE no puede superar 125")
         if not 0 <= self.order_pct <= 1:
@@ -215,8 +249,22 @@ class Config:
             raise ValueError("SYMBOLS requiere al menos un símbolo")
         self.symbols = tuple(self.symbols_by_tf)
 
+    def native_stop_blocker(self) -> str | None:
+        """Explica por qué no se coloca el stop de respaldo en Bybit."""
+        if not self.native_stop_pct:
+            return "NATIVE_STOP_PCT es 0"
+        if self.market != "linear":
+            return "solo se admite en futuros lineales"
+        if not self.execute_orders:
+            return "las órdenes están desactivadas"
+        if not self.auto_open_positions:
+            return "AUTO_OPEN_POSITIONS=0 no registra ningún stop que seguir"
+        return None
+
     def execution_blocker(self) -> str | None:
         """Explica qué falta para iniciar la ejecución privada solicitada."""
+        if self.paper_only or self.paper_database_url:
+            return "la ejecución está bloqueada en esta simulación"
         if not self.bybit_api_key.strip() or not self.bybit_api_secret.strip():
             return "faltan BYBIT_API_KEY y/o BYBIT_API_SECRET"
         if self.market not in {"spot", "linear"}:

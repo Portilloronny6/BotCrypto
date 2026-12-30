@@ -4,6 +4,9 @@ import math
 from decimal import Decimal
 from typing import Any
 
+# Tipos de ejecución que cambian el inventario. Los demás son financiación o ajustes contables.
+TRADES = frozenset({"Trade", "AdlTrade", "BustTrade"})
+
 
 def quote_fees(symbol: str, price: float, fees: dict) -> tuple[float | None, float]:
     """Convierte comisiones del par a moneda cotizada y conserva las cobradas en base."""
@@ -34,7 +37,7 @@ def record_fill(cache: dict[str, dict[str, Any]], row: dict) -> dict | None:
     oid = str(row.get("orderId") or "")
     eid = str(row.get("execId") or "")
     symbol = str(row.get("symbol") or "").upper()
-    if not oid or not eid or not symbol or row.get("execType", "Trade") not in {"Trade", "AdlTrade", "BustTrade"}:
+    if not oid or not eid or not symbol or row.get("execType", "Trade") not in TRADES:
         return None
     try:
         qty = float(row["execQty"])
@@ -75,6 +78,43 @@ def record_fill(cache: dict[str, dict[str, Any]], row: dict) -> dict | None:
     elif flag in {"0", "false"}:
         rec["taker"] += 1
     return rec
+
+
+def _cause(row: dict) -> str:
+    """Quién cerró, según los campos que Bybit añade a las órdenes que no envía el usuario."""
+    kind, created = row.get("execType"), str(row.get("createType") or "")
+    if kind == "BustTrade" or created.startswith(("CreateByLiq", "CreateByTakeOver")):
+        return "BYBIT_LIQUIDATION"
+    if kind == "AdlTrade" or created.startswith("CreateByAdl"):
+        return "BYBIT_ADL"
+    if row.get("stopOrderType") == "StopLoss" or created == "CreateByStopLoss":
+        return "BYBIT_STOP"
+    return "EXTERNAL_FILL"
+
+
+def reduction(row: dict, market: str) -> dict | None:
+    """Parte de una ejecución que cerró posición. Una orden que además invierte el lado solo cuenta hasta cero."""
+    if not row.get("orderId") or not row.get("execId") or row.get("execType", "Trade") not in TRADES:
+        return None
+    try:
+        qty, price = float(row["execQty"]), float(row["execPrice"])
+        closed = float(row["closedSize"]) if market == "linear" and row.get("closedSize") else qty
+        at = int(row.get("execTime") or 0)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) and v > 0 for v in (qty, price)) or not math.isfinite(closed) or closed < 0:
+        return None
+    part = min(qty, closed)
+    fee, _ = quote_fees(str(row.get("symbol")), price, {row.get("feeCurrency") or "": row.get("execFee")})
+    return {
+        "id": str(row["execId"]),
+        "order_id": str(row["orderId"]),
+        "qty": part,
+        "price": price,
+        "fee": None if fee is None else fee * part / qty,
+        "at": at,
+        "reason": _cause(row),
+    }
 
 
 def liquidity(record: dict) -> str | None:

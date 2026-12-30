@@ -16,6 +16,12 @@ annotated-types==0.9.0
     # via pydantic
 attrs==26.1.0
     # via aiohttp
+boto3==1.45.10
+    # via botcrypto
+botocore==1.45.10
+    # via
+    #   boto3
+    #   s3transfer
 certifi==2026.11.20
     # via
     #   aiogram
@@ -37,6 +43,10 @@ idna==3.22
     # via
     #   requests
     #   yarl
+jmespath==1.1.0
+    # via
+    #   boto3
+    #   botocore
 kiwisolver==1.5.1
     # via matplotlib
 magic-filter==1.0.12
@@ -62,6 +72,10 @@ propcache==0.5.4
     # via
     #   aiohttp
     #   yarl
+psycopg==3.3.11
+    # via botcrypto
+psycopg-binary==3.3.11 ; implementation_name != 'pypy'
+    # via psycopg
 pybit==5.18.1
     # via botcrypto
 pycryptodome==4.8.1
@@ -73,25 +87,34 @@ pydantic-core==2.50.5
 pyparsing==3.3.4
     # via matplotlib
 python-dateutil==4.0.0
-    # via matplotlib
+    # via
+    #   botocore
+    #   matplotlib
 python-dotenv==1.2.5
     # via botcrypto
 requests==2.34.2
     # via pybit
+s3transfer==0.19.5
+    # via boto3
 typing-extensions==4.16.0
     # via
     #   aiogram
     #   aiohttp
     #   aiosignal
+    #   psycopg
     #   pydantic
     #   pydantic-core
     #   typing-inspection
 typing-inspection==0.4.5
     # via pydantic
 tzdata==2026.6
-    # via python-dateutil
+    # via
+    #   psycopg
+    #   python-dateutil
 urllib3==2.8.1
-    # via requests
+    # via
+    #   botocore
+    #   requests
 websocket-client==1.9.2
     # via pybit
 websockets==17.4

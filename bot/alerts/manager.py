@@ -83,6 +83,13 @@ class AlertManager:
             out.extend(lst)
         return out
 
+    async def restore_rule(self, rule: AlertRule) -> None:
+        """Conserva el ancla, el identificador y el último aviso al reiniciar."""
+        if rule.symbol not in self.allowed or rule.kind not in {"percent", "absolute"}:
+            raise ValueError("Alerta guardada no disponible")
+        self.rules_by_chat.setdefault(rule.chat_id, {}).setdefault(rule.symbol, []).append(rule)
+        await self._retain(rule.symbol)
+
     async def _retain(self, sym: str):
         """Incrementa el uso del símbolo y solicita su stream si es necesario."""
         sym = sym.upper()
@@ -210,11 +217,12 @@ class AlertManager:
             for _ in rules:
                 await self._release(sym)
 
-    async def on_price(self, symbol: str, price: float):
+    async def on_price(self, symbol: str, price: float) -> bool:
         """Evalúa reglas activas cuando llega un nuevo precio para un símbolo."""
         sym = symbol.upper()
         if not math.isfinite(price) or price <= 0:
-            return
+            return False
+        changed = False
         now = time.time()
         prev = self._last_price.get(sym)
         self._last_price[sym] = price
@@ -223,13 +231,17 @@ class AlertManager:
                 rules = by_sym.get(sym) or []
                 for r in list(rules):
                     try:
+                        before = (r.anchor_price, r.last_triggered_at)
                         if r.kind == "percent":
                             await self._check_percent(r, price, now)
                         else:
                             await self._check_absolute(r, prev, price, now)
+                        if before != (r.anchor_price, r.last_triggered_at):
+                            changed = True
                     except Exception:
                         # evitar que una regla rompa el resto
                         continue
+        return changed
 
     async def _check_percent(self, r: AlertRule, price: float, now: float):
         """Valida y dispara alertas porcentuales en función del precio actual."""

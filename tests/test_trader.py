@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 from pybit.exceptions import InvalidRequestError
 
-from bot.rest.bybit_trader import BybitTrader
+from bot.rest.bybit_trader import BybitTrader, OrderUncertain
 
 SYMBOL = "BTCUSDT"
 LOT = {"qtyStep": "0.1", "minOrderQty": "0.1", "maxMktOrderQty": "50", "minNotionalValue": "10"}
@@ -77,9 +77,10 @@ def test_never_retry_uncertain_market_request(trader):
     api = trader._http
     api.get_positions.return_value = page(LONG)
     api.place_order.side_effect = TimeoutError()
-    with pytest.raises(TimeoutError):
+    with pytest.raises(OrderUncertain) as error:
         trader.place_reduce_only_market(SYMBOL, "SELL", 1)
     api.place_order.assert_called_once()
+    assert error.value.link_id == api.place_order.call_args.kwargs["orderLinkId"]
 
 
 def test_explicit_reduce_rejection_rechecks_size(trader):
@@ -138,6 +139,7 @@ def test_spot_sell_caps_inventory_without_mutating_active_market(trader):
 
 def test_order_lookup_and_wallet(trader):
     api = trader._http
+    api.get_open_orders.return_value = page()
     api.get_order_history.return_value = page({"orderId": "another"}, {"orderId": "id", "orderStatus": "Filled"})
     assert trader.get_order_status(SYMBOL, "spot", "id")["orderStatus"] == "Filled"
     api.get_wallet_balance.return_value = page({"totalEquity": "55", "totalAvailableBalance": "44"})

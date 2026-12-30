@@ -18,4 +18,4 @@ COPY bot/ bot/
 COPY profit.png lost.png ./
 USER botcrypto
 RUN python -m bot --check
-CMD ["python", "-m", "bot"]
+CMD ["python", "-m", "bot", "--paper-service"]

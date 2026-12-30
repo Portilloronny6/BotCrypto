@@ -15,6 +15,9 @@ from bot.ws.bybit import BYBIT_WS_BASE
 
 log = logging.getLogger(__name__)
 Callback = Callable[[dict], Awaitable[None]]
+QUEUE_LIMIT = 256
+ACK_TIMEOUT = 10.0
+RETRY_DELAYS = (2.0, 5.0, 15.0, 60.0)
 
 
 class PublicMux(WSWorker):
@@ -39,7 +42,10 @@ class PublicMux(WSWorker):
         self._callbacks: dict[str, list[Callback]] = {}
         self._queues: dict[str, asyncio.Queue] = {}
         self._consumers: dict[str, asyncio.Task] = {}
-        self._pending: dict[str, str] = {}
+        # Solicitudes sin acuse, con la hora de envío, y tópicos rechazados con su siguiente intento.
+        self._pending: dict[str, tuple[str, float]] = {}
+        self._retries: dict[str, tuple[float, int]] = {}
+        self._dropped: dict[str, int] = {}
         self._confirmed: set[str] = set()
         self._ids = count()
         self._last: dict[str, float] = {}
@@ -49,12 +55,13 @@ class PublicMux(WSWorker):
     async def _send(self, ws: ClientConnection, topic: str, op: str) -> None:
         req_id = str(next(self._ids))
         if op == "subscribe":
-            self._pending[req_id] = topic
+            self._pending[req_id] = (topic, time.monotonic())
         await ws.send(json.dumps({"op": op, "args": [topic], "req_id": req_id}))
 
     async def on_connect(self, ws: ClientConnection) -> None:
         async with self._lock:
             self._pending.clear()
+            self._retries.clear()
             self._confirmed.clear()
             self._last.clear()
             self._tickers.clear()
@@ -68,7 +75,7 @@ class PublicMux(WSWorker):
                     self._callbacks[topic].append(callback)
                 return
             self._callbacks[topic] = [callback]
-            self._queues[topic] = asyncio.Queue(maxsize=256)
+            self._queues[topic] = asyncio.Queue()
             self._consumers[topic] = asyncio.create_task(self._consume(topic), name=f"bybit:{topic}")
             if self._runner is None or self._runner.done():
                 self._stop.clear()
@@ -93,14 +100,13 @@ class PublicMux(WSWorker):
             self._last.pop(topic, None)
             self._messages.pop(topic, None)
             self._tickers.pop(topic, None)
-            # Desbloquear también al lector común si esperaba espacio en la cola.
+            self._retries.pop(topic, None)
+            self._dropped.pop(topic, None)
             queue = self._queues.pop(topic)
             while not queue.empty():
                 queue.get_nowait()
                 queue.task_done()
-            for request, name in list(self._pending.items()):
-                if name == topic:
-                    del self._pending[request]
+            self._forget_requests(topic)
             task = self._consumers.pop(topic)
             if task is not asyncio.current_task():
                 task.cancel()
@@ -125,6 +131,44 @@ class PublicMux(WSWorker):
         for topic in list(self._callbacks):
             await self.unsubscribe(topic)
 
+    def has_failed_task(self) -> bool:
+        return bool(self._callbacks) and (
+            self._runner is None or self._runner.done() or any(task.done() for task in self._consumers.values())
+        )
+
+    def _forget_requests(self, topic: str) -> None:
+        self._pending = {k: v for k, v in self._pending.items() if v[0] != topic}
+
+    def expects_data(self) -> bool:
+        return any(topic.startswith("tickers.") and topic in self._confirmed for topic in self._callbacks)
+
+    async def maintain(self, ws: ClientConnection, now: float) -> None:
+        """Repite las suscripciones rechazadas o sin acuse. Sin esto un canal quedaba mudo hasta reconectar."""
+        late = {topic for topic, sent in self._pending.values() if now - sent >= ACK_TIMEOUT}
+        due = {topic for topic, (at, _) in self._retries.items() if now >= at}
+        for topic in sorted(late | due):
+            self._forget_requests(topic)
+            if topic in self._callbacks and topic not in self._confirmed:
+                if topic in self._retries:
+                    self._retries[topic] = (float("inf"), self._retries[topic][1])
+                await self._send(ws, topic, "subscribe")
+
+    async def refresh(self, topics: set[str]) -> None:
+        """Vuelve a pedir solo los canales mudos sin cortar los demás."""
+        async with self._lock:
+            ws = self._ws
+            if not self.is_connected() or ws is None:
+                return  # El bucle general de reconexión ya lo está tratando.
+            for topic in sorted(topics.intersection(self._callbacks)):
+                self._confirmed.discard(topic)
+                self._tickers.pop(topic, None)
+                self._forget_requests(topic)
+                try:
+                    await self._send(ws, topic, "unsubscribe")
+                    await self._send(ws, topic, "subscribe")
+                except ConnectionClosed:
+                    return
+
     async def _consume(self, topic: str) -> None:
         queue = self._queues[topic]
         while self._queues.get(topic) is queue:
@@ -138,13 +182,54 @@ class PublicMux(WSWorker):
             finally:
                 queue.task_done()
 
+    def _acknowledge(self, message: dict) -> None:
+        topic, _ = self._pending.pop(str(message.get("req_id")), (None, 0.0))
+        if topic not in self._callbacks:
+            return
+        reason = str(message.get("ret_msg") or "")
+        if message.get("success") is not False or "already subscribed" in reason.lower():
+            if not self.expects_data():
+                # El silencio anterior al primer ticker era normal y no cuenta.
+                self.last_data_at = time.monotonic()
+            self._confirmed.add(topic)
+            self._retries.pop(topic, None)
+            return
+        tries = self._retries.get(topic, (0.0, 0))[1]
+        delay = RETRY_DELAYS[min(tries, len(RETRY_DELAYS) - 1)]
+        self._retries[topic] = (time.monotonic() + delay, tries + 1)
+        # Un símbolo inexistente se repetiría cada minuto. Basta con avisar una vez.
+        log.log(logging.DEBUG if tries else logging.WARNING, "Bybit rechazó %s: %s", topic, reason)
+
+    def _enqueue(self, topic: str, message: dict) -> None:
+        """El lector común nunca espera. Un tópico lento solo se retrasa a sí mismo."""
+        queue = self._queues[topic]
+        if topic.startswith("tickers."):
+            # Cada mensaje ya contiene el estado completo. Un precio antiguo no debe decidir una salida.
+            while queue.qsize() >= 2:
+                queue.get_nowait()
+                queue.task_done()
+        elif queue.qsize() >= QUEUE_LIMIT and not self._closes_bar(topic, message):
+            if topic.startswith("kline."):
+                return  # La vela en curso se repite. Solo es imprescindible su cierre.
+            queue.get_nowait()
+            queue.task_done()
+            self._dropped[topic] = self._dropped.get(topic, 0) + 1
+            if self._dropped[topic] == 1:
+                log.warning("%s acumula retraso. Se descartan los mensajes más antiguos.", topic)
+        queue.put_nowait(message)
+
+    @staticmethod
+    def _closes_bar(topic: str, message: dict) -> bool:
+        rows = message.get("data")
+        return (
+            topic.startswith("kline.")
+            and isinstance(rows, list)
+            and any(isinstance(row, dict) and row.get("confirm") is True for row in rows)
+        )
+
     async def on_message(self, message: dict) -> None:
         if message.get("op") == "subscribe":
-            topic = self._pending.pop(str(message.get("req_id")), None)
-            if message.get("success") is False:
-                log.warning("Bybit rechazó %s: %s", topic, message.get("ret_msg"))
-            elif topic in self._callbacks:
-                self._confirmed.add(topic)
+            self._acknowledge(message)
             return
         topic = message.get("topic")
         if not isinstance(topic, str) or topic not in self._queues:
@@ -157,7 +242,7 @@ class PublicMux(WSWorker):
             if message.get("type") == "delta":
                 message = {**message, "data": {**self._tickers.get(topic, {}), **message["data"]}}
             self._tickers[topic] = message["data"]
-        await self._queues[topic].put(message)
+        self._enqueue(topic, message)
 
     def get_topic_status(self, topic: str, stale_limit: float = 40) -> dict:
         status = self.get_status()
@@ -175,6 +260,10 @@ class PublicMux(WSWorker):
             "last_message_ago": age,
             "messages": self._messages.get(topic, 0),
         }
+
+    def ticker(self, topic: str) -> dict | None:
+        """Último estado recibido, aunque quien procesa el tópico vaya retrasado."""
+        return self._tickers.get(topic)
 
 
 class TopicWorker:

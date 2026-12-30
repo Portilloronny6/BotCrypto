@@ -29,6 +29,7 @@ class Market:
     offsets: np.ndarray
     filters: np.ndarray
     lots: tuple[dict, ...] = ()
+    start: int = START  # Inicio UTC de la primera columna de cierres diarios.
 
 
 def read_market(market, symbols=SYMBOLS):
@@ -306,7 +307,9 @@ def account(
         raise ValueError("Se requieren días UTC completos")
     if len(trades) and (trades[:, ENTER].min() < start or trades[:, EXIT].max() >= stop):
         raise ValueError("Operación fuera del período")
-    prices = market.closes[:, (start - START) // DAY : (stop - START) // DAY]
+    if market.start % DAY or start < market.start:
+        raise ValueError("El calendario de precios no cubre el inicio")
+    prices = market.closes[:, (start - market.start) // DAY : (stop - market.start) // DAY]
     if prices.shape[1] != days:
         raise ValueError("Faltan cierres diarios")
     if spot_min and (funding or leverage != 1):
