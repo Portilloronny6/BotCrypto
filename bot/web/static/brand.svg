@@ -1,7 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40" fill="none">
-  <path d="M5 11 20 2l15 9v17l-15 9-15-9z" fill="#102f2e" />
-  <path d="M4.5 26.5v-15L20 2.8 35 11.5v3L20 6 7.3 13.2V25z" fill="#43efbc"/>
-  <path d="M35 13.5v15L20 37.2 4.5 28.5v-3L20 34l12.3-7.2V15z" fill="#1dd6ac"/>
-  <path d="M12.5 17v6m7.5-11v16m7-12v7" stroke="#62f7c7" stroke-width="1.6" stroke-linecap="round"/>
-  <path d="M12.5 19v2m7.5-5v8m7-6v3" stroke="#39e5af" stroke-width="4" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
+  <title>CryptoPortillo</title>
+  <style>
+    @media (prefers-color-scheme: light) {
+      #jade stop:first-child { stop-color: #0bb597 }
+      #jade stop:nth-child(2) { stop-color: #079979 }
+      #jade stop:last-child { stop-color: #007775 }
+      #ice stop:first-child { stop-color: #0c5d5e }
+      #ice stop:nth-child(2) { stop-color: #0a424e }
+      #ice stop:last-child { stop-color: #0e2438 }
+      #fold stop:first-child { stop-color: #099c7c }
+      #fold stop:last-child { stop-color: #096259 }
+      #tail stop:first-child { stop-color: #097e74 }
+      #tail stop:last-child { stop-color: #104e60 }
+    }
+  </style>
+  <defs>
+    <linearGradient id="jade" x2=".35" y2="1">
+      <stop stop-color="#83ffce"/>
+      <stop offset=".48" stop-color="#42e8b1"/>
+      <stop offset="1" stop-color="#0cc8a2"/>
+    </linearGradient>
+    <linearGradient id="ice" x1=".2" x2=".8" y2="1">
+      <stop stop-color="#f2fffc"/>
+      <stop offset=".54" stop-color="#c1ffec"/>
+      <stop offset="1" stop-color="#6bf4d1"/>
+    </linearGradient>
+    <linearGradient id="fold" x2="1" y2=".6">
+      <stop stop-color="#59f7bd"/>
+      <stop offset="1" stop-color="#009e94"/>
+    </linearGradient>
+    <linearGradient id="tail" x2="0" y2="1">
+      <stop stop-color="#28e7c4"/>
+      <stop offset="1" stop-color="#0495a0"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#jade)" d="M81.5 16.4 64.5 26.2 60 23.6 28.5 41.8V78.2L42.5 86.3V106L11.5 88V32L60 4Z"/>
+  <path fill="url(#fold)" d="M11.5 32 28.5 41.8V78.2L11.5 88Z"/>
+  <path fill="url(#tail)" d="M28.5 78.2 42.5 86.3V106L11.5 88Z"/>
+  <path fill="url(#ice)" d="M51.5 111.1V45.3L91.5 22.2 108.5 32V66.5L77.5 84.4V64.8L91.5 56.7V41.8L68.5 55.1V111.1L60 116Z"/>
+  <path fill="url(#jade)" d="M91.5 41.8 108.5 32V66.5L77.5 84.4V64.8L91.5 56.7Z"/>
+  <path fill="url(#ice)" d="M37.9 43H42.1V50H46V70H42.1V77H37.9V70H34V50H37.9Z"/>
 </svg>

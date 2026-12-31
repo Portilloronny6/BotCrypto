@@ -115,6 +115,7 @@ bot.log
 *.png
 !/profit.png
 !/lost.png
+!/output/branding/*.png
 *.jpg
 *.jpeg
 charts/
@@ -129,4 +130,5 @@ Thumbs.db
 !.env.example
 /tmp/pdfs/
 /output/backtest/
+/output/branding/*.zip
 /output/pdf/BotCrypto-Bybit*.pdf

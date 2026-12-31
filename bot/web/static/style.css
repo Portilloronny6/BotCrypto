@@ -387,6 +387,9 @@ time,
   gap: 8px;
   white-space: nowrap;
 }
+.wordmark span {
+  color: var(--accent);
+}
 .topbar .divider {
   margin: 0 10px;
 }
