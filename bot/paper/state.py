@@ -68,12 +68,15 @@ def strategy_state(strategy: StrategyRT) -> dict:
         "values": {k: getattr(strategy, k) for k in FLAGS},
         "indicators": {k: asdict(getattr(strategy, k)) for k in INDICATORS},
         "history": {k: list(getattr(strategy, k)) for k in HISTORY},
+        **({"chart": [list(sample) for sample in strategy.chart_history]} if strategy.chart_history else {}),
         "lazybear": {k: list(getattr(strategy.lb, k)) for k in LB_HISTORY},
     }
 
 
-def restore_strategy(symbol: str, tf: str, state: dict) -> StrategyRT:
-    strategy = StrategyRT(symbol, tf, chandelier_period=state["indicators"]["chandelier_atr"]["period"])
+def restore_strategy(symbol: str, tf: str, state: dict, *, collect_chart: bool = False) -> StrategyRT:
+    strategy = StrategyRT(
+        symbol, tf, chandelier_period=state["indicators"]["chandelier_atr"]["period"], collect_chart=collect_chart
+    )
     for k in FLAGS:
         # Una sesión guardada por una versión anterior no conoce los campos nuevos.
         setattr(strategy, k, state["values"].get(k, getattr(strategy, k)))
@@ -83,6 +86,9 @@ def restore_strategy(symbol: str, tf: str, state: dict) -> StrategyRT:
             setattr(indicator, field, state["indicators"][k][field])
     for k in HISTORY:
         getattr(strategy, k).extend(state["history"][k])
+    # Las copias anteriores al monitor todavía no incluían estos tres valores.
+    if collect_chart:
+        strategy.chart_history.extend((t, opening, lb) for t, opening, lb in state.get("chart", ()))
     for k in LB_HISTORY:
         getattr(strategy.lb, k).extend(state["lazybear"][k])
     return strategy

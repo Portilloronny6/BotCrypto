@@ -142,6 +142,35 @@ async def fetch_ohlcv(
     end_ms: int | None = None,
 ) -> list[dict[str, Any]]:
     """Devuelve hasta limit velas cerradas, sin duplicados y de antigua a reciente."""
+    return await _klines(category, symbol, interval, limit, testnet, session, end_ms, chart=False)
+
+
+async def fetch_chart(
+    category: str, symbol: str, interval: str, *, testnet: bool, session: aiohttp.ClientSession
+) -> list[dict[str, Any]]:
+    """Solo para visualización. Incluye la vela abierta y el volumen sin alterar el histórico de señales."""
+    return await _klines(category, symbol, interval, 500, testnet, session, None, chart=True)
+
+
+def volume(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+async def _klines(
+    category: str,
+    symbol: str,
+    interval: str,
+    limit: int,
+    testnet: bool,
+    session: aiohttp.ClientSession | None,
+    end_ms: int | None,
+    *,
+    chart: bool,
+) -> list[dict[str, Any]]:
     if not 1 <= limit <= 1000:
         raise ValueError("limit debe estar entre 1 y 1000")
     interval = str(interval)
@@ -170,7 +199,7 @@ async def fetch_ohlcv(
                 continue
             open_price, high, low, close = map(float, prices)
             end = candle_end_ms(start, interval)
-            if start < 0 or end >= server_ms or not valid_ohlc(open_price, high, low, close):
+            if start < 0 or (start if chart else end) >= server_ms or not valid_ohlc(open_price, high, low, close):
                 continue
         except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError):
             continue
@@ -184,6 +213,9 @@ async def fetch_ohlcv(
             "low": low,
             "close": close,
         }
+        if chart:
+            amount = row.get("volume") if isinstance(row, dict) else row[5] if len(row) > 5 else None
+            candles[start].update(volume=volume(amount), confirmed=end < server_ms)
     return [candles[t] for t in sorted(candles)[-limit:]]
 
 

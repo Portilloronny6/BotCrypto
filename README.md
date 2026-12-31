@@ -39,6 +39,7 @@ En PowerShell puedes crear el entorno con `py -3.14 -m venv .venv` y activarlo c
 | --- | --- |
 | `python -m bot --check` | Valida configuración y versiones, y procesa 200 velas sintéticas. No abre conexiones ni comprueba si las claves son válidas. |
 | `python -m bot --paper` | Usa datos públicos. Fuerza consola, deshabilita órdenes, claves privadas y Telegram para ese proceso. Respeta la red indicada por `BYBIT_TESTNET`. |
+| `python -m bot --paper --web` | Inicia una simulación local con [monitor de solo lectura](http://127.0.0.1:8765). Tiene su propia cartera en memoria. |
 | `python -m bot --paper-service` | Simulación persistente con Telegram privado y PostgreSQL. Bloquea órdenes reales. |
 | `python -m bot` | Utiliza la configuración completa. Con token inicia Telegram bajo demanda. Sin token sigue los símbolos configurados en consola. Puede enviar órdenes si las habilitaste. |
 
@@ -52,6 +53,57 @@ BYBIT_TESTNET=1 BOT_ENV=dev MARKET=spot SYMBOLS=BTCUSDT TIMEFRAMES=1m,15m,1h \
 ```
 
 Verás mensajes de carga del histórico y precios. Los mensajes `[MARKET]` aparecen al cierre de una vela. Una entrada depende de las condiciones de la estrategia y puede tardar. El intervalo de 1 minuto de este ejemplo sirve para comprobar la recepción de datos.
+
+## Monitor web y Mini App de Telegram
+
+En el chat privado del administrador pulsa **Monitor** o envía `/monitor` para abrir **CryptoPortillo**. En la simulación persistente solo la cuenta configurada en `TG_ADMIN_CHAT_ID` puede usar los comandos del bot y entrar desde Telegram.
+
+Para ver el panel en una pantalla grande, abre el engranaje de la Mini App y pulsa **Vincular navegador**. Abre la dirección que aparece e introduce el código en ese equipo. El código caduca en 90 segundos y se puede usar una sola vez. Mantén el código en privado. Cada navegador puede explorar su propio gráfico, pero todos los dispositivos vinculados tienen acceso de lectura a los mismos planes, operaciones y mensajes de la simulación.
+
+| Vista | Qué puedes consultar |
+| --- | --- |
+| Gráfico | Velas y volumen de Bybit, escala lineal o logarítmica, EMA 10 y 55, LazyBear, ADX 14 y ATR 14. Toca el icono de indicadores para configurar las series y las marcas de entrada, salida, TP y stop. |
+| Mercados | Pares disponibles en la red del bot, precio y cambio de 24 h. La minigráfica usa los últimos cierres del plan. El filtro muestra los pares en seguimiento. |
+| Bot y planes | Perfil, intervalo de entrada, confirmaciones, régimen, fuerza de tendencia y condiciones de la última vela cerrada. La condición de un intervalo por sí sola no determina la entrada. |
+| Operaciones | Posiciones abiertas y sus detalles, saldo simulado si corresponde y hasta 100 cierres. El PnL abierto es bruto sobre la cantidad restante. El resultado del cierre es neto. La simulación de futuros usa el precio de marca. |
+| Telegram | Hasta 200 envíos y ediciones confirmados desde la activación del monitor, con búsqueda por texto o símbolo. Incluye texto, pies de foto y tipo de adjunto. Los mensajes anteriores a la captura y los archivos adjuntos quedan fuera del registro. |
+
+Para estirar las velas, arrastra los números del eje derecho hacia arriba. Arrástralos hacia abajo para comprimirlas. Un doble toque o doble clic en ese eje recupera la escala automática sin cambiar el intervalo de tiempo visible. Funciona en escala lineal y logarítmica.
+
+El monitor se abre en una posición o en un plan activo si lo hay. **Solo consulta** indica que el bot no sigue esa combinación de par e intervalo. Puedes explorar otros intervalos sin cambiar la estrategia. Las horas están en UTC. La vela en formación cambia en directo y los indicadores avanzan al cierre. El panel usa una ventana de hasta 500 cierres y da prioridad a las últimas 200 muestras del motor cuando están disponibles. El resto se calcula con los mismos indicadores. Si faltan velas, se indica el retraso y se vuelve a consultar Bybit.
+
+Las pantallas que muestran el mismo par e intervalo comparten la suscripción. Tras la primera carga se envían solo los precios y las velas que cambian. Al cambiar de intervalo o recuperar la conexión se vuelve a enviar la serie completa. Cuando se cierra la última pantalla se liberan las suscripciones adicionales del monitor.
+
+La página envía una señal mínima cada 2 segundos porque algunas VPN dejan mudas las conexiones que solo escuchan. Si aun así pasan unos 6 segundos sin datos, abre otra conexión y muestra **Reconectando**.
+
+### Activación
+
+En local ejecuta `uv run --locked python -m bot --paper --web` y abre [127.0.0.1:8765](http://127.0.0.1:8765). Para observar un proceso existente, habilita `WEB_ENABLED=1` al arrancar **ese mismo proceso**. La opción `--web` también lo habilita para un solo arranque y conserva los permisos de ejecución del modo elegido. Evita arrancar otra instancia con el mismo token de Telegram.
+
+En el servicio privado de [Railway](#railway-con-precios-reales-y-simulación-privada), configura un [dominio HTTPS del bot](https://docs.railway.com/cli/domain) apuntando al puerto 8765. Conserva la configuración de simulación, la base privada y la comprobación de salud por comando. Añade estas variables al servicio del bot y sustituye el dominio de ejemplo por el tuyo.
+
+```dotenv
+WEB_ENABLED=1
+WEB_HOST=0.0.0.0
+WEB_PORT=8765
+TELEGRAM_WEBAPP_URL=https://tu-servicio.up.railway.app
+WEB_PASSWORD=
+```
+
+La aplicación instala el [botón de menú de Telegram](https://core.telegram.org/bots/webapps#launching-mini-apps-from-the-menu-button) solo para `TG_ADMIN_CHAT_ID`. Si falla la configuración del menú, el comando `/monitor` ofrece un botón alternativo. Telegram conserva el menú al apagar el servicio. Si retiras la Mini App, restablece el botón del chat antes de liberar el dominio.
+
+- Usa el origen HTTPS sin rutas ni parámetros. Si usas otro proxy, debe admitir WebSocket en `/api/live`. Mantén PostgreSQL fuera del acceso público.
+- La Mini App comprueba en el servidor los [datos firmados por Telegram](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app), su antigüedad y la identidad del administrador. Las sesiones viven en memoria hasta 12 horas. Al recargar el navegador o reiniciar el servicio puede hacer falta vincularlo de nuevo.
+- Con `WEB_PASSWORD` vacía, el navegador remoto necesita un código de la Mini App. Si habilitas una contraseña adicional, usa una clave exclusiva de al menos 24 caracteres. En modo local, la dirección de bucle local permite consultar sin contraseña desde el equipo.
+- En el servicio persistente, el registro de mensajes se conserva en la tabla auxiliar `web_telegram`, separada del historial de operaciones. Las copias de la simulación no incluyen esta tabla. Si falla la escritura, el panel conserva una ventana en memoria. En un bot compartido sin administrador, las carteras y los mensajes privados se ocultan.
+
+Los gráficos usan [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/). La biblioteca, las fuentes y los iconos se sirven desde el propio proyecto. Consulta los [avisos de licencia](bot/web/static/vendor/NOTICE.txt).
+
+### Si la pantalla se queda cargando
+
+1. Abre el dominio HTTPS en el navegador. Debe mostrar el formulario de acceso, sin los datos de la cuenta. Si ni siquiera aparece y Railway no registra una petición a `/`, prueba la misma dirección desde otra red. Comprueba el dominio, el puerto y si el problema se limita a una conexión o VPN.
+2. Si Telegram muestra un aviso de sesión caducada, cierra la Mini App y vuelve a entrar desde **Monitor** en el chat privado del administrador. El navegador externo necesita su propio código. No compartas el código ni la dirección completa de una sesión de Telegram.
+3. Si la sesión abre pero no llegan precios, revisa que el proxy permita la conexión WebSocket a `/api/live`. La conexión puede quedar registrada al cerrarse. Si aparece **Datos atrasados**, revisa en `/ws` qué canales de Bybit sigue recibiendo el bot.
 
 ## Configuración
 
@@ -169,7 +221,7 @@ El [contenedor](Dockerfile) usa Python 3.14 y arranca con `python -m bot --paper
 
 ### Primera instalación
 
-1. Crea un servicio PostgreSQL con volumen persistente y un [bucket privado](https://docs.railway.com/storage-buckets) para las copias en el mismo proyecto. Usa la dirección interna de PostgreSQL. No hace falta publicar puertos ni dominios.
+1. Crea un servicio PostgreSQL con volumen persistente y un [bucket privado](https://docs.railway.com/storage-buckets) para las copias en el mismo proyecto. Usa la dirección interna de PostgreSQL. Solo el [monitor opcional](#monitor-web-y-mini-app-de-telegram) necesita un dominio del servicio del bot.
 2. Guarda `TELEGRAM_BOT_TOKEN` y `TG_ADMIN_CHAT_ID` en las variables del servicio. El administrador debe tener un ID positivo y usar su chat privado. Deja vacías las claves de Bybit. Configura [referencias de Railway](https://docs.railway.com/variables) con los nombres de tus recursos. En este ejemplo se llaman `Postgres` y `paper-backups`.
 
 ```dotenv
@@ -305,6 +357,7 @@ La auditoría del 29 de diciembre de 2026 detectó CVE-2026-137940 en Pillow 13.
 ### Dónde está cada parte
 
 - [Entrada y diagnóstico](bot/main.py), [configuración](bot/config.py) y [orquestador](bot/app.py).
+- [Monitor y acceso privado](bot/web/), [interfaz de la Mini App](bot/web/static/) y [pruebas del monitor](tests/test_web.py).
 - [Simulación persistente](bot/paper/), [informes](bot/paper/reports.py) y [recuperación de copias](bot/paper/backup.py).
 - [Datos públicos REST](bot/rest/bybit_rest.py), [órdenes](bot/rest/bybit_trader.py), [ejecuciones](bot/rest/executions.py), [órdenes sin confirmar](bot/rest/recovery.py) y [WebSocket](bot/ws/).
 - [Estrategia](bot/strategy/realtime.py), [indicadores](bot/indicators/), [gestión de posiciones](bot/positions/manager.py), [reglas de salida](bot/positions/exits.py) y [alertas](bot/alerts/).

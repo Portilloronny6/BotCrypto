@@ -104,6 +104,8 @@ class PaperSession:
         """Informes y avisos operativos se envían únicamente al administrador, sin espejo."""
         if self.tg.bot is None:
             async with Bot(self.tg.token) as bot:
+                if self.tg.sent_observer is not None:
+                    bot.session.middleware.register(self.tg.sent_observer)
                 await bot.send_message(self.cid, message, parse_mode="HTML", request_timeout=8)
         else:
             await self.tg.bot.send_message(self.cid, message, parse_mode="HTML", request_timeout=8)
@@ -160,7 +162,7 @@ class PaperSession:
         data = self._strategies.pop(f"{symbol}:{tf}", None)
         if data is None:
             return None
-        return restore_strategy(symbol, tf, data)
+        return restore_strategy(symbol, tf, data, collect_chart=self.app.cfg.web_enabled)
 
     async def resume(self) -> None:
         await resume_streams(self.app, self.tg, self._state)

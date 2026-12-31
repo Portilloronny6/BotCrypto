@@ -15,7 +15,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 from aiogram import Bot, Dispatcher
-from aiogram.types import Update
+from aiogram.types import Message, Update
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
@@ -28,6 +28,8 @@ from bot.paper.market import HOUR, MINUTE, Bar, MissingData, PublicFutures, Quot
 from bot.paper.reports import deliver_due, export_csv, month_bounds, report
 from bot.paper.session import encode
 from bot.paper.state import strategy_state
+from bot.web.journal import LIMIT
+from bot.web.snapshot import snapshot
 from bot.ws.public import PublicMux
 
 PAIR = "BTCUSDT"
@@ -1250,3 +1252,58 @@ async def test_peak_progress_is_saved_without_blocking_ticks(dsn, offline):
                 await asyncio.sleep(0.02)
     finally:
         await stop(app, task)
+
+
+async def test_dashboard_restart_retains_confirmed_messages_and_closed_positions(dsn, offline, unused_tcp_port):
+    cfg = dict(
+        web_enabled=True,
+        web_port=unused_tcp_port,
+        telegram_webapp_url="https://monitor.example.org",
+        order_pct=0.1,
+        exit_mode="classic",
+    )
+    app = simulation(dsn, True, **cfg)
+    first = await boot(app)
+    try:
+        await open_simulated(app)
+        await app._on_tick_price(PAIR, 102.2, None, None)
+        await app._on_tick_price(PAIR, 101.5, None, None)
+        journal = app.dashboard.journal
+        async with asyncio.timeout(5):
+            while not journal.loaded:
+                await asyncio.sleep(0.01)
+        state = snapshot(app, journal)
+        assert len(state["history"]) == 1 and not state["positions"]
+        assert state["bot"]["journalStored"]
+        for i in range(LIMIT + 3):
+            msg = Message.model_validate(
+                dict(
+                    message_id=i + 1,
+                    date=int(time.time()),
+                    text=f"Envío {i} {TOKEN}",
+                    chat={"id": ADMIN, "type": "private"},
+                )
+            )
+            journal._record("Texto", [msg])
+            if i == 2:
+                while journal._pending:
+                    await asyncio.sleep(0.01)
+        assert len(journal.messages) == LIMIT
+    finally:
+        await stop(app, first)
+
+    app = simulation(dsn, **cfg)
+    second = await boot(app)
+    try:
+        journal = app.dashboard.journal
+        async with asyncio.timeout(5):
+            while not journal.loaded:
+                await asyncio.sleep(0.01)
+        assert snapshot(app, journal)["history"] == state["history"]
+        assert len(journal.messages) == LIMIT and journal.messages[0]["text"] == f"Envío {LIMIT + 2} [oculto]"
+        assert journal.messages[-1]["text"] == "Envío 3 [oculto]"
+        async with await psycopg.AsyncConnection.connect(dsn) as conn:
+            assert await (await conn.execute("SELECT COUNT(*) FROM web_telegram")).fetchone() == (LIMIT,)
+        assert not app.cfg.execute_orders and app.paper._restored
+    finally:
+        await stop(app, second)

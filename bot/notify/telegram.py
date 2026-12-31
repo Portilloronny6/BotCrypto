@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.middlewares.base import RequestMiddlewareType
 from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
@@ -33,10 +34,12 @@ from aiogram.types import (
     KeyboardButton,
     LinkPreviewOptions,
     MediaUnion,
+    MenuButtonWebApp,
     Message,
     ReplyKeyboardMarkup,
     ReplyParameters,
     User,
+    WebAppInfo,
 )
 
 from bot.alerts.manager import AlertRule
@@ -127,6 +130,7 @@ class TelegramNotifier:
     paper: "PaperSession | None" = field(default=None, kw_only=True, repr=False)
     admin_chat_id: int = field(default=0, kw_only=True)
     mirror_channel_id: int = field(default=0, kw_only=True)
+    webapp_url: str = field(default="", kw_only=True)
     testnet: bool = field(default=False, kw_only=True)
     get_open_positions: Callable[[int], list[Any]] | None = None
     get_stats: Callable[[int], dict[str, dict[str, Any]]] | None = None
@@ -188,6 +192,7 @@ class TelegramNotifier:
     close_user_position: Callable[[int, str, str, float, int], Awaitable[dict[str, Any]]] | None = None
     chat_ids: set[int] = field(default_factory=set)
     bot: Bot | None = None
+    sent_observer: RequestMiddlewareType | None = field(default=None, repr=False)
     dp: Dispatcher | None = None
     # Tareas internas
     _polling_task: asyncio.Task | None = None
@@ -1038,6 +1043,8 @@ class TelegramNotifier:
     async def start(self):
         """Inicializa bot/dispatcher, registra handlers y lanza el polling."""
         self.bot = Bot(self.token, default=DefaultBotProperties(parse_mode="HTML"))
+        if self.sent_observer is not None:
+            self.bot.session.middleware.register(self.sent_observer)
         self.dp = Dispatcher()
         self.dp.callback_query.filter(_is_message_button)
         if self.admin_chat_id:
@@ -1086,6 +1093,35 @@ class TelegramNotifier:
                 except ValueError as exc:
                     await msg.answer(str(exc))
 
+        if self.webapp_url and self.admin_chat_id:
+            webapp = WebAppInfo(url=self.webapp_url)
+            client = self.bot
+
+            async def install_monitor() -> None:
+                try:
+                    await client.set_chat_menu_button(
+                        chat_id=self.admin_chat_id,
+                        menu_button=MenuButtonWebApp(text="Monitor", web_app=webapp),
+                        request_timeout=5,
+                    )
+                except Exception as exc:
+                    logging.warning("No se pudo fijar el menú de la Mini App (%s). Usa /monitor.", type(exc).__name__)
+
+            if self.post_notice:
+                self.post_notice("miniapp", install_monitor)
+            else:
+                await install_monitor()
+
+            @self.dp.message(Command("monitor"))
+            async def handle_monitor(msg: Message):
+                # El botón inline, igual que el menú, da acceso a initData firmado.
+                await msg.answer(
+                    "<b>CryptoPortillo</b> · Monitor de solo lectura",
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="Abrir monitor", web_app=webapp)]]
+                    ),
+                )
+
         keyboard = ReplyKeyboardMarkup(
             keyboard=[
                 [KeyboardButton(text="🎯 Operar"), KeyboardButton(text="🎛 Modo"), KeyboardButton(text="⚙️ Ajustes")],
@@ -1111,7 +1147,8 @@ class TelegramNotifier:
                 self._recent_subscribed.append((msg.chat.id, self._label_from_message(msg)))
             await msg.answer(
                 "Bienvenido a <b>Bot Portillo</b>\n\n"
-                "🔎 <i>Disclaimer:</i> este bot funciona mejor en temporalidades altas (≥ 4h).",
+                "🔎 <i>Disclaimer:</i> este bot funciona mejor en temporalidades altas (≥ 4h)."
+                + ("\n\nAbre <b>Monitor</b> en el menú o usa /monitor para ver el gráfico." if self.webapp_url else ""),
                 reply_markup=keyboard,
             )
 

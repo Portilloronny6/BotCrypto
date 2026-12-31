@@ -61,6 +61,7 @@ class StrategyRT:
         *,
         strict_entry_lb: bool = False,
         chandelier_period: int = 14,
+        collect_chart: bool = False,
     ):
         """Prepara estado incremental, historiales y banderas de la estrategia."""
         self.symbol = symbol
@@ -81,6 +82,9 @@ class StrategyRT:
         self.ema55_hist = deque(maxlen=200)
         self.atr_hist = deque(maxlen=200)
         self.adx_hist_long = deque(maxlen=200)
+        # Solo faltan la hora, la apertura y LazyBear para reconstruir las velas e
+        # indicadores exactos del bot a partir de las ventanas existentes.
+        self.chart_history: deque[tuple[int, float, float | None]] = deque(maxlen=200 if collect_chart else 0)
         # Estado
         self.prev_close: float | None = None
         self._lb_prev: float | None = None  # para colores lazybear
@@ -488,6 +492,8 @@ class StrategyRT:
         self._update_price_histories(c, h, low, snapshot.ema_fast, snapshot.ema_slow)
         self._store_atr_history(snapshot.atr)
         self._store_adx_histories(snapshot.adx)
+        if self.chart_history.maxlen:
+            self.chart_history.append((t, ohlc.get("open", c), snapshot.lazybear))
         if compute_regime:
             self._maybe_update_regime()
 

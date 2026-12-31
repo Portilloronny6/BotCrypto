@@ -49,6 +49,7 @@ from bot.spot import MIN_SPOT_ENTRY_USDT, entry_usdt, is_spot_usdt
 from bot.strategy.realtime import StrategyRT
 from bot.utils.helpers import DEPENDENCY_PROFILE_DISPLAY, DEPENDENCY_PROFILES, count_decimals_from_str, fmt_ws_status
 from bot.utils.logging import setup_logging
+from bot.web.server import Dashboard
 from bot.ws.kline_worker import KlineWorker
 from bot.ws.private_exec_worker import PrivateExecWorker
 from bot.ws.public import PublicMux
@@ -114,7 +115,7 @@ class App:
         # Último cierre aplicado y consultas seguidas que no lograron avanzarlo.
         self._repairs: dict[tuple[str, str], tuple[int | None, int]] = {}
         self.futures = FuturesEngine(self)
-        self.pm = PositionManager()
+        self.pm = PositionManager(history_limit=100 if cfg.web_enabled else 0)
         # Gestores de posiciones por usuario (chat_id)
         self.pm_by_user: dict[int, PositionManager] = {}
         self.kline_queues: dict[tuple[str, str], asyncio.Queue] = {}
@@ -234,6 +235,11 @@ class App:
             self.paper = PaperSession(self, self.notifier)
             self.notifier.paper = self.paper
 
+        self.dashboard = Dashboard(self) if cfg.web_enabled else None
+        if self.dashboard and isinstance(self.notifier, TelegramNotifier):
+            self.notifier.sent_observer = self.dashboard.journal.observe
+            self.notifier.webapp_url = cfg.telegram_webapp_url
+
     def _mux_for(self, category: str) -> PublicMux:
         if category not in self._muxes:
             self._muxes[category] = PublicMux(
@@ -251,7 +257,10 @@ class App:
             cid = int(chat_id)
         except Exception:
             cid = chat_id
-        return self.pm_by_user.setdefault(cid, PositionManager())
+        if cid not in self.pm_by_user:
+            keep = self.cfg.web_enabled and cid == self.cfg.tg_admin_chat_id
+            self.pm_by_user[cid] = PositionManager(history_limit=100 if keep else 0)
+        return self.pm_by_user[cid]
 
     def _get_open_positions_for_chat(self, chat_id: int):
         """Devuelve la lista de posiciones abiertas asociadas al chat."""
@@ -2490,6 +2499,7 @@ class App:
                     self.cfg.refractory_seconds,
                     strict_entry_lb=strategy.strict_entry_lb,
                     chandelier_period=self.cfg.chandelier_period,
+                    collect_chart=self.cfg.web_enabled,
                 )
                 self.strategies[key] = strategy
             else:
@@ -3201,7 +3211,11 @@ class App:
         self.kline_queues[key] = queue
         saved = self.paper.take_strategy(sym, tf) if self.paper else None
         self.strategies[key] = saved or StrategyRT(
-            sym, tf, refractory_seconds=self.cfg.refractory_seconds, chandelier_period=self.cfg.chandelier_period
+            sym,
+            tf,
+            refractory_seconds=self.cfg.refractory_seconds,
+            chandelier_period=self.cfg.chandelier_period,
+            collect_chart=self.cfg.web_enabled,
         )
         self._apply_strict_entry_flag_for_symbol(sym)
         worker = KlineWorker(
@@ -3701,6 +3715,8 @@ class App:
             pass
         self._session = public_session()
         self._set_market_symbols(await self._market_symbols(self.cfg.market))
+        if self.dashboard:
+            await self.dashboard.start()
         if self.cfg.execute_orders:
             await self.tg_set_execute_orders(True)
         log.info(
@@ -3915,8 +3931,12 @@ class App:
                 await self.paper.freeze()
             await self._stop_workers(broadcast_text)
         finally:
-            if self.paper:
-                await self.paper.close()
+            try:
+                if self.dashboard:
+                    await self.dashboard.close()
+            finally:
+                if self.paper:
+                    await self.paper.close()
 
     async def _stop_workers(self, broadcast_text: str | None) -> None:
         consumers = list(self.kline_consumer_tasks.values())

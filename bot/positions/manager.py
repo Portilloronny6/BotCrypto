@@ -1,5 +1,6 @@
 import math
 import time
+from collections import deque
 from decimal import Decimal
 
 from bot.paper.margin import multiple
@@ -16,12 +17,13 @@ type TradeStats = dict[str, SymbolStats]
 class PositionManager:
     """Registra posiciones activas y consolida estadísticas de resultados."""
 
-    def __init__(self):
+    def __init__(self, *, history_limit: int = 0):
         """Inicializa contenedores de posiciones abiertas y métricas agregadas."""
         self.positions: dict[str, list[Position]] = {}
         # Estadísticas: {symbol: {tf: {side: {pos, neg, even}}}}
         # side ∈ {"long","short"}; tf es la temporalidad (p.ej. "1m")
         self.stats: TradeStats = {}
+        self.recent_closes: deque[dict] = deque(maxlen=history_limit)
 
     def add(self, symbol: str, side: str, tp: float | None, sl: float | None, meta: dict | None = None) -> Position:
         """Crea y almacena una nueva posición abierta con metadatos opcionales."""
@@ -643,6 +645,7 @@ class PositionManager:
         self.positions[symbol].remove(p)
         if not self.positions[symbol]:
             del self.positions[symbol]
+        self.recent_closes.appendleft(event)
         return event
 
     def get_stats(self, symbol: str | None = None) -> TradeStats:

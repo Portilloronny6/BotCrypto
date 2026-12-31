@@ -8,6 +8,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from bot.constants import DEFAULT_SYMBOLS
 from bot.positions import exits
@@ -168,6 +169,11 @@ class Config:
     paper_seed: str = _setting("PAPER_SEED", "", secret=True)
     paper_stale_seconds: int = _setting("PAPER_STALE_SECONDS", 120)
     paper_initial_capital_from: float = _setting("PAPER_INITIAL_CAPITAL_FROM", 0.0)
+    web_enabled: bool = _setting("WEB_ENABLED", False)
+    web_host: str = _setting("WEB_HOST", "127.0.0.1")
+    web_port: int = _setting("WEB_PORT", 8765)
+    web_password: str = _setting("WEB_PASSWORD", "", secret=True)
+    telegram_webapp_url: str = _setting("TELEGRAM_WEBAPP_URL", "")
 
     def __post_init__(self) -> None:
         # La instalación de Railway y toda sesión persistente son exclusivamente simuladas.
@@ -184,6 +190,37 @@ class Config:
             self.tg_mirror_enabled = False
         if self.paper_stale_seconds < 30:
             raise ValueError("PAPER_STALE_SECONDS debe ser al menos 30")
+        if self.web_enabled:
+            if self.web_host not in {"127.0.0.1", "0.0.0.0"}:
+                raise ValueError("WEB_HOST debe ser 127.0.0.1 o 0.0.0.0")
+            if self.telegram_webapp_url:
+                if not self.telegram_token or not self.tg_admin_chat_id:
+                    raise ValueError("TELEGRAM_WEBAPP_URL requiere TELEGRAM_BOT_TOKEN y TG_ADMIN_CHAT_ID privado")
+                self.telegram_webapp_url = self.telegram_webapp_url.removesuffix("/")
+                url = urlsplit(self.telegram_webapp_url)
+                if (
+                    not re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?", self.telegram_webapp_url)
+                    or not url.hostname
+                    or not all(
+                        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                        for label in url.hostname.split(".")
+                    )
+                    or url.port == 0
+                ):
+                    raise ValueError("TELEGRAM_WEBAPP_URL debe ser el origen HTTPS sin rutas ni parámetros")
+                self.telegram_webapp_url = f"https://{url.hostname}"
+                if url.port and url.port != 443:
+                    self.telegram_webapp_url += f":{url.port}"
+            if self.web_host != "127.0.0.1" and not self.telegram_webapp_url and not self.web_password:
+                raise ValueError("El acceso remoto requiere TELEGRAM_WEBAPP_URL o WEB_PASSWORD y un proxy HTTPS")
+            if (
+                (self.web_host != "127.0.0.1" or self.telegram_webapp_url)
+                and self.web_password
+                and len(self.web_password) < 24
+            ):
+                raise ValueError("Usa una WEB_PASSWORD de al menos 24 caracteres para el acceso remoto")
+            if not 1 <= self.web_port <= 65535:
+                raise ValueError("WEB_PORT debe estar entre 1 y 65535")
         profiles = {name.lower(): name for name in DEPENDENCY_PROFILES}
         if self.dependency_profile.lower() not in profiles:
             raise ValueError(f"DEPENDENCY_PROFILE debe ser uno de {', '.join(DEPENDENCY_PROFILES)}")

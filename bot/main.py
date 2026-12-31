@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import sys
+from dataclasses import replace
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
@@ -48,6 +49,8 @@ def check(cfg: Config) -> None:
     if not any({root, *deps} <= tfs for root, deps in profile.items() for tfs in enabled):
         print(f"AVISO: las temporalidades iniciales no permiten entradas con el perfil {cfg.dependency_profile}.")
     print("Telegram configurado" if cfg.telegram_token else "Modo consola")
+    if cfg.web_enabled:
+        print(f"Monitor web de solo lectura en {cfg.web_host}:{cfg.web_port}")
     if cfg.telegram_token and not cfg.tg_admin_chat_id:
         print("AVISO: Telegram sin restricción de usuario. Configura TG_ADMIN_CHAT_ID para limitarlo.")
     print("Extra de IA instalado" if find_spec("openai") else "Extra de IA opcional sin instalar")
@@ -97,6 +100,7 @@ async def amain(cfg: Config | None = None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="BotCrypto para Bybit")
     parser.add_argument("--check", action="store_true", help="Valida en local sin conectar a servicios externos")
+    parser.add_argument("--web", action="store_true", help="Activa el monitor web de solo lectura en este proceso")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--paper", action="store_true", help="Solo consola y datos públicos, sin órdenes ni Telegram")
     mode.add_argument("--paper-service", action="store_true", help="Simulación privada con Telegram y PostgreSQL")
@@ -104,11 +108,13 @@ def main() -> None:
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     try:
         if args.paper:
-            cfg = Config(paper_only=True, paper_database_url="", telegram_token="")
+            cfg = Config(paper_only=True, paper_database_url="", telegram_token="", telegram_webapp_url="")
         elif args.paper_service:
             cfg = Config(paper_only=True)
         else:
             cfg = Config()
+        if args.web:
+            cfg = replace(cfg, web_enabled=True)
         if (args.paper_service or os.getenv("RAILWAY_PROJECT_ID") or os.getenv("RAILWAY_SERVICE_ID")) and not (
             args.check or cfg.paper_database_url
         ):

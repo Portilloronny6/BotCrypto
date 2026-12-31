@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="es" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1017" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>CryptoPortillo · Monitor</title>
+    <link rel="icon" href="/assets/brand.svg" type="image/svg+xml" />
+    <link rel="preload" href="/assets/vendor/inter.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/assets/vendor/geist-mono.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/assets/style.css" />
+    <!-- telegram -->
+    <script type="module" src="/assets/app.js"></script>
+  </head>
+  <body data-page="chart">
+    <main id="gate">
+      <section class="login">
+        <img src="/assets/brand.svg" width="48" height="48" alt="" />
+        <h1>CryptoPortillo</h1>
+        <p id="gate-description" role="status">Conectando al monitor…</p>
+        <form id="login" hidden>
+          <input type="text" name="username" autocomplete="username" value="Administrador" hidden />
+          <label id="login-label" for="password">Contraseña de acceso</label>
+          <input
+            type="password"
+            name="password"
+            id="password"
+            autocomplete="current-password"
+            spellcheck="false"
+            required
+          />
+          <button type="submit" class="primary">Entrar al monitor</button>
+        </form>
+        <button id="retry" class="primary" hidden>Volver a conectar</button>
+        <noscript>Activa JavaScript para consultar las gráficas y recibir precios en directo.</noscript>
+      </section>
+    </main>
+    <div id="app" hidden inert>
+      <header class="topbar">
+        <h1 class="brand"><img src="/assets/brand.svg" alt="" width="34" height="34" />CryptoPortillo</h1>
+        <div class="divider"></div>
+        <button class="status" id="status" data-dialog="details">
+          <span class="dot"></span><span id="status-text">Conectando</span>
+        </button>
+        <span class="badge" id="mode"></span>
+        <span class="spacer"></span>
+        <div class="account">
+          <div id="balance-box"><span>Saldo</span> <b id="balance">—</b> <span>USDT</span></div>
+          <div id="pnl-box" title="Suma bruta de los tramos abiertos valorados en USDT">
+            <span>PnL abierto</span> <b id="pnl">—</b>
+          </div>
+        </div>
+        <div class="divider hide-mobile"></div>
+        <button
+          class="icon-button hide-mobile"
+          data-tab="telegram"
+          id="telegram-shortcut"
+          title="Registro de Telegram"
+          aria-label="Registro de Telegram"
+        >
+          <i data-icon="send"></i><span class="unread" hidden></span>
+        </button>
+        <button id="theme" class="icon-button hide-mobile" title="Cambiar tema" aria-label="Cambiar tema"
+          ><i data-icon="sun"></i
+        ></button>
+        <button
+          id="preferences"
+          class="icon-button"
+          data-dialog="details"
+          aria-label="Detalles del bot y preferencias"
+          title="Detalles del bot y preferencias"
+          ><i data-icon="settings"></i
+        ></button>
+      </header>
+
+      <main class="terminal">
+        <section id="chart-panel" class="panel chart-panel" aria-label="Gráfico del precio">
+          <div class="instrument">
+            <button
+              type="button"
+              class="choose pair-block"
+              id="choose"
+              title="Cambiar de mercado"
+              aria-haspopup="dialog"
+              data-dialog="pairs"
+            >
+              <span id="coin"></span><span id="symbol">—</span><i data-icon="chevron-down"></i>
+              <span class="venue" id="venue">Bybit</span>
+            </button>
+            <div class="ticker">
+              <b id="last" class="number">—</b>
+              <span id="change" class="change number" title="Variación en las últimas 24 horas">—</span>
+            </div>
+            <dl class="stats">
+              <div><dt>Máx. 24 h</dt><dd id="high">—</dd></div>
+              <div><dt>Mín. 24 h</dt><dd id="low">—</dd></div>
+              <div><dt id="volume-label">Vol. 24 h</dt><dd id="volume">—</dd></div>
+            </dl>
+          </div>
+          <div class="toolbar">
+            <div class="intervals" role="group" aria-label="Temporalidad">
+              <button data-tf="1m">1m</button>
+              <button data-tf="5m">5m</button>
+              <button data-tf="15m">15m</button>
+              <button data-tf="1h">1h</button>
+              <button data-tf="4h">4h</button>
+              <button data-tf="1d">1D</button>
+              <button
+                class="more"
+                id="more-tf"
+                data-dialog="intervals"
+                aria-label="Todos los intervalos"
+                title="Todos los intervalos"
+                ><span></span><i data-icon="chevron-down"></i
+              ></button>
+            </div>
+            <div class="divider"></div>
+            <button
+              class="tool"
+              id="indicators-button"
+              data-dialog="indicators"
+              title="Indicadores y niveles"
+              aria-label="Indicadores y niveles"
+              ><i data-icon="chart-no-axes-combined"></i><span>Indicadores</span></button
+            >
+            <span class="spacer"></span>
+            <div class="segmented" id="scale" role="group" aria-label="Escala de precio">
+              <button data-scale="linear" aria-label="Escala lineal">Lineal</button
+              ><button data-scale="log" aria-label="Log · Escala logarítmica">Log</button>
+            </div>
+            <button
+              class="tool log-mobile"
+              id="log-mobile"
+              title="Alternar escala logarítmica"
+              aria-label="Log · Alternar escala logarítmica"
+              >Log</button
+            >
+            <button class="icon-button" id="expand-chart" title="Ampliar gráfico" aria-label="Ampliar gráfico"
+              ><i data-icon="maximize-2"></i
+            ></button>
+          </div>
+
+          <div class="plot">
+            <div
+              id="canvas"
+              role="img"
+              aria-label="Velas de Bybit, volumen e indicadores de la estrategia"
+            ></div>
+            <div class="legend price-legend">
+              <div id="ohlc"></div>
+              <div id="averages"></div>
+            </div>
+            <div id="momentum-label" class="legend sub-legend"></div>
+            <div id="adx-label" class="legend sub-legend"></div>
+            <div id="atr-label" class="legend sub-legend"></div>
+            <div class="chart-tools">
+              <button class="icon-button" id="zoom-out" title="Alejar" aria-label="Alejar"
+                ><i data-icon="minus"></i
+              ></button>
+              <button class="icon-button" id="zoom-in" title="Acercar" aria-label="Acercar"
+                ><i data-icon="plus"></i
+              ></button>
+              <button
+                class="icon-button"
+                id="reset-chart"
+                title="Restablecer gráfico"
+                aria-label="Restablecer gráfico"
+                ><i data-icon="rotate-ccw"></i
+              ></button>
+            </div>
+            <button
+              class="icon-button"
+              id="to-last"
+              title="Volver a la última vela"
+              aria-label="Volver a la última vela"
+              hidden
+              ><i data-icon="chevrons-right"></i
+            ></button>
+            <div class="placeholder" id="chart-empty" role="status">Cargando velas de Bybit…</div>
+          </div>
+          <div class="chart-foot">
+            <span id="feed-status"><span class="dot"></span><span>Bybit</span></span>
+            <span class="divider"></span>
+            <span id="source"></span>
+            <span class="spacer"></span>
+            <span class="countdown" title="Tiempo hasta el cierre de la vela"
+              ><i data-icon="timer"></i><span id="remaining">—</span></span
+            >
+            <span class="divider"></span>
+            <time id="clock">—</time>
+          </div>
+        </section>
+
+        <aside class="right">
+          <section class="panel markets" id="market-panel" aria-labelledby="market-title">
+            <div class="panel-title">
+              <h2 id="market-title">Mercados</h2><span class="count" id="market-count">0</span>
+              <span class="spacer"></span>
+              <button
+                class="icon-button"
+                id="filter-markets"
+                title="Solo pares en seguimiento"
+                aria-label="Solo pares en seguimiento"
+                aria-pressed="false"
+                ><i data-icon="list-filter"></i
+              ></button>
+              <button class="icon-button" id="search-markets" title="Buscar un par" aria-label="Buscar un par"
+                ><i data-icon="search"></i
+              ></button>
+            </div>
+            <div class="search" id="market-find" hidden
+              ><i data-icon="search"></i
+              ><input
+                id="market-query"
+                type="search"
+                autocomplete="off"
+                placeholder="Buscar símbolo"
+                aria-label="Buscar símbolo"
+            /></div>
+            <div class="market-row market-head">
+              <button data-sort="symbol">Par <i data-icon="arrow-up-down"></i></button>
+              <span></span>
+              <button data-sort="price">Precio <i data-icon="arrow-up-down"></i></button>
+              <button data-sort="change">24 h <i data-icon="arrow-up-down"></i></button>
+            </div>
+            <div id="watchlist" class="scroll"></div>
+          </section>
+          <section class="panel strategy" id="strategy-panel" aria-labelledby="strategy-title">
+            <div class="panel-title">
+              <i data-icon="activity"></i><h2 id="strategy-title">Estrategia</h2>
+              <span class="spacer"></span>
+              <span class="profile" id="profile">—</span>
+            </div>
+            <div id="strategy" class="scroll"></div>
+          </section>
+        </aside>
+
+        <section class="panel ledger" aria-label="Actividad del bot">
+          <div class="ledger-top">
+            <div class="tabs">
+              <button data-tab="positions"
+                >Posiciones <span class="count" id="position-count">0</span></button
+              >
+              <button data-tab="plans">Planes <span class="count" id="plan-count">0</span></button>
+              <button data-tab="history">Historial</button>
+              <button data-tab="telegram" id="telegram-tab"
+                ><i data-icon="send"></i> Telegram <span class="unread" hidden></span
+              ></button>
+            </div>
+            <span class="spacer"></span>
+            <button
+              class="icon-button"
+              id="expand-ledger"
+              title="Ampliar actividad"
+              aria-label="Ampliar actividad"
+              ><i data-icon="maximize-2"></i
+            ></button>
+          </div>
+          <div id="records" class="scroll"></div>
+          <div class="messages" id="messages" hidden>
+            <div class="message-tools">
+              <div class="search"
+                ><i data-icon="search"></i
+                ><input
+                  id="message-query"
+                  type="search"
+                  aria-label="Buscar en Telegram"
+                  placeholder="Buscar en los mensajes"
+                  autocomplete="off"
+              /></div>
+              <span id="message-count"></span>
+            </div>
+            <div id="message-log" class="scroll"></div>
+          </div>
+        </section>
+      </main>
+      <nav class="mobile-nav" aria-label="Navegación">
+        <button data-page="chart"><i data-icon="chart-candlestick"></i>Gráfico</button>
+        <button data-page="markets"><i data-icon="list-checks"></i>Mercados</button>
+        <button data-page="bot"><i data-icon="bot"></i>Bot</button>
+        <button data-page="trades"
+          ><i data-icon="layers"></i>Operaciones<span id="position-badge" hidden></span
+        ></button>
+        <button data-page="telegram"
+          ><i data-icon="send"></i>Telegram<span class="unread" hidden></span
+        ></button>
+      </nav>
+      <div id="offline" role="status" hidden></div>
+    </div>
+
+    <dialog id="dialog" aria-labelledby="dialog-title">
+      <div class="dialog-top">
+        <h2 id="dialog-title"></h2>
+        <button class="icon-button" id="close" title="Cerrar" aria-label="Cerrar"
+          ><i data-icon="x"></i
+        ></button>
+      </div>
+      <div id="dialog-body" class="scroll"></div>
+    </dialog>
+  </body>
+</html>
