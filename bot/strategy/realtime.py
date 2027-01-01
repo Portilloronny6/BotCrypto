@@ -9,7 +9,7 @@ Notas de diseño:
 
 from collections import deque
 from dataclasses import dataclass
-from typing import TypeGuard
+from typing import NamedTuple, TypeGuard
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,6 +19,21 @@ from bot.indicators.atr import ATRState
 from bot.indicators.ema import EMAState
 from bot.indicators.lazybear import LazyBearState
 from bot.utils.helpers import adx_trend_char, price_section
+
+LB_COLORS = {"green": "Verde claro", "darkgreen": "Verde oscuro", "red": "Rojo claro", "darkred": "Rojo oscuro"}
+
+
+class EntryChecks(NamedTuple):
+    """Cada lado requiere que se cumplan todos sus filtros en el mismo cierre."""
+
+    price: bool
+    emas: bool
+    adx: bool
+    momentum: bool
+    streak: bool
+
+    def missing(self) -> list[str]:
+        return [key for key, passed in self._asdict().items() if not passed]
 
 
 def _as_array(history: deque[float]) -> NDArray[np.float64]:
@@ -106,7 +121,7 @@ class StrategyRT:
         self.last_condition: dict | None = None
         # Régimen (UP/DOWN/RANGE/TRANSITION)
         self.regime: dict | None = None
-        # Modo estricto para TF de entrada (quita green/red en entrada)
+        # El modo estricto limita el tramo de barras claras tras el giro de LazyBear.
         self.strict_entry_lb: bool = bool(strict_entry_lb)
         self.chandelier_atr = self.atr
         self.set_chandelier_period(chandelier_period)
@@ -370,7 +385,7 @@ class StrategyRT:
         close_short = price_above and (ema_fast > ema_slow)
         return bool(close_long), bool(close_short)
 
-    def _entry_conditions(
+    def _entry_checks(
         self,
         price_above: bool,
         price_below: bool,
@@ -379,59 +394,40 @@ class StrategyRT:
         lb_flags: dict[str, bool],
         adx_pos_slope: bool,
         adx_neg_slope: bool,
-    ) -> tuple[bool, bool]:
-        """Evalúa condiciones de entrada larga y corta usando EMAs, LazyBear y ADX.
+    ) -> tuple[EntryChecks, EntryChecks]:
+        """Filtros de largo y corto compartidos por las señales y el monitor."""
+        adx = self.adx_hist[-1]
+        strength = adx is not None and adx > 23
+        green, red = lb_flags["green"], lb_flags["red"]
+        long = EntryChecks(
+            price=price_above,
+            emas=ema_fast > ema_slow,
+            adx=strength,
+            momentum=(lb_flags["darkred"] and adx_neg_slope) or (green and adx_pos_slope),
+            streak=not (self.strict_entry_lb and green and self._lb_greens_since_flip > 5),
+        )
+        short = EntryChecks(
+            price=price_below,
+            emas=ema_fast < ema_slow,
+            adx=strength,
+            momentum=(lb_flags["darkgreen"] and adx_neg_slope) or (red and adx_pos_slope),
+            streak=not (self.strict_entry_lb and red and self._lb_reds_since_flip > 5),
+        )
+        return long, short
 
-        Requisito adicional: ADX debe estar por encima de 23 para habilitar entradas.
-        Se evalúa aquí para centralizar la lógica de filtros de entrada.
-        """
-        # Umbral mínimo de fuerza de tendencia para habilitar entradas
-        adx_value = self.adx_hist[-1] if len(self.adx_hist) > 0 else None
-        adx_ok = (adx_value is not None) and (23 < adx_value <= 34)
-
-        if self.strict_entry_lb:
-            # Modo ESTRICTO para el TF de ENTRADA:
-            # Long: darkred + pendiente ADX negativa, o green + pendiente ADX positiva,
-            #       pero si es green, solo si van <= 6 greens desde la última darkred.
-            # Short: darkgreen + pendiente ADX negativa, o red + pendiente ADX positiva,
-            #       pero si es red, solo si van <= 6 reds desde la última darkgreen.
-
-            green_branch = lb_flags.get("green") and (self._lb_greens_since_flip <= 5)
-            red_branch = lb_flags.get("red") and (self._lb_reds_since_flip <= 5)
-
-            cond_long = (
-                price_above
-                and (ema_fast > ema_slow)
-                and adx_ok
-                and (
-                    (lb_flags.get("darkred") and adx_neg_slope)
-                    or (lb_flags.get("green") and adx_pos_slope and green_branch)
-                )
-            )
-            cond_short = (
-                price_below
-                and (ema_fast < ema_slow)
-                and adx_ok
-                and (
-                    (lb_flags.get("darkgreen") and adx_neg_slope)
-                    or (lb_flags.get("red") and adx_pos_slope and red_branch)
-                )
-            )
-        else:
-            # Lógica estándar para TFs que solo VALIDAN (dependencias superiores)
-            cond_long = (
-                price_above
-                and (ema_fast > ema_slow)
-                and adx_ok
-                and ((lb_flags.get("darkred") and adx_neg_slope) or (lb_flags.get("green") and adx_pos_slope))
-            )
-            cond_short = (
-                price_below
-                and (ema_fast < ema_slow)
-                and adx_ok
-                and ((lb_flags.get("darkgreen") and adx_neg_slope) or (lb_flags.get("red") and adx_pos_slope))
-            )
-        return bool(cond_long), bool(cond_short)
+    def missing_conditions(self) -> dict[str, list[str]] | None:
+        """Consulta el último cierre, incluso tras restaurar una sesión, sin avanzar los indicadores."""
+        cond = self.last_condition
+        if not cond or cond.get("closed_at") != self.last_closed_at or len(self.adx_hist) < 3:
+            return None
+        fast, slow = cond["ema_fast_raw"], cond["ema_slow_raw"]
+        above, below = self._price_position(cond["price_raw"], fast, slow)
+        flags = {key: label == cond["lb_color"] for key, label in LB_COLORS.items()}
+        long, short = self._entry_checks(above, below, fast, slow, flags, *self._compute_adx_slopes())
+        # Un cambio de raíz puede modificar el filtro estricto entre dos cierres.
+        if (all(long), all(short)) != (self.last_cond_long, self.last_cond_short):
+            return None
+        return {"BUY": long.missing(), "SELL": short.missing()}
 
     def _apply_opposite_signal_closes(self, cond_long: bool, cond_short: bool) -> None:
         """Fuerza cierre del lado opuesto cuando aparece señal contraria."""
@@ -562,7 +558,7 @@ class StrategyRT:
             price_above, price_below, snapshot.ema_fast, snapshot.ema_slow
         )
 
-        cond_long, cond_short = self._entry_conditions(
+        long, short = self._entry_checks(
             price_above,
             price_below,
             snapshot.ema_fast,
@@ -572,8 +568,9 @@ class StrategyRT:
             adx_neg_slope,
         )
 
-        self.last_cond_long = bool(cond_long)
-        self.last_cond_short = bool(cond_short)
+        cond_long, cond_short = all(long), all(short)
+        self.last_cond_long = cond_long
+        self.last_cond_short = cond_short
 
         self._apply_opposite_signal_closes(cond_long, cond_short)
 
@@ -594,15 +591,7 @@ class StrategyRT:
 
     def _lazybear_color(self, lb_flags: dict[str, bool]) -> str:
         """Traduce los flags del LazyBear a una etiqueta legible."""
-        if lb_flags.get("green"):
-            return "Verde claro"
-        if lb_flags.get("darkgreen"):
-            return "Verde oscuro"
-        if lb_flags.get("red"):
-            return "Rojo claro"
-        if lb_flags.get("darkred"):
-            return "Rojo oscuro"
-        return "Neutro"
+        return next((label for key, label in LB_COLORS.items() if lb_flags.get(key)), "Neutro")
 
     def _describe_market_condition(self, section: str, lb_color: str, adx_trend: str, lb_flags: dict[str, bool]) -> str:
         """Devuelve una descripción en texto del contexto de mercado."""

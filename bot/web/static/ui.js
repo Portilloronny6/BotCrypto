@@ -1,4 +1,5 @@
 export const $ = (id) => document.getElementById(id);
+export const ADX_THRESHOLD = 23;
 export const mobile = matchMedia("(max-width: 760px), (max-height: 600px) and (max-width: 1100px)");
 export const svg = (name) =>
   `<svg class="icon" aria-hidden="true"><use href="/assets/vendor/icons.svg#${name}"/></svg>`;

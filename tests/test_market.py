@@ -20,8 +20,8 @@ def candles(count=600):
         }
 
 
-def test_original_strategy_and_duplicate_candles():
-    """Misma serie y señales que en la versión anterior a la actualización."""
+def test_strategy_signals_and_duplicate_candles():
+    """Señales con ADX > 23 al intercalar cierres repetidos y anteriores."""
     strategy = StrategyRT("BTCUSDT", "1m")
     signals = {"BUY": [], "SELL": []}
     for i, candle in enumerate(candles()):
@@ -31,30 +31,51 @@ def test_original_strategy_and_duplicate_candles():
         strategy.update_only({**candle, "closed_at": candle["closed_at"] - 1})
     assert signals == {
         "BUY": [
-            89,
-            90,
-            91,
-            92,
-            181,
-            182,
-            183,
-            188,
-            279,
-            280,
-            281,
-            371,
-            372,
-            373,
-            374,
-            464,
-            465,
-            466,
-            471,
-            562,
-            563,
-            564,
+            *range(19, 24),
+            *range(32, 35),
+            *range(89, 94),
+            *range(98, 104),
+            *range(111, 115),
+            *range(181, 184),
+            *range(188, 195),
+            *range(201, 205),
+            *range(214, 216),
+            *range(225, 227),
+            *range(279, 286),
+            *range(291, 296),
+            *range(304, 307),
+            *range(371, 377),
+            *range(381, 387),
+            *range(394, 397),
+            *range(464, 467),
+            *range(471, 478),
+            *range(484, 488),
+            *range(496, 499),
+            *range(508, 510),
+            *range(562, 569),
+            *range(574, 579),
+            *range(586, 589),
         ],
-        "SELL": [48, 49, 142, 143, 174, 175, 240, 332, 333, 425, 426, 457, 522, 523],
+        "SELL": [
+            *range(48, 54),
+            *range(59, 64),
+            *range(73, 75),
+            *range(142, 144),
+            *range(149, 155),
+            *range(162, 165),
+            *range(174, 176),
+            *range(240, 246),
+            *range(252, 256),
+            *range(332, 336),
+            *range(342, 347),
+            356,
+            *range(425, 427),
+            *range(432, 438),
+            *range(445, 448),
+            457,
+            *range(522, 528),
+            *range(535, 539),
+        ],
     }
     assert strategy.last_condition["ema_slow"] == 172.1385
     assert strategy.last_condition["adx"] == 45.83

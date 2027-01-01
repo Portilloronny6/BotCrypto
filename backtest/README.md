@@ -2,6 +2,8 @@
 
 Este directorio permite comprobar qué señales genera el proyecto, cuáles pueden convertirse en posiciones y qué resultado dejan tras los costes. El [protocolo](PROTOCOLO.md) fija las preguntas, los períodos, los controles y las ampliaciones realizadas durante el estudio. Las herramientas de análisis se ejecutan localmente con datos públicos. No envían órdenes, mensajes ni configuraciones a Railway.
 
+El bot y las nuevas ejecuciones de BTC Intraday usan **ADX(14) > 23** en la entrada y en cada confirmación. En el estudio general, esta variante se llama **Sin máximo** (`sin_techo`). La etiqueta **Actual** (`actual`) identifica la regla original de diciembre de 2026, con máximo de 34. El estudio de salidas también conserva esa regla para reproducir sus resultados.
+
 ## BTC Intraday en cinco años
 
 Este ensayo usa únicamente compras spot de BTCUSDT. Ejecuta los pasos de [preparación](#preparación) y luego elige el número de confirmaciones desde la raíz. Cada ejecución guarda sus propias tablas.
@@ -20,7 +22,7 @@ El corte queda excluido. El ejemplo cubre del 30 de diciembre de 2021 al 29 de d
 | 6h | 1d | 12h y 1d |
 | 1d | 1w | Sin plan de referencia |
 
-Cada plan arranca con 1.000 USDT sin posiciones y compra el 1 % del saldo realizado, con un mínimo de 10 USDT. Tanto la entrada como cada confirmación deben cumplir la condición BUY completa. Se exige cierre > EMA10 > EMA55, `23 < ADX(14) <= 34`, y LazyBear verde claro con ADX ascendente o rojo oscuro con ADX descendente. Solo la entrada exige el límite de racha de LazyBear. Se permite una posición a la vez. Tras salir, una compra nueva requiere un toque a la EMA55 y otra señal de continuación. La comparación conserva los perfiles del servicio.
+Cada plan arranca con 1.000 USDT sin posiciones y compra el 1 % del saldo realizado, con un mínimo de 10 USDT. Tanto la entrada como cada confirmación deben cumplir la condición BUY completa. Se exige cierre > EMA10 > EMA55, `ADX(14) > 23` y LazyBear verde claro con ADX ascendente o rojo oscuro con ADX descendente. Solo la entrada exige el límite de racha de LazyBear. Se permite una posición a la vez. Tras salir, una compra nueva requiere un toque a la EMA55 y otra señal de continuación. La comparación conserva los perfiles del servicio.
 
 Se usan [velas cerradas de Bybit](https://bybit-exchange.github.io/docs/v5/market/kline) y hasta 200 velas anteriores por intervalo. Se cotejan los precios con los minutos y los indicadores con `StrategyRT`. El cálculo considera la última confirmación disponible, incluido un cierre simultáneo. La entrada toma el primer precio negociado a partir del cierre. Se recorren las [transacciones públicas de BTCUSDT](https://public.bybit.com/spot/BTCUSDT/) en el orden del archivo para cada posición. El gestor del bot activa el seguimiento al alcanzar TP1 aunque los [mínimos de venta](https://bybit-exchange.github.io/docs/v5/market/instrument) impidan el parcial. Se simulan un 0,10 % de comisión y un 0,02 % de deslizamiento por lado. Las transacciones no reproducen las cotizaciones de compra y venta, la profundidad ni la latencia real.
 
@@ -28,7 +30,7 @@ El programa reutiliza las velas de `data/bybit/` sin sobrescribirlas. Guarda los
 
 - `resumen.csv` compara la salida habitual del perfil con el cierre del remanente en la última transacción de cada día UTC. Las carteras son independientes. Los importes están en USDT, los retornos y las caídas se expresan como fracciones. `dd_ticks` mide la caída máxima durante las posiciones y `dd` usa cierres diarios.
 - `operaciones.csv` recoge las operaciones del perfil. `operaciones_diarias.csv` recoge las del escenario sin posiciones nocturnas. Los precios incorporan deslizamiento. El neto ya descuenta ambos costes. Una operación abierta se valora al corte.
-- `filtros.csv` cuenta las compras candidatas y las que coinciden con la confirmación. Con una confirmación, los recuentos de medias, color y pendiente se aplican de forma acumulativa. `adx_bajo` y `adx_alto` desglosan el último descarte. `senales.csv` identifica cada entrada, posición ocupada o bloqueo de reentrada.
+- `filtros.csv` cuenta las compras candidatas y las que coinciden con la confirmación. Con una confirmación, los recuentos de medias, color y pendiente se aplican de forma acumulativa. `adx_bajo` cuenta los descartes por ADX ≤ 23. `adx_alto` queda en cero por compatibilidad con los archivos anteriores. `senales.csv` identifica cada entrada, posición ocupada o bloqueo de reentrada.
 - `capital.csv` y `calendario.csv` muestran saldos diarios y resultados por mes y año, sin reiniciar la cartera. `auditoria.json` incluye parámetros, cobertura, fuentes y huellas de los datos.
 - `sensibilidad.csv` repite las entradas con confirmaciones estrictamente anteriores, un minuto de retraso, deslizamientos de 0, 5 y 10 puntos básicos, el último precio de cada bloque activo de 50 ms o el modelo histórico con velas de un minuto. Cada prueba cambia un solo supuesto.
 
@@ -36,7 +38,7 @@ El programa reutiliza las velas de `data/bybit/` sin sobrescribirlas. Guarda los
 
 En `comparacion.csv` se emparejan las compras por hora de señal para cada entrada y tipo de salida. Los resultados incluyen las variaciones del importe invertido al cambiar el saldo. La entrada de 1d carece de referencia con dos filtros. Para 1d con 1w se usa la última semana cerrada el lunes a las 00:00 UTC. El primer cierre con 55 semanas disponibles fue el 25 de julio de 2022. El calendario de las demás entradas se mantiene completo.
 
-Los archivos diarios de transacciones spot de BTCUSDT empiezan el 10 de noviembre de 2022. Antes de esa fecha se usa el modelo de velas de un minuto del estudio general. El campo `modelo` distingue la resolución de cada ejecución. El estudio exige que no quede una operación abierta al cambiar de fuente y conserva el saldo y los bloqueos anteriores. Las variantes `adverso_primero` y `favorable_primero` cambian el orden de los extremos del minuto inicial y de los minutos siguientes del tramo estimado. `desde_archivo.csv` repite ambas configuraciones desde el inicio de los archivos con saldo y bloqueos reiniciados.
+Los archivos diarios de transacciones spot de BTCUSDT empiezan el 10 de noviembre de 2022. Las compras anteriores a esa fecha usan el modelo de velas de un minuto del estudio general hasta su salida, incluso si siguen abiertas el 10 de noviembre. Las compras posteriores usan transacciones. El campo `modelo` distingue la resolución de cada operación. El cambio de fuente conserva el saldo y los bloqueos anteriores. Las variantes `adverso_primero` y `favorable_primero` cambian el orden de los extremos del minuto inicial y de los minutos siguientes del tramo estimado. `desde_archivo.csv` repite ambas configuraciones desde el inicio de los archivos con saldo y bloqueos reiniciados.
 
 En spot, el seguimiento y el cierre por cambio de tendencia se habilitan al alcanzar el primer objetivo. Un día entero previo al objetivo cuyo máximo sea inferior al precio negociado de apertura de la posición no puede activar una salida ni marcar un máximo nuevo. En esos días se conserva el mínimo para medir la caída y el cierre para valorar el saldo. `dias_sin_cruce` cuenta esos días y `transacciones` cuenta los precios recorridos en los demás. Cuando el libro contiene operaciones estimadas por minuto se omite `dd_ticks`.
 
@@ -44,7 +46,7 @@ Si hay una posición abierta al corte, `precio_salida` y el neto de esa fila son
 
 ## Reglas de salida
 
-El [estudio de salidas](SALIDAS.md) mantiene las entradas del bot y compara 41 formas de cerrar en largos, cortos y `BOTH`. Incluye el protocolo, los intentos descartados, los resultados de 2026 y sus límites.
+El [estudio de salidas](SALIDAS.md) mantiene las entradas originales y compara 41 formas de cerrar en largos, cortos y `BOTH`. Incluye el protocolo, los intentos descartados, los resultados de 2026 y sus límites.
 
 ## Cómo leer el estudio general de Bybit
 
@@ -99,7 +101,7 @@ mkdir -p data/informe
 
 La referencia completa utiliza dos instancias de `StrategyRT` por serie, con y sin el contador estricto de la entrada, y reconoce los cortes del historial. Se comparan las señales, el giro, la EMA lenta, el ADX, los colores y el contador. Una referencia abreviada sirve para depurar. La auditoría completa exige todos los cierres de las 238 series y la misma huella de los datos. Tras modificar la estrategia usa otro directorio de prueba para no reutilizar las respuestas antiguas.
 
-`livecheck` aplica el selector de perfil, las confirmaciones y la protección de reentrada de `App` a los estados de referencia. Comprueba hora y lado de cada posición del período continuo con el filtro actual, incluidos los escenarios de confirmación estrictamente anterior. Utiliza los cierres de posición del motor para comprobar qué señales quedaron bloqueadas. La verificación de precios y salidas se hace aparte.
+`livecheck` aplica el selector de perfil, las confirmaciones y la protección de reentrada de `App` a los estados de referencia. Para cotejar las carteras históricas de `actual`, vuelve a aplicar el máximo de 34 en memoria. Comprueba hora y lado de cada posición del período continuo, incluidos los escenarios de confirmación estrictamente anterior. Utiliza los cierres de posición del motor para comprobar qué señales quedaron bloqueadas. La verificación de precios y salidas se hace aparte.
 
 Las ventanas de una hora de `microstructure` y `verify_positions` pueden solaparse. Las entradas de control son mecánicas y no cuentan como operaciones de ningún perfil. El gestor usa 100 USDT nominales en esta comprobación para aislar la secuencia de objetivos y stops de la restricción de tamaño.
 
@@ -159,7 +161,7 @@ with Study() as study:
 
 ## Supuestos que afectan a la interpretación
 
-- El ADX actual exige `23 < ADX <= 34` en todos los intervalos además de su pendiente. `sin_rango` conserva la pendiente. `sin_adx` retira ambos requisitos manteniendo las EMA y las reglas de color de LazyBear. `solo_entrada` y `solo_confirmacion` indican **dónde sigue activo** el rango.
+- La referencia histórica `actual` exige `23 < ADX <= 34` en todos los intervalos además de su pendiente. `sin_techo` exige `ADX > 23` y conserva la pendiente. `sin_rango` conserva solo la pendiente. `sin_adx` retira ambos requisitos manteniendo las EMA y las reglas de color de LazyBear. `solo_entrada` y `solo_confirmacion` indican **dónde sigue activo** el rango.
 - Las señales se forman con velas cerradas. La siguiente apertura de minuto es una aproximación al precio disponible cuando llega el WebSocket. La confirmación previa y el retraso de un minuto miden dos sensibilidades. En velas alcistas o planas se visita primero el mínimo, en bajistas el máximo. Se simulan ambos órdenes alternativos y un control sin extremos.
 - En `esperar_volumen`, una entrada pendiente espera hasta el primer minuto con volumen positivo. Los campos `entradas_demoradas`, `demora_total_min` y `demora_max_min` cuantifican la espera en cada cartera. Se validan contra las velas originales de cada instrumento.
 - El neto incorpora los costes de entrada y salida, un deslizamiento base de 2 puntos básicos por ejecución y la financiación con signo. Las comisiones base de la aplicación son 0,10 % en spot y 0,06 % en contratos por lado. Las tasas de cuenta y el coste real de ejecución pueden diferir. El coste teórico de cerrar una posición abierta se incluye al valorarla, aunque no se contabiliza como operación cerrada.

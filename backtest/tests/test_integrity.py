@@ -7,9 +7,21 @@ import pytest
 from backtest import download
 from backtest import execution as e
 from backtest.audit import check_activity, check_volume, funding_costs, validate_continuity
-from backtest.livecheck import warmed
+from backtest.livecheck import snapshots, warmed
 from backtest.marks import affected, contradicted, corroborate, extend
 from backtest.spec import START
+
+
+def test_original_portfolio_keeps_its_adx_ceiling_without_changing_live_reference(tmp_path):
+    bars = np.array([[START, 1, 1, 1, 1], [START + 1, 1, 1, 1, 1]])
+    live = np.array([[1, 1, 1, 34, 1, 1, 1], [-1, -1, 1, 34.0001, -1, -1, 1]])
+    path = tmp_path / "spot-BTCUSDT-1m.npz"
+    np.savez(path, a=bars, expected=live)
+    _, _, historical = snapshots(tmp_path, "spot", "BTCUSDT", "1m")
+    np.testing.assert_array_equal(historical[:, :2], [[1, 1], [0, 0]])
+    np.testing.assert_array_equal(historical[:, 2:], live[:, 2:])
+    with np.load(path) as pack:
+        np.testing.assert_array_equal(pack["expected"], live)
 
 
 def test_funding_reconstruction_respects_both_boundaries_and_partial_sales():

@@ -7,6 +7,7 @@ import json
 import ssl
 import zipfile
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from . import portfolio as pf
 from .btc_data import MARKET, PLANS, SINGLE_PLANS, SYMBOL, TRADES_START, history, window
 from .evaluate import stat
 from .inference import dates, intervals
-from .reference import predictions, reference
+from .reference import LIVE_ADX, predictions, reference
 from .series import aggregate
 from .spec import (
     BASE_SLIP,
@@ -34,7 +35,6 @@ from .spec import (
     Q1,
     Q2,
     ROOT,
-    RULES,
     SIZE,
     TP1,
     TP2,
@@ -109,7 +109,7 @@ def simulate(raw, market, root, sig, *, close_daily=False, setting=None):
         end,
         INTERVAL_MINUTES[root],
         1,
-        RULES["actual"],
+        LIVE_ADX,
         np.empty((0, 2)),
         0.0,
         False,
@@ -146,7 +146,7 @@ def verify_frames(raw, frames, audit):
 def confirmation_steps(dep, decisions, lag):
     """Cuenta filtros acumulativos de una confirmación, sin cambiar el criterio BUY."""
     i = np.searchsorted(dep.end, decisions - int(lag), side="right") - 1
-    _, _, low, high, _ = RULES["actual"]
+    _, _, low, _, _ = LIVE_ADX
     trend = dep.bias[i] == 1
     slope = dep.slopes[i]
     momentum = trend & (((dep.color[i] == 1) & (slope == 1)) | ((dep.color[i] == 2) & (slope == -1)))
@@ -154,7 +154,7 @@ def confirmation_steps(dep, decisions, lag):
         con_medias=int(trend.sum()),
         con_medias_color_pendiente=int(momentum.sum()),
         adx_bajo=int((momentum & (dep.adx[i] <= low)).sum()),
-        adx_alto=int((momentum & (dep.adx[i] > high)).sum()),
+        adx_alto=0,  # Conserva la columna de los CSV anteriores.
     )
 
 
@@ -181,8 +181,8 @@ def candidates(root, features, flags, start, end, *, lag=False, plans=PLANS):
     band = rows[:, signals.LEVEL : signals.LEVEL + len(plan)]
     ok = (rows[:, signals.TIME] > start) & (rows[:, signals.TIME] < end)
     ok &= (rows[:, signals.SIDE] == 1) & (rows[:, signals.SLOPE] == 1)
-    lo, hi, lo_dep, hi_dep, _ = RULES["actual"]
-    passes = (band > [lo] + [lo_dep] * len(checks)) & (band <= [hi] + [hi_dep] * len(checks))
+    lo, _, lo_dep, _, _ = LIVE_ADX
+    passes = band > [lo] + [lo_dep] * len(checks)
     selected = rows[ok & passes.all(axis=1)]
     np.testing.assert_array_equal(times, selected[:, signals.TIME])
     funnel = dict(
@@ -259,10 +259,10 @@ def ledger(root, book, details):
             adx_conf1=t[ex.A1],
             adx_conf2=None if np.isnan(t[ex.A2]) else t[ex.A2],
             transacciones=d["transacciones"],
+            modelo=d.get("modelo", "transacciones"),
         )
         if np.isnan(t[ex.A2]):
             row.update(
-                modelo=d.get("modelo", "transacciones"),
                 dias_sin_cruce=d.get("dias_sin_cruce", 0),
                 abierta_bajo_minimo=int(m[pf.SMALL_OPEN]),
                 valor_remanente_usdt=stake * (1 - m[pf.PART1] - m[pf.PART2]) * t[ex.LAST] / t[ex.PRICE]
@@ -310,11 +310,15 @@ def record_base(tables, stats, book, decisions, details, days):
 
 
 def early_fills(raw, market, root, sig, setting, daily):
-    """Solo BTC anterior al primer archivo público. Un 404 posterior sigue siendo un error."""
-    size = TRADES_START - market.start
-    if size <= 0:
+    """Las compras anteriores al primer archivo de BTC conservan el modelo de minutos hasta su salida."""
+    if market.start >= TRADES_START:
         return {}
-    book, _ = simulate(raw[:size], market, root, sig, close_daily=daily, setting=setting)
+    early = sig.rows[:, signals.TIME] + setting.delay < TRADES_START
+    if not early.any():
+        return {}
+    # Limitar las entradas, sin truncar una operación que sigue abierta al empezar el archivo.
+    prefix = replace(sig, rows=sig.rows[early])
+    book, _ = simulate(raw, market, root, prefix, close_daily=daily, setting=setting)
     result = {}
     for t, m in zip(book.trades, book.metrics, strict=True):
         if t[ex.WHY] in (ex.OPEN, ex.GAP):
@@ -523,7 +527,10 @@ async def study(cutoff, out, *, single=False):
         fraccion_tp2=Q2,
         seguimiento=TRAIL,
         piso_tras_tp1=BE,
-        adx=RULES["actual"],
+        adx=LIVE_ADX,
+        archivo_desde_utc=stamp(TRADES_START),
+        primer_tramo="Las compras anteriores al archivo usan velas de un minuto hasta su salida.",
+        cobertura="dd_ticks queda vacío en las carteras que incluyen ejecuciones por minuto. dd se calcula en todos los cierres diarios.",
         velas=audit,
         reconstruccion_ohlc="Mismas entradas, salidas y capital con los precios agregados de 1m",
         transacciones=archives["base"].sources | archives["muestreo_50ms"].sources,
@@ -532,10 +539,7 @@ async def study(cutoff, out, *, single=False):
     if single:
         info.update(
             referencia=PLANS,
-            archivo_desde_utc=stamp(TRADES_START),
-            primer_tramo="Antes del archivo se usa el modelo de velas de un minuto. No hay posiciones al cambiar de fuente.",
             dias_sin_cruce="Días enteros antes de TP1 cuyo máximo no alcanza el primer precio de la compra. Se conserva el mínimo para el riesgo.",
-            cobertura="dd_ticks queda vacío en las carteras que incluyen ejecuciones por minuto. dd se calcula en todos los cierres diarios.",
             cierre_pendiente="Una posición abierta se valora a mercado con costes hipotéticos. El mínimo de venta puede impedir su liquidación.",
         )
     export(out, tables, info, package_name=SINGLE_OUTPUT.name if single else OUTPUT.name)

@@ -22,6 +22,7 @@ import {
   Markets,
   header,
   messageLog,
+  planDetail,
   positionDetail,
   records,
   refreshPositions,
@@ -321,6 +322,9 @@ function accept(frame) {
     const position = data.positions.find((p) => positionId(p) === dialog.dataset.position);
     $("dialog-body").innerHTML = positionDetail(position);
   }
+  if (dialog.open && dialog.dataset.plan && (frame.plans || before?.direction !== data.bot.direction)) {
+    $("dialog-body").innerHTML = planDetail(data, dialog.dataset);
+  }
   refreshBadges();
   showStatus();
   clock();
@@ -442,6 +446,9 @@ function modal(name, index) {
   const { bot, plans, symbol, tf, positions } = data;
   if (!bot) return;
   delete dialog.dataset.position;
+  delete dialog.dataset.plan;
+  delete dialog.dataset.root;
+  delete dialog.dataset.focus;
   let title, body;
   if (name === "indicators") {
     title = "Indicadores y niveles";
@@ -469,6 +476,12 @@ function modal(name, index) {
         )
         .join("")}</div>
       <p id="no-pairs" class="note" hidden>No se encontró ese par.</p>`;
+  } else if (name === "plan") {
+    title = `Condiciones · ${index.plan}`;
+    dialog.dataset.plan = index.plan;
+    dialog.dataset.root = index.root;
+    dialog.dataset.focus = index.focus;
+    body = planDetail(data, dialog.dataset);
   } else if (name === "position") {
     const p = positions[index];
     if (!p) return;
@@ -561,6 +574,7 @@ document.addEventListener("click", async (event) => {
   if (!button) return;
   const d = button.dataset;
   if (d.tf) select(data.symbol, d.tf);
+  else if (d.plan) modal("plan", d);
   else if (d.symbol) select(d.symbol, d.interval || data.tf);
   else if (d.page) page(d.page);
   else if (d.tab && data.bot) {

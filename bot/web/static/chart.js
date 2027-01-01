@@ -8,14 +8,14 @@ import {
   LineStyle,
   PriceScaleMode,
 } from "./vendor/lightweight-charts-5.4.0.mjs";
-import { $, finite, fmt, compact, price, precision, pct, signClass, mobile, tfLabel, time } from "./ui.js";
+import { $, ADX_THRESHOLD, finite, fmt, compact, price, precision, pct, signClass, mobile, tfLabel, time } from "./ui.js";
 
 export const indicators = [
   ["ema10", "EMA 10", "Media exponencial rápida", "fast"],
   ["ema55", "EMA 55", "Media exponencial lenta", "slow"],
   ["volume", "Volumen", "Volumen negociado por vela", "volume"],
   ["lb", "LazyBear", "Momentum en cuatro colores", "up"],
-  ["adx", "ADX 14", "Fuerza de la tendencia y umbrales de 23 y 34", "adx"],
+  ["adx", "ADX 14", `Fuerza de la tendencia y umbral de entrada en ${ADX_THRESHOLD}`, "adx"],
   ["atr", "ATR 14", "Rango verdadero medio de la estrategia", "atr"],
   ["levels", "Posiciones", "Entradas, objetivos y stops activos del par", "fast"],
   ["trades", "Cierres", "Entradas y salidas del historial reciente", "muted"],
@@ -97,15 +97,13 @@ export class PriceChart {
     this.lb = this.chart.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: false }, 1);
     this.adx = this.chart.addSeries(LineSeries, { ...line, color: c.adx }, 2);
     this.atr = this.chart.addSeries(LineSeries, { ...line, color: c.atr }, 3);
-    this.guides = [23, 34].map((n) =>
-      this.adx.createPriceLine({
-        price: n,
-        color: c.guide,
-        lineStyle: LineStyle.Dashed,
-        lineWidth: 1,
-        axisLabelVisible: false,
-      }),
-    );
+    this.adxGuide = this.adx.createPriceLine({
+      price: ADX_THRESHOLD,
+      color: c.guide,
+      lineStyle: LineStyle.Dashed,
+      lineWidth: 1,
+      axisLabelVisible: false,
+    });
     this.chart.panes().forEach((pane, i) => {
       pane.setStretchFactor([64, 18, 18, 18][i]);
       if (i) pane.priceScale("right").applyOptions({ scaleMargins: { top: 0.31, bottom: 0.08 } });
@@ -187,7 +185,7 @@ export class PriceChart {
     ]) {
       series.applyOptions({ color: c[key] });
     }
-    this.guides.forEach((guide) => guide.applyOptions({ color: c.guide }));
+    this.adxGuide.applyOptions({ color: c.guide });
     this.data(this.bars, this.current);
     this.apply();
   }

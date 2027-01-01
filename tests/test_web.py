@@ -3,6 +3,7 @@
 import asyncio
 import hmac
 import json
+import math
 import sys
 import time
 from datetime import UTC, datetime
@@ -213,6 +214,10 @@ async def test_public_shell_loads_local_assets_without_exposing_private_state():
             response = await client.get("/assets/" + path)
             assert response.status == 200 and mime in response.content_type and await response.read(), path
             assert response.headers["X-Content-Type-Options"] == "nosniff"
+        partial = await client.get("/assets/vendor/inter.woff2", headers={"Range": "bytes=0-3"})
+        assert partial.status == 206 and partial.content_type == "font/woff2" and await partial.read() == b"wOF2"
+        missing = await client.get("/assets/vendor/missing.woff2")
+        assert missing.status == 404 and missing.content_type != "font/woff2"
         assert (await client.get("/assets/")).status == 403
         assert dashboard._feed is None
 
@@ -550,7 +555,8 @@ async def test_multiple_readonly_websockets_subscriptions_and_shutdown(monkeypat
         await app.shutdown()
 
 
-async def test_view_only_interval_does_not_change_bot_conditions(monkeypatch):
+@pytest.fixture
+async def light_plan(monkeypatch):
     async def idle(self):
         await self._stop.wait()
 
@@ -559,22 +565,107 @@ async def test_view_only_interval_does_not_change_bot_conditions(monkeypatch):
     try:
         await app.start_stream(PAIR, "15m")
         await app.start_stream(PAIR, "1h")
-        root = app.strategies[PAIR, "15m"]
-        root.replay(bars(230, "15")[:-1])
-        before = strategy_state(root)
-        state = snapshot(app, app.dashboard.journal)
-        assert state["plans"][PAIR]["roots"] == {"15m": ["1h"]}
-        frame = state["plans"][PAIR]["frames"]["15m"]
-        assert frame["adx"] == root.adx.adx and frame["color"] == root.last_condition["lb_color"]
-        assert frame["closed"] == root.last_closed_at and not frame["stale"]
-        assert len(state["plans"][PAIR]["spark"]) == 36
-        chart = Chart(SimpleNamespace(app=app, load=AsyncMock(return_value=bars())), (PAIR, "1m"))
-        await chart._refresh(True)
-        chart.update()
-        assert strategy_state(root) == before and (PAIR, "1m") not in app.stream_refs
-        await chart.close()
+        yield app
     finally:
         await app.shutdown()
+
+
+async def test_view_only_interval_does_not_change_bot_conditions(light_plan):
+    app = light_plan
+    root = app.strategies[PAIR, "15m"]
+    root.replay(bars(230, "15")[:-1])
+    before = strategy_state(root)
+    state = snapshot(app, app.dashboard.journal)
+    assert state["plans"][PAIR]["roots"] == {"15m": ["1h"]}
+    frame = state["plans"][PAIR]["frames"]["15m"]
+    assert frame["adx"] == root.adx.adx and frame["color"] == root.last_condition["lb_color"]
+    assert frame["closed"] == root.last_closed_at and not frame["stale"]
+    assert len(state["plans"][PAIR]["spark"]) == 36
+    chart = Chart(SimpleNamespace(app=app, load=AsyncMock(return_value=bars())), (PAIR, "1m"))
+    await chart._refresh(True)
+    chart.update()
+    assert strategy_state(root) == before and (PAIR, "1m") not in app.stream_refs
+    await chart.close()
+
+
+async def test_snapshot_skips_missing_conditions_during_warmup_and_delays(light_plan):
+    app = light_plan
+    journal = app.dashboard.journal
+    assert snapshot(app, journal)["plans"][PAIR]["frames"]["15m"]["missing"] is None
+    app.strategies[PAIR, "15m"].replay(bars(19, "15")[:-1])
+    app.strategies[PAIR, "1h"].replay(bars(20, "60")[:-1])
+    frames = snapshot(app, journal)["plans"][PAIR]["frames"]
+    assert frames["15m"]["warmup"] == 1 and frames["15m"]["missing"] is None
+    assert frames["1h"]["adx"] > 34 and frames["1h"]["missing"]["BUY"] == []
+    app.watch.stale.add(app.kline_workers[PAIR, "1h"].topic)
+    delayed = snapshot(app, journal)["plans"][PAIR]["frames"]["1h"]
+    assert delayed["stale"] and delayed["missing"] is None
+
+
+async def test_snapshot_waits_for_next_close_when_entry_filter_changes(light_plan):
+    root = light_plan.strategies[PAIR, "15m"]
+    rows = bars(92, "15")[:-1]
+    root.replay(rows[:-1])
+    assert root.missing_conditions()["BUY"] == ["streak"]
+    root.set_strict_entry_lb(False)
+    assert root.missing_conditions() is None and not root.last_cond_long
+    root.on_candle_close(rows[-1])
+    assert root.missing_conditions()["BUY"] == [] and root.last_cond_long
+
+
+async def test_snapshot_keeps_entry_blocks_separate_from_indicator_filters(light_plan):
+    root = light_plan.strategies[PAIR, "15m"]
+    root.replay(bars(90, "15")[:-1])
+    root.last_condition["waiting_reasons"] = ["Reentrada"]
+    frame = snapshot(light_plan, light_plan.dashboard.journal)["plans"][PAIR]["frames"]["15m"]
+    assert frame["signal"] == "BUY" and not frame["missing"]["BUY"]
+    assert frame["waiting"] == ["Reentrada"]
+    assert frame["close"] == root.hist_close[-1]
+    assert frame["ema10"] == root.ema_fast.value and frame["ema55"] == root.ema_slow.value
+    assert frame["adxHistory"] == list(root.adx_hist)
+
+
+@pytest.mark.parametrize(
+    "adx, pending",
+    [(22.9999, ["adx"]), (23, ["adx"]), (math.nextafter(23, math.inf), []), (34, []), (34.0001, []), (100, [])],
+)
+async def test_snapshot_uses_unrounded_adx_for_entry(light_plan, monkeypatch, adx, pending):
+    app = light_plan
+    root = app.strategies[PAIR, "15m"]
+    rows = bars(24, "15")[:-1]
+    root.replay(rows[:-3])
+    monkeypatch.setattr(root.adx, "update", lambda *_: root.adx.adx)
+    for row, value in zip(rows[-3:], (21, 22, adx), strict=True):
+        root.adx.adx = value
+        signal = root.on_candle_close(row)
+    frame = snapshot(app, app.dashboard.journal)["plans"][PAIR]["frames"]["15m"]
+    assert frame["missing"]["BUY"] == pending
+    assert frame["signal"] == (signal and signal["type"]) == (None if pending else "BUY")
+
+
+@pytest.mark.parametrize("side, opposite", [("BUY", "SELL"), ("SELL", "BUY")])
+@pytest.mark.parametrize("count, pending", [(20, []), (84, ["emas"]), (88, ["momentum"]), (90, []), (91, ["streak"])])
+async def test_snapshot_missing_matches_each_timeframe_after_restart(light_plan, side, opposite, count, pending):
+    app = light_plan
+    # La misma serie produce una pendiente neutra, luego la quinta y sexta barras claras.
+    # Al reflejar los precios se comprueba el tramo equivalente de cortos.
+    for tf, code in (("15m", "15"), ("1h", "60")):
+        rows = bars(count, code)[:-1]
+        if side == "SELL":
+            for r in rows:
+                r.update(open=200 - r["open"], close=200 - r["close"], high=200 - r["low"], low=200 - r["high"])
+        app.strategies[PAIR, tf].replay(rows)
+    frames = snapshot(app, app.dashboard.journal)["plans"][PAIR]["frames"]
+    assert frames["15m"]["missing"][side] == pending
+    assert frames["1h"]["missing"][side] == ([] if count == 91 else pending)
+    for frame in frames.values():
+        if count == 20:
+            assert frame["adx"] > 34
+        assert "price" in frame["missing"][opposite]
+        assert frame["signal"] == (None if frame["missing"][side] else side)
+    state = strategy_state(app.strategies[PAIR, "15m"])
+    app.strategies[PAIR, "15m"] = restore_strategy(PAIR, "15m", state)
+    assert snapshot(app, app.dashboard.journal)["plans"][PAIR]["frames"] == frames
 
 
 async def test_only_telegram_can_authorize_one_browser_at_a_time():

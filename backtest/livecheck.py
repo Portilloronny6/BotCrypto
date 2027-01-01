@@ -12,7 +12,7 @@ import numpy as np
 
 from bot.utils.helpers import DEPENDENCY_PROFILES
 
-from .spec import CACHE, END, MARKETS, MODES, PLANS, REPORT, START, SYMBOLS, TF, WARM
+from .spec import CACHE, END, MARKETS, MODES, PLANS, REPORT, RULES, START, SYMBOLS, TF, WARM
 
 
 def app_for(symbol, plan):
@@ -39,6 +39,8 @@ def snapshots(folder, market, symbol, tf):
     with np.load(folder / f"{market}-{symbol}-{tf}.npz", allow_pickle=False) as pack:
         bars = pack["a"]
         expected = pack["expected"]
+    # Solo para cotejar las carteras «actual» del protocolo original, que sí tenían techo.
+    expected[expected[:, 3] > RULES["actual"][1], :2] = 0
     times = bars[:, 0].astype(np.int64) + TF[tf]
     delta = np.diff(times)
     if np.any(delta <= 0) or np.any(delta % TF[tf]):

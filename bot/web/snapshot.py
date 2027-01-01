@@ -31,17 +31,31 @@ def _plan(app: "App", symbol: str) -> dict:
     for tf in active:
         strategy = app.strategies[(symbol, tf)]
         cond = strategy.last_condition or {}
+        closed = strategy.last_closed_at
+        stale = (
+            app.watch.missing_candles(closed, INTERVAL_MAP[tf])
+            or app.kline_workers[(symbol, tf)].topic in app.watch.stale
+        )
+        # LazyBear devuelve cero mientras se llena la ventana. Todavía no es un color neutro.
+        lb = strategy.lb
+        warmup = max(0, lb.length_KC - len(lb.c), lb.length - len(lb.clong), 3 - len(strategy.adx_hist))
+        missing = strategy.missing_conditions() if closed and not stale and not warmup else None
         frames[tf] = {
-            "closed": strategy.last_closed_at,
+            "closed": closed,
             "signal": "BUY" if strategy.last_cond_long else "SELL" if strategy.last_cond_short else None,
             "regime": (strategy.regime or {}).get("direction"),
             "adx": number(strategy.adx.adx),
             "slope": cond.get("adx_trend"),
-            "color": cond.get("lb_color"),
-            "description": cond.get("description"),
+            "color": cond.get("lb_color") if not warmup else None,
+            "description": cond.get("description") if not warmup else None,
             "waiting": list(cond.get("waiting_reasons") or []),
-            "stale": app.watch.missing_candles(strategy.last_closed_at, INTERVAL_MAP[tf])
-            or app.kline_workers[(symbol, tf)].topic in app.watch.stale,
+            "stale": stale,
+            "warmup": warmup,
+            "missing": missing,
+            "close": number(cond.get("price_raw")),
+            "ema10": number(cond.get("ema_fast_raw")),
+            "ema55": number(cond.get("ema_slow_raw")),
+            "adxHistory": [number(v) for v in strategy.adx_hist],
         }
     focus = roots[0] if roots else active[0] if active else None
     strategy = app.strategies.get((symbol, focus)) if focus else None

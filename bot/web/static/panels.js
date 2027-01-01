@@ -1,5 +1,6 @@
 import {
   $,
+  ADX_THRESHOLD,
   compact,
   esc,
   finite,
@@ -37,9 +38,108 @@ function signal(frame) {
   if (!frame) return tag("Sin plan");
   if (!frame.closed) return tag("Cargando");
   if (frame.stale) return tag("Atrasado", "warn");
+  if (frame.warmup) return tag("Cargando");
+  if (frame.missing === null) return tag("Próximo cierre");
   if (frame.signal === "BUY") return tag("Largo", "up");
   if (frame.signal === "SELL") return tag("Corto", "down");
   return tag("En espera");
+}
+
+function conditionButton(symbol, root, frame, focus = root) {
+  if (!frame) return signal(frame);
+  return `<button class="conditions-btn" data-plan="${esc(symbol)}" data-root="${esc(root)}" data-focus="${esc(focus)}"
+    aria-haspopup="dialog" title="Ver condiciones de ${tfLabel(focus)}">${signal(frame)}${svg("list-checks")}
+    <span class="sr-only">Ver condiciones de ${esc(symbol)} en ${tfLabel(focus)}</span></button>`;
+}
+
+function directions(mode, entry) {
+  if (mode !== "BOTH") return [mode];
+  return entry?.signal && entry.missing ? [entry.signal] : ["BUY", "SELL"];
+}
+
+function missingRules(frame, side) {
+  const long = side === "BUY";
+  const light = long ? "verde claro" : "rojo claro";
+  const dark = long ? "rojo oscuro" : "verde oscuro";
+  const missing = frame.missing[side];
+  const current = frame.color?.toLowerCase();
+  const averages = ["ema10", "ema55"]
+    .filter((key) => (long ? frame.close <= frame[key] : frame.close >= frame[key]))
+    .map((key) => key.toUpperCase());
+  let momentum = `LazyBear ${light} con ADX ascendente o ${dark} con ADX descendente`;
+  if (current === dark) momentum = `Con LazyBear ${dark}, el ADX debe bajar dos veces seguidas`;
+  else if (!missing.includes("streak")) {
+    if (current === light) momentum = `Con LazyBear ${light}, el ADX debe subir dos veces seguidas`;
+    else if (frame.slope === "+") momentum = `LazyBear ${light} con el ADX en ascenso`;
+    else if (frame.slope === "-") momentum = `LazyBear ${dark} con el ADX en descenso`;
+  }
+  const rules = {
+    price: `Cierre por ${long ? "encima" : "debajo"} de ${averages.join(" y ")}`,
+    emas: long ? "EMA10 > EMA55" : "EMA10 < EMA55",
+    adx: `ADX > ${ADX_THRESHOLD}`,
+    momentum,
+    streak: `Nuevo tramo de LazyBear. Ya pasaron las 5 barras en ${light} tras el ${dark}`,
+  };
+  return missing.map((key) => rules[key]);
+}
+
+function pending(frame, sides, focus = "") {
+  if (!frame) return '<p class="pending">Falta activar esta temporalidad.</p>';
+  if (!frame.closed) return '<p class="pending">Falta el primer cierre.</p>';
+  if (frame.stale) return '<p class="pending">Faltan datos actualizados para evaluar el cierre.</p>';
+  if (frame.warmup)
+    return `<p class="pending">${frame.warmup === 1 ? "Falta 1 vela cerrada" : `Faltan ${esc(frame.warmup)} velas cerradas`} para calcular LazyBear.</p>`;
+  if (!frame.missing) return '<p class="pending">Pendiente de evaluar el próximo cierre.</p>';
+  return sides
+    .map((side) => {
+      const missing = missingRules(frame, side);
+      if (!missing.length) return "";
+      return `<div class="pending"><b>Falta para ${side === "BUY" ? "largo" : "corto"}${focus ? " en " + tfLabel(focus) : ""}</b>
+        <ul>${missing.map((rule) => `<li>${esc(rule)}</li>`).join("")}</ul></div>`;
+    })
+    .join("");
+}
+
+function blocked(frame) {
+  if (!frame?.missing || !frame.waiting.length) return "";
+  const reasons = frame.waiting
+    .join(" · ")
+    .replaceAll("cond_long=True", "señal de largo")
+    .replaceAll("cond_short=True", "señal de corto");
+  return `<p class="note"><b>Bloqueo al cierre</b> · ${esc(reasons)}</p>`;
+}
+
+export function planDetail(data, { plan: symbol, root, focus }) {
+  const plan = data.plans[symbol];
+  const entry = plan?.frames[root];
+  if (!entry) return empty("activity", "Plan inactivo", "El bot ya no sigue esta temporalidad.");
+  const sides = directions(data.bot.direction, entry);
+  const intervals = [root, ...(plan.roots[root] || [])];
+  if (focus !== root && intervals.includes(focus)) {
+    intervals.splice(intervals.indexOf(focus), 1);
+    intervals.unshift(focus);
+  }
+  const rows = intervals.map((tf) => {
+    const frame = plan.frames[tf];
+    const role = !plan.roots[root] ? "Seguimiento" : tf === root ? "Entrada" : "Confirmación";
+    const indicators = frame?.missing
+      ? `${kv("Cierre", price(frame.close))}
+         ${kv("EMA10 / EMA55", price(frame.ema10) + " / " + price(frame.ema55))}
+         ${kv("ADX 14 " + arrow(frame.slope), frame.adxHistory.map((v) => fmt(v, 4, 2)).join(" → "))}
+         ${kv("LazyBear", esc(frame.color))}`
+      : "";
+    return `<section class="frame-detail">
+      <div class="strat-lead"><button class="text-btn" ${selectAttrs(symbol, tf)}>
+        ${role} · ${tfLabel(tf)} ${svg("chevron-right")}</button>${signal(frame)}</div>
+      ${pending(frame, sides)}
+      ${indicators}
+      ${tf === root ? blocked(frame) : ""}
+    </section>`;
+  });
+  return (
+    rows.join("") +
+    `<p class="note">Cada intervalo usa su última vela cerrada. La entrada y sus confirmaciones deben coincidir en la misma dirección. La pendiente del ADX se calcula con las tres últimas lecturas sin redondear.</p>`
+  );
 }
 
 function spark(values, change) {
@@ -209,35 +309,47 @@ export function renderStrategy(data) {
   const plan = plans[symbol];
   const frames = plan?.frames || {},
     roots = Object.keys(plan?.roots || {});
-  const root = roots.includes(tf) ? tf : roots[0];
+  const root = roots.includes(tf)
+    ? tf
+    : (roots.find((k) => plan.roots[k].includes(tf)) ?? (frames[tf] ? tf : roots[0]));
   const f = frames[tf] || frames[root];
   const focus = frames[tf] ? tf : root;
+  const sides = directions(bot.direction, frames[root] || f);
   const a = f?.adx;
-  const normalized = Math.min(100, Math.max(0, ((a || 0) / 60) * 100));
+  const normalized = Math.min(100, Math.max(0, a || 0));
   const confirmations = (plan?.roots[root] || [])
     .map(
       (k) =>
-        `<button class="confirm" ${selectAttrs(symbol, k)}>${tfLabel(k)} ${signal(frames[k])}${svg("chevron-right")}</button>`,
+        `<div class="confirm"><button ${selectAttrs(symbol, k)}>${tfLabel(k)}${svg("chevron-right")}</button>
+          ${conditionButton(symbol, root, frames[k], k)}</div>`,
     )
     .join("");
-  const note = f?.waiting?.join(" · ") || f?.description;
+  const note =
+    (focus === root && blocked(f)) ||
+    (!f?.stale && f?.description && `<p class="note">${esc(f.description)}</p>`);
   put($("profile"), plan?.profile || "Sin plan");
   const indicatorData = f
     ? `
-    <div class="strat-lead">${ticker(symbol, focus)} ${signal(f)}</div>
+    <div class="strat-lead">${ticker(symbol, focus)} ${conditionButton(symbol, root, f, focus)}</div>
     <div class="facts">
+      ${
+        confirmations
+          ? `<div class="entry-row"><button ${selectAttrs(symbol, root)}>Entrada ${tfLabel(root)}</button>
+        <span>${svg("arrow-right")} Confirma</span><div class="confirmations">${confirmations}</div></div>`
+          : ""
+      }
+      ${!frames[tf] ? `<p class="note">${tfLabel(tf)} es solo de consulta. Se muestra el plan de ${tfLabel(root)}.</p>` : ""}
+      ${pending(f, sides, focus)}
       ${kv("Régimen", regime(f.regime))}
       ${kv("LazyBear", `<span class="${color(f.color)}">${esc(f.color || "—")}</span>`)}
       <div class="adx-meter">
         ${kv("ADX 14", `<span class="adx number">${fmt(a)} ${arrow(f.slope)}</span>`)}
-        <div class="gauge" title="El filtro de fuerza exige un ADX superior a 23 y hasta 34"><div></div>
+        <div class="gauge" style="--threshold:${ADX_THRESHOLD}%" title="El filtro de fuerza exige un ADX superior a ${ADX_THRESHOLD}">
           <i style="left:${normalized}%" ${finite(a) ? "" : "hidden"}></i>
-          <span>23</span><span>34</span>
+          <span>${ADX_THRESHOLD}</span>
         </div>
       </div>
-      ${root ? `<div class="entry-row">Entrada ${tfLabel(root)} ${confirmations ? `<span>${svg("arrow-right")} Confirma</span> ${confirmations}` : signal(frames[root])}</div>` : ""}
-      ${!frames[tf] ? `<p class="note">${tfLabel(tf)} es solo de consulta. Se muestra el plan de ${tfLabel(root)}.</p>` : ""}
-      ${note ? `<p class="note">${esc(note)}</p>` : ""}
+      ${note || ""}
     </div>`
     : empty(
         "activity",
@@ -369,7 +481,7 @@ export function records(tab, data) {
             regime(f?.regime),
             `<span class="number">${fmt(f?.adx)} <span class="${f?.slope === "+" ? "up" : f?.slope === "-" ? "down" : ""}">${arrow(f?.slope)}</span></span>`,
             `<span class="${color(f?.color)}">${esc(f?.color || "—")}</span>`,
-            signal(f),
+            conditionButton(sym, tf, f),
           ],
         });
       }

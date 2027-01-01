@@ -461,6 +461,9 @@ time,
   gap: var(--gap);
   grid-template-rows: minmax(0, 1fr) clamp(279px, 35.8vh, 350px);
 }
+.right:has(.pending) {
+  grid-template-rows: minmax(0, 1fr) clamp(330px, 43vh, 425px);
+}
 .ledger {
   grid-area: ledger;
 }
@@ -967,15 +970,10 @@ body[data-expanded="ledger"] .ledger {
   position: relative;
   margin: 7px 3px 23px;
   height: 4px;
-  background: var(--border);
+  background: linear-gradient(to right, var(--border) var(--threshold), var(--green) var(--threshold));
   border-radius: 2px;
   font: 10px var(--mono);
   color: var(--muted);
-}
-.gauge div {
-  position: absolute;
-  inset: 0 43.33% 0 38.33%;
-  background: var(--green);
 }
 .gauge i {
   position: absolute;
@@ -990,18 +988,15 @@ body[data-expanded="ledger"] .ledger {
 .gauge span {
   position: absolute;
   top: 7px;
-  left: 38.33%;
+  left: var(--threshold);
   transform: translateX(-50%);
-}
-.gauge span:last-child {
-  left: 56.67%;
 }
 .entry-row {
   font-size: 12px;
   font-weight: 550;
   gap: 6px;
   flex-wrap: wrap;
-  padding-top: 5px;
+  padding-bottom: 5px;
 }
 .entry-row > span {
   display: flex;
@@ -1014,13 +1009,87 @@ body[data-expanded="ledger"] .ledger {
   width: 13px;
   height: 13px;
 }
+.confirmations {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px 12px;
+}
 .confirm {
+  display: flex;
+  align-items: center;
   font-weight: 550;
   gap: 5px;
-  margin-left: auto;
 }
-.confirm:hover {
+.entry-row button:hover,
+.conditions-btn:hover {
   color: var(--accent);
+}
+.conditions-btn {
+  gap: 4px;
+  color: var(--label);
+  border-radius: 6px;
+  background: var(--raised);
+  padding: 2px 6px 2px 0;
+}
+.conditions-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+.conditions-btn:hover {
+  background: var(--hover);
+}
+.conditions-btn .tag {
+  background: transparent;
+  color: inherit;
+  padding-right: 1px;
+}
+.pending {
+  margin: 10px 0 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--label);
+}
+.pending b {
+  color: var(--text);
+  font-weight: 600;
+}
+.pending ul {
+  padding-left: 17px;
+  margin: 3px 0 0;
+}
+.pending li::marker {
+  color: var(--fast);
+}
+.facts .pending + .kv {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.frame-detail {
+  padding: 8px 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.frame-detail .strat-lead {
+  padding: 0;
+  border: none;
+}
+.frame-detail .text-btn {
+  margin: 0;
+  height: 30px;
+  gap: 3px;
+}
+.frame-detail .pending {
+  font-size: 13px;
+  margin: 8px 0 10px;
+}
+#dialog-body .frame-detail .kv {
+  font-size: 12px;
+  padding: 2px 0;
+}
+.frame-detail .kv b {
+  overflow-wrap: anywhere;
 }
 .note {
   font-size: 12px;
@@ -1683,9 +1752,6 @@ dialog[open] {
     font-size: 0;
     gap: 0;
   }
-  .confirm {
-    margin-left: 0;
-  }
   .topbar .divider {
     margin: 0 2px;
   }
@@ -2071,8 +2137,12 @@ dialog[open] {
     font-size: 13px;
     padding: 10px 0 4px;
   }
-  .facts .note {
+  .facts .note,
+  .facts .pending {
     font-size: 13px;
+  }
+  .conditions-btn {
+    min-height: 32px;
   }
   .bot-summary {
     display: block;

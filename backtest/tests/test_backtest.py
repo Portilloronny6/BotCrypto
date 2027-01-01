@@ -26,7 +26,7 @@ from backtest.execution import (
     settings,
 )
 from backtest.portfolio import FUND, NET, SMALL_TP, STAKE, Market, account
-from backtest.reference import reference
+from backtest.reference import predictions, reference
 from backtest.series import History, aggregate, reconcile
 from backtest.signals import SLOPE, Features, build, features
 from backtest.spec import BE, CLAMP, DAY, EMA_PRE, FEES, INITIAL, Q1, Q2, RULES, START, TP1, TP2, TRAIL
@@ -87,11 +87,7 @@ def test_matches_strategy_strict_and_confirmation(kind):
     bars = np.column_stack([np.arange(n), c, hi, low, c])
     expected = reference(bars, "1m")
     f = features(bars, "1m")
-    base = (f.bias * f.color > 0) & (f.slopes == np.where(abs(f.color) == 1, 1, -1)) & (f.adx > 23) & (f.adx <= 34)
-    actual = np.column_stack(
-        [f.bias * base * f.strict, f.bias * base, f.slow, f.adx, np.where(f.age >= 3, f.bias, 0), f.color, f.strict]
-    )
-    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(predictions(f), expected)
 
 
 def test_incomplete_aggregate_never_invents_ohlc():
@@ -345,6 +341,7 @@ def test_reentry_requires_a_new_touch_and_keeps_threshold_boundaries():
 
     ids, counts = select("actual")
     assert list(ids) == [4, 6] and counts[3] == 1
+    assert select("sin_techo")[1][0] == 4
     assert select("solo_entrada")[1][0] == 4
     assert select("solo_confirmacion")[1][0] == 5
     assert select("sin_rango")[1][0] == 6

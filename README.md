@@ -64,11 +64,13 @@ Para ver el panel en una pantalla grande, abre el engranaje de la Mini App y pul
 | --- | --- |
 | Gráfico | Velas y volumen de Bybit, escala lineal o logarítmica, EMA 10 y 55, LazyBear, ADX 14 y ATR 14. Toca el icono de indicadores para configurar las series y las marcas de entrada, salida, TP y stop. |
 | Mercados | Pares disponibles en la red del bot, precio y cambio de 24 h. La minigráfica usa los últimos cierres del plan. El filtro muestra los pares en seguimiento. |
-| Bot y planes | Perfil, intervalo de entrada, confirmaciones, régimen, fuerza de tendencia y condiciones de la última vela cerrada. La condición de un intervalo por sí sola no determina la entrada. |
+| Bot y planes | Perfil, intervalo de entrada, confirmaciones, régimen, fuerza de tendencia y condiciones pendientes de la última vela cerrada. |
 | Operaciones | Posiciones abiertas y sus detalles, saldo simulado si corresponde y hasta 100 cierres. El PnL abierto es bruto sobre la cantidad restante. El resultado del cierre es neto. La simulación de futuros usa el precio de marca. |
 | Telegram | Hasta 200 envíos y ediciones confirmados desde la activación del monitor, con búsqueda por texto o símbolo. Incluye texto, pies de foto y tipo de adjunto. Los mensajes anteriores a la captura y los archivos adjuntos quedan fuera del registro. |
 
 Para estirar las velas, arrastra los números del eje derecho hacia arriba. Arrástralos hacia abajo para comprimirlas. Un doble toque o doble clic en ese eje recupera la escala automática sin cambiar el intervalo de tiempo visible. Funciona en escala lineal y logarítmica.
+
+En **Estrategia** o **Planes**, pulsa **En espera** para ver qué falta en la entrada y en cada confirmación. El detalle compara el cierre con las EMA, muestra las tres últimas lecturas del ADX y explica la combinación pendiente con LazyBear. Con ambas direcciones habilitadas, verás los dos lados hasta que la entrada marque largo o corto. Una señal en un intervalo no garantiza una operación. Los demás intervalos deben coincidir y los bloqueos de entrada se muestran por separado.
 
 El monitor se abre en una posición o en un plan activo si lo hay. **Solo consulta** indica que el bot no sigue esa combinación de par e intervalo. Puedes explorar otros intervalos sin cambiar la estrategia. Las horas están en UTC. La vela en formación cambia en directo y los indicadores avanzan al cierre. El panel usa una ventana de hasta 500 cierres y da prioridad a las últimas 200 muestras del motor cuando están disponibles. El resto se calcula con los mismos indicadores. Si faltan velas, se indica el retraso y se vuelve a consultar Bybit.
 
@@ -158,7 +160,7 @@ Con `BOT_ENV=prod` se excluyen los intervalos inferiores a una hora. En ese ento
 | `BUY` (alcista) | Cierre > EMA10 > EMA55 | Verde claro con ADX ascendente o rojo oscuro con ADX descendente |
 | `SELL` (bajista) | Cierre < EMA10 < EMA55 | Rojo claro con ADX ascendente o verde oscuro con ADX descendente |
 
-- En ambas direcciones el ADX de 14 períodos debe ser **mayor que 23 y como máximo 34**. Se comparan sus tres últimas lecturas sin redondear. Por ejemplo, 24 → 25 → 26 es ascendente y 24 → 26 → 25 no cumple ninguna pendiente.
+- Para largos y cortos, el ADX de 14 períodos debe ser **mayor que 23, sin límite superior**, tanto en la entrada como en cada confirmación. La pendiente se calcula con las tres últimas lecturas sin redondear. Por ejemplo, 33 → 34 → 35 es ascendente y 24 → 26 → 25 no cumple ninguna pendiente.
 - En la vela de entrada hay un filtro adicional. Tras rojo oscuro, desde el sexto verde claro consecutivo se bloquea esa vía de compra. Tras verde oscuro se aplica lo mismo al sexto rojo claro para venta. Este contador no se exige para confirmar en los intervalos superiores.
 - `BOTH` acepta cualquiera de las dos direcciones y en el menú solo está disponible con futuros lineales. En spot, `SELL` permite simular la dirección bajista. Las entradas reales de spot solo admiten `BUY`.
 - En `/cond_all`, el texto de mercado describe los indicadores. Una clasificación de tendencia por sí sola no abre ni bloquea una posición. El bot comprueba también el perfil, las posiciones existentes y, si está activa la protección de reentrada, un toque a la EMA55 y una nueva señal del mismo lado.

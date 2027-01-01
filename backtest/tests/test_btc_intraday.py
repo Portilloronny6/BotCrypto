@@ -85,6 +85,8 @@ def test_two_confirmations_are_simultaneous_and_never_see_the_next_close():
         "12h": frame([-720, 0, 720, 1440, 2160], [1, -1, 1, 1, -1]),
         "1d": frame([-1440, 0, 1440], [-1, -1, 1]),
     }
+    for f in frames.values():
+        f.adx[:] = 55
     flags = {tf: predictions(f) for tf, f in frames.items()}
     _, rows, funnel = candidates("6h", frames, flags, 0, 2160)
     assert rows[:, 0].tolist() == [1440, 1800]
@@ -211,13 +213,13 @@ def test_single_confirmation_has_one_threshold_and_no_hidden_third_filter():
     frames["4h"].adx[:] = [27, 23, 34, 35]
     flags = {tf: predictions(f) for tf, f in frames.items()}
     _, selected, funnel = candidates("1h", frames, flags, 0, 600, plans=data.SINGLE_PLANS)
-    assert selected[:, 0].tolist() == [240, 300, 360, 420]
+    assert selected[:, 0].tolist() == [240, 300, 360, 420, 480, 540]
     assert np.isnan(selected[:, signals.ADX2]).all()
-    assert funnel["confirmadas"] == 4 and funnel["compras_raiz"] == 9
+    assert funnel["confirmadas"] == 6 and funnel["compras_raiz"] == 9
     assert funnel["con_medias"] == funnel["con_medias_color_pendiente"] == 9
-    assert funnel["adx_bajo"] == 3 and funnel["adx_alto"] == 2 and funnel["dias_confirmados"] == 1
+    assert funnel["adx_bajo"] == 3 and funnel["adx_alto"] == 0 and funnel["dias_confirmados"] == 1
     _, previous, _ = candidates("1h", frames, flags, 0, 600, plans=data.SINGLE_PLANS, lag=True)
-    assert previous[:, 0].tolist() == [300, 360, 420, 480]
+    assert previous[:, 0].tolist() == [300, 360, 420, 480, 540]
 
 
 def test_comparison_matches_actual_trades_and_leaves_new_daily_plan_without_benchmark():
@@ -294,20 +296,25 @@ async def test_summarized_days_with_no_possible_trigger_preserve_drawdown_and_ex
     assert summary[0]["tp1_utc"] == details[0]["tp1_utc"]
 
 
-async def test_first_archive_keeps_cash_and_reentry_guard_from_minute_period():
+@pytest.mark.parametrize(
+    "exit_minute, adx1, adx2, blocked", [(61, 24, np.nan, "reentrada"), (DAY + 70, 38.59, 34, "ocupada")]
+)
+async def test_first_archive_keeps_cash_and_reentry_guard_from_minute_period(exit_minute, adx1, adx2, blocked):
     first = data.TRADES_START - DAY
     raw = bars(first, 2)
-    raw[61, 1:5] = [100, 101, 99, 100]
+    raw[exit_minute, 1:5] = [100, 101, 99, 100]
     market = market_for(raw, LOT)
     rows = np.array(
         [opportunity(first + 60), opportunity(first + DAY + 60), opportunity(first + DAY + 120, first + DAY + 120)],
         float,
     )
-    rows[:, signals.ADX2] = np.nan
+    rows[:, signals.ADX1] = adx1
+    rows[:, signals.ADX2] = adx2
     sig = signals.Signals(rows, EMPTY, EMPTY, np.empty((0, 8)))
     setting = ex.Execution(slip=0.0)
     prefix = early_fills(raw, market, "1h", sig, setting, False)
     assert list(prefix) == [first + 60]
+    assert prefix[first + 60].trade[ex.EXIT] == first + exit_minute
 
     class Later:
         async def day(self, day):
@@ -317,11 +324,14 @@ async def test_first_archive_keeps_cash_and_reentry_guard_from_minute_period():
     book, decisions, details, dd = await btc_ticks.replay(
         Later(), market, "1h", rows, EMPTY, setting, minute_fills=prefix
     )
-    assert [r["resultado"] for r in decisions] == ["entrada", "reentrada", "entrada"]
-    assert dd is None and details[0]["modelo"] == "velas_1m"
+    assert [r["resultado"] for r in decisions] == ["entrada", blocked, "entrada"]
+    assert [row["modelo"] for row in ledger("1h", book, details)] == ["velas_1m", "transacciones"]
+    assert book.trades[:, ex.ENTER].tolist() == [first + 60, data.TRADES_START + 120]
+    assert dd is None
     assert book.metrics[1, pf.STAKE] > book.metrics[0, pf.STAKE]
-    assert book.curve[-1] > book.curve[0] > INITIAL
-    raw[61, 1:5] = 100
+    assert book.curve[-1] > max(book.curve[0], INITIAL)
+    assert (book.curve[0] > INITIAL) == (exit_minute < DAY)
+    raw[exit_minute, 1:5] = 100
     with pytest.raises(ValueError, match="operación pendiente"):
         early_fills(raw, market, "1h", sig, setting, False)
 

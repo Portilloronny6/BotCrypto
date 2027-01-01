@@ -139,6 +139,9 @@ class Dashboard:
         return server
 
     async def _headers(self, request: web.Request, response: web.StreamResponse) -> None:
+        # Python 3.12 y 3.13 pueden servir estas fuentes como application/octet-stream.
+        if request.path.endswith(".woff2") and response.status in (200, 206):
+            response.content_type = "font/woff2"
         mini = self.app.cfg.telegram_webapp_url
         scripts = "'self' https://telegram.org/js/" if mini else "'self'"
         ancestors = "https://web.telegram.org https://*.web.telegram.org" if mini else "'none'"

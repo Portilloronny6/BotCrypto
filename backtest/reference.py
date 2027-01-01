@@ -12,7 +12,10 @@ from bot.strategy.realtime import StrategyRT
 
 from .download import load
 from .series import complete, gaps, reconcile
-from .spec import INTERVAL_MINUTES, MARKETS, SYMBOLS, TF
+from .spec import INTERVAL_MINUTES, MARKETS, RULES, SYMBOLS, TF
+
+# El estudio original conserva el nombre «actual» para la banda histórica.
+LIVE_ADX = RULES["sin_techo"]
 
 
 def sample(market, symbol, tf, limit):
@@ -57,7 +60,7 @@ def reference(a, tf):
 
 def predictions(r):
     """Columnas comparables con StrategyRT, tanto en entrada como en confirmación."""
-    nominal = (r.bias * r.color > 0) & (r.slopes == np.where(abs(r.color) == 1, 1, -1)) & (r.adx > 23) & (r.adx <= 34)
+    nominal = (r.bias * r.color > 0) & (r.slopes == np.where(abs(r.color) == 1, 1, -1)) & (r.adx > LIVE_ADX[0])
     return np.column_stack(
         [
             r.bias * nominal * r.strict,
